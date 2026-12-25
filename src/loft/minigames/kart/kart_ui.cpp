@@ -19,6 +19,8 @@
 
 #include "input/controller.h"
 #include "loft/loft_renderer.h"
+#include "loft/minigames/kart/kart_room.h"
+#include "loft/online_lobby_kit.h"
 #include "platform/platform.h"
 #include "ui/input_mode.h"
 #include "ui/pad_glyphs.h"
@@ -84,7 +86,7 @@ constexpr KartMenuMode kMenuModes[] = {
         "...######...",
         "..########..",
         "............"}},
-    {"Co-op", {
+    {"Versus Local", {
         "............",
         "..###...###.",
         ".#####.#####",
@@ -96,7 +98,7 @@ constexpr KartMenuMode kMenuModes[] = {
         "######.#####",
         "######.#####",
         "............",
-        "............"}, true},
+        "............"}, false},
     {"Online", {
         "....####....",
         "..##.##.##..",
@@ -109,7 +111,7 @@ constexpr KartMenuMode kMenuModes[] = {
         ".#..#..#..#.",
         ".##.#..#.##.",
         "..##.##.##..",
-        "....####...."}, true},
+        "....####...."}, false},
     {"Garagem", {
         ".......###..",
         "......###...",
@@ -738,7 +740,7 @@ void KartUi::startMenuRace() {
     prevSkidValid_.fill(false);
     skidEmitAccum_ = 0.0f;
     const int warmupFrames = 90 + static_cast<int>(config.seed % 90u);
-    for (int i = 0; i < warmupFrames; ++i) engine_.step(1.0f / 60.0f, {});
+    for (int i = 0; i < warmupFrames; ++i) engine_.step(1.0f / 60.0f, KartInput{});
     rebuildAllKartCaches();
 }
 
@@ -1021,15 +1023,312 @@ void KartUi::activateMainMenuRow(int rowIdx) {
     if (baseIdx == 0) {
         startChampionship();
     } else if (baseIdx == 1) {
-        menuNotice_ = loftText("Co-op com amigos chegará em breve.");
-        menuNoticeTimer_ = 3.0f;
+        if (onEnterRoomLobby) onEnterRoomLobby();
+        else openRoomLobby();
     } else if (baseIdx == 2) {
-        menuNotice_ = loftText("As corridas online chegarão em breve.");
-        menuNoticeTimer_ = 3.0f;
+        openOnlineLobby();
     } else if (baseIdx == 3) {
         openGarage();
     } else {
         exitRequested_ = true;
+    }
+}
+
+void KartUi::openRoomLobby() {
+    started_ = true;
+    paused_ = false;
+    garageOpen_ = false;
+    roomLobbyFocus_ = 0;
+    screen_ = KartScreen::RoomLobby;
+    if (!roomLobby_.inLoftRoom) {
+        roomLobby_.isHost = true;
+        roomLobby_.localRole = 0;
+        roomLobby_.localSeat = 0;
+        roomLobby_.racerCount = 1;
+        roomLobby_.spectatorCount = 0;
+        roomLobby_.racerOccupied.fill(false);
+        roomLobby_.racerOccupied[0] = true;
+        roomLobby_.racerNames[0] = playerName_;
+        roomLobby_.difficulty = selectedDifficulty_;
+    }
+}
+
+void KartUi::stopOnlineRaceSession(bool notifyLeave) {
+    const std::string prevMid = onlineMatchId_;
+    onlineSearching_ = false;
+    onlineFilling_ = false;
+    onlineWaitingRoom_ = false;
+    onlineReadyActive_ = false;
+    onlineMyReady_ = false;
+    onlineRaceActive_ = false;
+    onlineRacers_.clear();
+    onlineHostXuid_.clear();
+    onlineIsHost_ = false;
+    onlineFillRemSec_ = 0.0f;
+    if (onOnlineP2pStop) onOnlineP2pStop();
+    if (notifyLeave && !prevMid.empty() && onlineKartAsyncRequest) {
+        auto req = json::Value::object();
+        req.set("op", "leave");
+        req.set("matchId", prevMid);
+        onlineKartAsyncRequest(std::move(req), nullptr);
+    }
+    onlineMatchId_.clear();
+    ++onlineSessionGen_;
+}
+
+void KartUi::sendOnlineSettleIfNeeded() {
+    if (!onlineRaceActive_ || onlineSettleSent_ || onlineMatchId_.empty() || !onlineKartAsyncRequest) return;
+    onlineSettleSent_ = true;
+    const int seat = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : 0, 0, std::max(0, engine_.numRacers() - 1));
+    const int rank = std::clamp(engine_.kart(seat).place, 1, kMaxRacers);
+    const std::string mid = onlineMatchId_;
+    const uint64_t gen = onlineSessionGen_;
+    auto req = json::Value::object();
+    req.set("op", "settle");
+    req.set("matchId", mid);
+    req.set("rank", rank);
+    onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
+        if (gen != onlineSessionGen_) return;
+        onlineSettleDone_ = true;
+        onlineRewardGold_ = static_cast<int>(reply["rewardGold"].asInt(0));
+        onlineRewardCapReason_ = reply["rewardCapReason"].str();
+        if (onlineRewardGold_ > 0 && onOnlineGoldAwarded) {
+            onOnlineGoldAwarded(onlineRewardGold_);
+        }
+    });
+}
+
+void KartUi::openOnlineLobby() {
+    started_ = true;
+    paused_ = false;
+    garageOpen_ = false;
+    onlinePinModalOpen_ = false;
+    onlineFilling_ = false;
+    onlineFillRemSec_ = 0.0f;
+    onlineRacers_.clear();
+    onlineFocusBtn_ = 0;
+    onlineStatusMsg_ = onlineKartEnabled_
+        ? loftText("Casual Ativo (30s p/ preencher com até 8 pilotos + bots) · Rankeada em breve.")
+        : loftText("Conecte-se à sua conta online para disputar corridas no matchmaking.");
+    screen_ = KartScreen::OnlineLobby;
+}
+
+void KartUi::setRoomLobbyInfo(const KartRoomLobbyInfo& info) {
+    roomLobby_ = info;
+    selectedDifficulty_ = info.difficulty;
+}
+
+void KartUi::setViewerSeat(int seat) {
+    viewerSeat_ = std::clamp(seat, -1, kMaxRacers - 1);
+    if (viewerSeat_ >= 0) spectateTarget_ = viewerSeat_;
+}
+
+void KartUi::enterRoomRace(int viewerSeat, const KartRaceConfig& cfg) {
+    recordingCup_ = false;
+    cupEngaged_ = false;
+    replayOverflow_ = false;
+    replayRuns_.clear();
+    verifiedReward_ = 0;
+    rewardPending_ = false;
+    setViewerSeat(viewerSeat);
+    engine_.startNewRace(cfg);
+    started_ = true;
+    screen_ = KartScreen::Racing;
+    paused_ = false;
+    garageOpen_ = false;
+    exitRequested_ = false;
+    const int camIdx = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : spectateTarget_, 0, std::max(0, engine_.numRacers() - 1));
+    camHeading_ = engine_.kart(camIdx).heading;
+    camHeadingInit_ = true;
+    pendingInput_ = KartInput{};
+    skidMarks_.clear();
+    prevSkidValid_.fill(false);
+    mode7Fb_.assign(static_cast<size_t>(kIntW * kIntH), 0xFF000000u);
+    rebuildAllKartCaches();
+}
+
+void KartUi::applyProjectedRoomRace(const json::Value& snap, int viewerSeat) {
+    const int prevRacers = engine_.numRacers();
+    const TrackId prevTrack = engine_.trackId();
+    if (!KartRoom::receive(engine_, snap)) return;
+    started_ = true;
+    setViewerSeat(viewerSeat);
+    if (screen_ == KartScreen::RoomLobby || screen_ == KartScreen::MainMenu) {
+        screen_ = KartScreen::Racing;
+        paused_ = false;
+        garageOpen_ = false;
+    }
+    if (engine_.numRacers() != prevRacers || engine_.trackId() != prevTrack) {
+        mode7Fb_.assign(static_cast<size_t>(kIntW * kIntH), 0xFF000000u);
+        rebuildAllKartCaches();
+    }
+    if (engine_.isFinished() && screen_ == KartScreen::Racing) {
+        if (onlineRaceActive_) sendOnlineSettleIfNeeded();
+        screen_ = KartScreen::RaceStandings;
+        standingsAnimSec_ = 0.0f;
+        standingsFocusBtn_ = 0;
+        postFinishLockSec_ = 0.45f;
+    }
+}
+
+void KartUi::renderRoomLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const {
+    const float flyT = std::fmod(nowSeconds * 0.025f, 1.0f);
+    float cx = 0.0f, cy = 0.0f, ch = 0.0f;
+    engine_.track().worldPosAt(flyT, 0.0f, cx, cy, ch);
+    renderMode7Background(canvas, box, cx, cy, ch, kCamHeight + 16.0f, kFocalLen, nowSeconds);
+    canvas.fillRect(box, ui::rgba(8, 13, 25, 212));
+
+    const int pw = std::min(1260, box.w - 80);
+    const int px = box.x + (box.w - pw) / 2;
+    const int py = box.y + 64;
+    ui::Rect panel{px, py, pw, box.h - 128};
+    canvas.fillRect(panel, ui::rgba(13, 21, 36, 238), 20);
+    canvas.strokeRect(panel, kCyanNeon, 2, 20);
+
+    const std::string title = loftText("VERSUS LOCAL — SALA DO LOFT");
+    fonts.bold.draw(canvas, title, panel.x + 36, panel.y + 28, 34, kTextPrimary);
+    const std::string counts = std::string(loftText("Pilotos: ")) + std::to_string(roomLobby_.racerCount) +
+                               "/8   •   " + loftText("Espectadores: ") + std::to_string(roomLobby_.spectatorCount);
+    fonts.bold.draw(canvas, counts, panel.x + 36, panel.y + 76, 20, kGold);
+
+    const char* modeRole = roomLobby_.localSeat == -1 ? loftText("Seu papel: Espectador (ilimitado)")
+                                                      : loftText("Seu papel: Piloto");
+    fonts.semibold.draw(canvas, modeRole, panel.x + panel.w - 36 - fonts.semibold.measure(modeRole, 18),
+                        panel.y + 78, 18, roomLobby_.localSeat == -1 ? kCyanNeon : kEmerald);
+
+    // 8 Racer Slots grid (2x4)
+    const int colW = (panel.w - 96) / 2;
+    for (int i = 0; i < kMaxRacers; ++i) {
+        const int col = i / 4;
+        const int row = i % 4;
+        ui::Rect sr{panel.x + 36 + col * (colW + 24), panel.y + 132 + row * 72, colW, 58};
+        const bool occ = roomLobby_.racerOccupied[static_cast<size_t>(i)];
+        canvas.fillRect(sr, occ ? ui::rgba(20, 40, 68, 225) : ui::rgba(22, 30, 46, 175), 12);
+        canvas.strokeRect(sr, occ ? kGoldBorder : kBorderMuted, occ ? 2 : 1, 12);
+        const std::string label = "P" + std::to_string(i + 1) + "  •  " +
+                                  (occ && !roomLobby_.racerNames[static_cast<size_t>(i)].empty()
+                                       ? roomLobby_.racerNames[static_cast<size_t>(i)]
+                                       : std::string(loftText("Bot (vaga aberta)")));
+        fonts.bold.drawTruncated(canvas, label, sr.x + 18, fonts.bold.centeredY(sr.y, sr.h, 20), 20,
+                                 sr.w - 36, occ ? kTextPrimary : kTextDim);
+    }
+
+    // Track, Difficulty & Action Controls
+    const std::string trackLabel = std::string(loftText("Pista: < ")) + loftText(trackName(roomLobby_.trackId)) + " >";
+    const std::string diffName = std::string(loftText("Classe: < ")) + difficultyLabel(roomLobby_.difficulty) + " >";
+    const char* action0 = roomLobby_.isHost ? loftText("INICIAR CORRIDA") : loftText("AGUARDANDO HOST...");
+    const char* labels[4] = {action0, trackLabel.c_str(), diffName.c_str(), loftText("Voltar")};
+    const int btnY = panel.y + 448;
+    for (int i = 0; i < 4; ++i) {
+        ui::Rect br{panel.x + 36, btnY + i * 68, panel.w - 72, 54};
+        const bool sel = (roomLobbyFocus_ == i);
+        canvas.fillRect(br, sel ? (i == 0 ? ui::rgba(16, 185, 129, 72) : kGoldBg) : ui::rgba(24, 34, 52, 205), 12);
+        canvas.strokeRect(br, sel ? (i == 0 ? kEmerald : kGold) : kBorderMuted, sel ? 2 : 1, 12);
+        fonts.bold.draw(canvas, labels[i], br.x + 22, fonts.bold.centeredY(br.y, br.h, 21), 21,
+                        sel ? kTextPrimary : kTextSecondary);
+    }
+    const std::string hint = loftText("[Triângulo] Alternar Jogar / Assistir   •   Até 8 jogadores + espectadores ilimitados no Loft");
+    fonts.regular.draw(canvas, hint, panel.x + 36, panel.y + panel.h - 46, 17, kTextDim);
+}
+
+void KartUi::renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const {
+    canvas.fillRect(box, ui::rgba(10, 14, 28, 255));
+    const auto stageMode = onlineSearching_ ? online::AstrolabeStageMode::Searching : online::AstrolabeStageMode::Idle;
+    online::renderAstrolabeStage(canvas, nowSeconds, box.x + box.w / 2, box.y + box.h / 2 - 40, stageMode);
+
+    const std::string title = loftText("PSBOX KART — ONLINE VERSUS");
+    fonts.bold.draw(canvas, title, box.x + (box.w - fonts.bold.measure(title, 38)) / 2, box.y + 62, 38, kTextPrimary);
+    const std::string sub = onlineStatusMsg_.empty()
+        ? loftText("Matchmaking 2–8 pilotos ou Sala Privada PIN (espectadores ilimitados)")
+        : onlineStatusMsg_;
+    fonts.semibold.drawTruncated(canvas, sub, box.x + 80, box.y + 118, 20, box.w - 160, kCyanNeon);
+
+    if (onlineReadyActive_) {
+        online::ReadyCheckOverlay ov;
+        ov.active = true;
+        ov.remainingSec = onlineReadyRemSec_;
+        ov.myReady = onlineMyReady_;
+        ov.focusBtn = onlineFocusBtn_;
+        online::ReadyCheckLabels lbls;
+        lbls.eyebrow = "FILA CASUAL · CORRIDA PRONTA";
+        lbls.title = "PILOTOS ENCONTRADOS!";
+        lbls.challengerLine = std::to_string(std::max(2, onlineRacersCount_)) + " pilotos na pista";
+        ov.renderModal(canvas, fonts, nowSeconds, lbls, box.w, box.h);
+        return;
+    }
+
+    if (onlinePinModalOpen_) {
+        const ui::Rect modal{box.x + box.w / 2 - 360, box.y + box.h / 2 - 190, 720, 380};
+        canvas.fillRect(modal, ui::rgba(13, 21, 36, 246), 20);
+        canvas.strokeRect(modal, kGoldBorder, 2, 20);
+        fonts.bold.draw(canvas, loftText("SALA PRIVADA ONLINE (PIN)"), modal.x + 36, modal.y + 32, 26, kTextPrimary);
+        const std::string pinLine = std::string(loftText("PIN: ")) + onlinePinCode_ +
+                                    "   •   " + std::to_string(onlineRacersCount_) + "/8 pilotos  ·  " +
+                                    std::to_string(onlineSpectatorsCount_) + " assistindo";
+        fonts.bold.draw(canvas, pinLine, modal.x + 36, modal.y + 84, 22, kGold);
+        const char* pBtns[3] = {loftText("Criar Sala (PIN)"), loftText("Entrar como Piloto"), loftText("Assistir Sala")};
+        for (int i = 0; i < 3; ++i) {
+            ui::Rect r{modal.x + 36 + i * 224, modal.y + 180, 206, 62};
+            online::drawOnlinePlaqueButton(canvas, fonts, r, online::OnlineArtId::PlaqueModalIdle,
+                                           pBtns[i], onlineFocusBtn_ == i, kCyanNeon, false, 16, nowSeconds);
+        }
+        fonts.regular.draw(canvas, loftText("[O] Voltar"), modal.x + 36, modal.y + modal.h - 46, 17, kTextDim);
+        return;
+    }
+
+    if (onlineFilling_) {
+        const ui::Rect card{box.x + box.w / 2 - 420, box.y + 185, 840, 390};
+        canvas.fillRect(card, ui::rgba(13, 21, 36, 240), 20);
+        canvas.strokeRect(card, kEmerald, 2, 20);
+        const int remSec = std::max(0, static_cast<int>(std::ceil(onlineFillRemSec_)));
+        const std::string hdr = std::string(loftText("SALA ENCONTRADA  •  INICIANDO EM ")) + std::to_string(remSec) + "s";
+        fonts.bold.draw(canvas, hdr, card.x + (card.w - fonts.bold.measure(hdr, 28)) / 2, card.y + 34, 28, kGold);
+        const std::string info = std::to_string(std::max(2, onlineRacersCount_)) + "/8 " +
+                                 loftText("pilotos humanos (bots completam as vagas)  •  ") +
+                                 (onlineIsHost_ ? loftText("Você é o Host P2P") : loftText("Conectando ao Host P2P"));
+        fonts.semibold.draw(canvas, info, card.x + (card.w - fonts.semibold.measure(info, 17)) / 2, card.y + 84, 17, kCyanNeon);
+        for (size_t i = 0; i < onlineRacers_.size() && i < 8; ++i) {
+            const int col = static_cast<int>(i / 4);
+            const int row = static_cast<int>(i % 4);
+            ui::Rect r{card.x + 40 + col * 390, card.y + 132 + row * 48, 370, 38};
+            canvas.fillRect(r, ui::rgba(22, 34, 54, 230), 10);
+            canvas.strokeRect(r, onlineRacers_[i].first == onlineHostXuid_ ? kGold : kBorderMuted, 1, 10);
+            const std::string nm = "P" + std::to_string(i + 1) + " · " + onlineRacers_[i].second +
+                                   (onlineRacers_[i].first == onlineHostXuid_ ? " [HOST]" : "");
+            fonts.semibold.drawTruncated(canvas, nm, r.x + 14, fonts.semibold.centeredY(r.y, r.h, 16), 16, r.w - 28, kTextPrimary);
+        }
+        const char* cancelHint = loftText("[O] Cancelar e Sair da Corrida");
+        fonts.regular.draw(canvas, cancelHint, card.x + (card.w - fonts.regular.measure(cancelHint, 17)) / 2, card.y + card.h - 44, 17, kTextDim);
+        return;
+    }
+
+    // Mode tabs pill (Casual Ativo / Rankeada Em breve)
+    {
+        const ui::Rect cas{box.x + box.w / 2 - 220, box.y + 210, 210, 44};
+        const ui::Rect rnk{box.x + box.w / 2 + 10, box.y + 210, 210, 44};
+        canvas.fillRect(cas, ui::rgba(16, 185, 129, 52), 22);
+        canvas.strokeRect(cas, kEmerald, 2, 22);
+        fonts.bold.draw(canvas, loftText("Casual · Ativo"), cas.x + (cas.w - fonts.bold.measure(loftText("Casual · Ativo"), 16)) / 2,
+                        fonts.bold.centeredY(cas.y, cas.h, 16), 16, kEmerald);
+        canvas.fillRect(rnk, ui::rgba(30, 41, 59, 175), 22);
+        canvas.strokeRect(rnk, kBorderMuted, 1, 22);
+        fonts.semibold.draw(canvas, loftText("Rankeada · Em breve"), rnk.x + (rnk.w - fonts.semibold.measure(loftText("Rankeada · Em breve"), 15)) / 2,
+                            fonts.semibold.centeredY(rnk.y, rnk.h, 15), 15, kTextDim);
+    }
+
+    const int bw = 420;
+    const int bx = box.x + (box.w - bw) / 2;
+    const char* btns[3] = {
+        onlineSearching_ ? loftText("Cancelar Busca") : loftText("Buscar Corrida (Casual)"),
+        loftText("Sala Privada (PIN / Espectador)"),
+        loftText("Voltar")
+    };
+    for (int i = 0; i < 3; ++i) {
+        ui::Rect br{bx, box.y + 320 + i * 96, bw, 68};
+        online::drawOnlinePlaqueButton(canvas, fonts, br,
+                                       (i == 0 && onlineSearching_) ? online::OnlineArtId::PlaqueHeroCancel : online::OnlineArtId::PlaqueHeroIdle,
+                                       btns[i], onlineFocusBtn_ == i, i == 0 ? kEmerald : kCyanNeon,
+                                       (i == 0 && !onlineKartEnabled_), 19, nowSeconds, i == 0 && onlineKartEnabled_);
     }
 }
 
@@ -1280,6 +1579,8 @@ void KartUi::rebuildAllKartCaches() {
 void KartUi::triggerRematch() {
     if (engine_.isCupMode()) {
         startChampionship();
+    } else if (engine_.isRoomVersus()) {
+        openRoomLobby();
     } else {
         ++rematchCounter_;
         const uint32_t nextSeed = baseSeed_ + rematchCounter_ * 0x9E3779B9u;
@@ -1295,7 +1596,7 @@ void KartUi::update(float dtSeconds) {
 
     if (screen_ == KartScreen::MainMenu) {
         const float menuDt = std::min(dt, 0.05f);
-        engine_.step(menuDt, {});
+        engine_.step(menuDt, KartInput{});
         if (engine_.isFinished()) startMenuRace();
         updateSkidMarks(menuDt);
     }
@@ -1306,6 +1607,90 @@ void KartUi::update(float dtSeconds) {
             if (garagePreviewTimer_ >= 0.55f) {
                 garagePreviewTimer_ -= 0.55f;
                 garagePreviewDir_ = (garagePreviewDir_ + 1) & 7;
+            }
+        }
+        return;
+    }
+
+    if (screen_ == KartScreen::RoomLobby) {
+        return;
+    }
+    if (screen_ == KartScreen::OnlineLobby) {
+        if (onlineFilling_) {
+            onlineFillRemSec_ = std::max(0.0f, onlineFillRemSec_ - dt);
+        }
+        if (onlineKartEnabled_ && onlineKartAsyncRequest &&
+            (onlineSearching_ || onlineFilling_ || onlineWaitingRoom_ || onlineReadyActive_) && !onlinePollBusy_) {
+            onlinePollTimer_ += dt;
+            if (onlinePollTimer_ >= 1.0f) {
+                onlinePollTimer_ = 0.0f;
+                onlinePollBusy_ = true;
+                const uint64_t gen = onlineSessionGen_;
+                auto req = json::Value::object();
+                req.set("op", "status");
+                if (!onlineMatchId_.empty()) req.set("matchId", onlineMatchId_);
+                onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
+                    onlinePollBusy_ = false;
+                    if (gen != onlineSessionGen_) return;
+                    const std::string st = reply["status"].str();
+                    onlineRacersCount_ = static_cast<int>(reply["racersCount"].asInt(onlineRacersCount_));
+                    onlineSpectatorsCount_ = static_cast<int>(reply["spectatorsCount"].asInt(onlineSpectatorsCount_));
+                    if (reply["isHost"].isBool()) onlineIsHost_ = reply["isHost"].asBool();
+                    if (reply["hostXuid"].isString()) onlineHostXuid_ = reply["hostXuid"].str();
+                    if (reply["racers"].isArray()) {
+                        onlineRacers_.clear();
+                        for (const auto& r : reply["racers"].items()) {
+                            onlineRacers_.emplace_back(r["xuid"].str(), r["name"].str());
+                        }
+                    }
+                    if (st == "filling") {
+                        onlineSearching_ = false;
+                        onlineFilling_ = true;
+                        onlineMatchId_ = reply["matchId"].str();
+                        onlineFillRemSec_ = static_cast<float>(reply["fillRemainingSec"].asInt(30));
+                        onlineStatusMsg_ = loftText("Aguardando mais pilotos (30s)...");
+                    } else if (st == "ready_check") {
+                        onlineSearching_ = false;
+                        onlineFilling_ = false;
+                        onlineReadyActive_ = true;
+                        onlineMatchId_ = reply["matchId"].str();
+                        onlineReadyRemSec_ = static_cast<float>(reply["readyRemainingSec"].asInt(10));
+                    } else if (st == "active") {
+                        onlineSearching_ = false;
+                        onlineFilling_ = false;
+                        onlineWaitingRoom_ = false;
+                        onlineReadyActive_ = false;
+                        onlineMatchId_ = reply["matchId"].str();
+                        onlineRaceActive_ = true;
+                        onlineSettleSent_ = false;
+                        onlineSettleDone_ = false;
+                        onlineRewardGold_ = 0;
+                        onlineRewardCapReason_.clear();
+                        KartRaceConfig cfg;
+                        cfg.trackId = static_cast<TrackId>(std::clamp(static_cast<int>(reply["trackId"].asInt(0)), 0, kCupTrackCount - 1));
+                        cfg.difficulty = static_cast<KartDifficulty>(std::clamp(static_cast<int>(reply["difficulty"].asInt(1)), 0, 2));
+                        cfg.isRoomVersus = true;
+                        cfg.numRacers = kMaxRacers; // Bots fill remaining open seats up to 8!
+                        cfg.seed = static_cast<uint32_t>(reply["seed"].asInt(1));
+                        cfg.introSeconds = 0.0f;
+                        cfg.countdownSeconds = 3.0f;
+                        const int mySeat = static_cast<int>(reply["seat"].asInt(0));
+                        for (size_t i = 0; i < onlineRacers_.size() && i < static_cast<size_t>(kMaxRacers); ++i) {
+                            cfg.humanSlots[i] = true;
+                            cfg.humanNames[i] = onlineRacers_[i].second;
+                        }
+                        if (mySeat >= 0 && mySeat < kMaxRacers) {
+                            cfg.humanSlots[static_cast<size_t>(mySeat)] = true;
+                            cfg.humanNames[static_cast<size_t>(mySeat)] = playerName_;
+                            cfg.humanAvatars[static_cast<size_t>(mySeat)] = playerAvatar_;
+                            cfg.humanKartStyles[static_cast<size_t>(mySeat)] = playerKartStyle_;
+                        }
+                        enterRoomRace(mySeat, cfg);
+                        if (onOnlineP2pStart) {
+                            onOnlineP2pStart(onlineMatchId_, onlineIsHost_, mySeat, onlineRacers_, cfg);
+                        }
+                    }
+                });
             }
         }
         return;
@@ -1367,7 +1752,19 @@ void KartUi::update(float dtSeconds) {
             recordReplay(kFixedStepMicros, steering, flags);
         }
         notifyCupInputIfNeeded(stepInput);
-        engine_.step(kFixedStepSec, stepInput);
+        if (onlineRaceActive_ && viewerSeat_ >= 0 && onOnlineP2pInput) {
+            onOnlineP2pInput(stepInput);
+        }
+        if (engine_.isProjected()) {
+            if (viewerSeat_ >= 0 && !onlineRaceActive_ && onRoomLocalInput) onRoomLocalInput(stepInput);
+            break;
+        }
+        if (engine_.isRoomVersus() && !onlineRaceActive_ && onRoomLocalInput && viewerSeat_ >= 0) {
+            onRoomLocalInput(stepInput);
+        }
+        if (!engine_.isRoomVersus() || (onlineRaceActive_ && !onOnlineP2pStart)) {
+            engine_.step(kFixedStepSec, stepInput);
+        }
         pendingInput_.useItem = false;
     }
     if (engine_.isFinished()) {
@@ -1375,7 +1772,9 @@ void KartUi::update(float dtSeconds) {
     }
 
     // Smooth spring-arm camera heading follow (creates authentic Mario Kart turn-in feel!)
-    const KartState& pl = engine_.playerKart();
+    const int camIdx = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : spectateTarget_,
+                                  0, std::max(0, engine_.numRacers() - 1));
+    const KartState& pl = engine_.kart(camIdx);
     if (!camHeadingInit_ || (pl.gapRecoverySec > 0.0f && pl.gapRecoverySec <= KartState::kGapFadeSec)) {
         camHeading_ = pl.heading;
         camHeadingInit_ = true;
@@ -1433,6 +1832,7 @@ void KartUi::update(float dtSeconds) {
         }
         // After EVERY race, show animated Race Standings & Cup Points tally!
         // Visual Podium ONLY appears after the final Race 4/4 of the Championship!
+        if (onlineRaceActive_) sendOnlineSettleIfNeeded();
         screen_ = KartScreen::RaceStandings;
         standingsAnimSec_ = 0.0f;
         standingsFocusBtn_ = 0;
@@ -1572,6 +1972,167 @@ void KartUi::handleInput(const ui::NavInput& nav) {
         return;
     }
 
+    if (screen_ == KartScreen::RoomLobby) {
+        pendingInput_ = KartInput{};
+        if (nav.back || nav.esc) {
+            if (onRoomLeave) onRoomLeave();
+            startMenuRace();
+            return;
+        }
+        if (nav.up) roomLobbyFocus_ = (roomLobbyFocus_ + 3) % 4;
+        else if (nav.down) roomLobbyFocus_ = (roomLobbyFocus_ + 1) % 4;
+        else if (nav.triangle) {
+            if (onRoomTogglePlaySpectate) onRoomTogglePlaySpectate();
+        } else if (roomLobby_.isHost && (nav.left || nav.right)) {
+            const int dir = nav.right ? 1 : -1;
+            if (roomLobbyFocus_ == 1) {
+                const int t = (static_cast<int>(roomLobby_.trackId) + dir + kCupTrackCount) % kCupTrackCount;
+                roomLobby_.trackId = static_cast<TrackId>(t);
+                if (onRoomSelectTrack) onRoomSelectTrack(roomLobby_.trackId);
+            } else if (roomLobbyFocus_ == 2) {
+                const int d = (static_cast<int>(roomLobby_.difficulty) + dir + 3) % 3;
+                roomLobby_.difficulty = static_cast<KartDifficulty>(d);
+                selectedDifficulty_ = roomLobby_.difficulty;
+                if (onRoomSelectDifficulty) onRoomSelectDifficulty(roomLobby_.difficulty);
+            }
+        } else if (nav.accept) {
+            if (roomLobbyFocus_ == 0 && roomLobby_.isHost) {
+                if (onRoomStartRace) onRoomStartRace();
+            } else if (roomLobbyFocus_ == 1 || roomLobbyFocus_ == 2) {
+                if (onRoomTogglePlaySpectate) onRoomTogglePlaySpectate();
+            } else if (roomLobbyFocus_ == 3) {
+                if (onRoomLeave) onRoomLeave();
+                startMenuRace();
+            }
+        }
+        return;
+    }
+
+    if (screen_ == KartScreen::OnlineLobby) {
+        pendingInput_ = KartInput{};
+        if (onlineReadyActive_) {
+            if (nav.left || nav.right) onlineFocusBtn_ = 1 - onlineFocusBtn_;
+            else if (nav.back || nav.esc) {
+                onlineReadyActive_ = false;
+                if (onlineKartAsyncRequest) {
+                    auto req = json::Value::object();
+                    req.set("op", "leave");
+                    req.set("matchId", onlineMatchId_);
+                    onlineKartAsyncRequest(std::move(req), nullptr);
+                }
+            } else if (nav.accept && onlineKartAsyncRequest) {
+                auto req = json::Value::object();
+                req.set("op", onlineFocusBtn_ == 0 ? "ready" : "leave");
+                req.set("matchId", onlineMatchId_);
+                onlineKartAsyncRequest(std::move(req), [this](json::Value reply) {
+                    if (onlineFocusBtn_ == 0) {
+                        onlineMyReady_ = true;
+                        onlineStatusMsg_ = loftText("Pronto! Aguardando demais pilotos...");
+                    } else {
+                        onlineReadyActive_ = false;
+                    }
+                    (void)reply;
+                });
+            }
+            return;
+        }
+        if (onlinePinModalOpen_) {
+            if (nav.back || nav.esc) {
+                onlinePinModalOpen_ = false;
+                return;
+            }
+            if (nav.left || nav.right) onlineFocusBtn_ = (onlineFocusBtn_ + (nav.right ? 1 : 2)) % 3;
+            else if (nav.accept && onlineKartAsyncRequest) {
+                auto req = json::Value::object();
+                if (onlineFocusBtn_ == 0) {
+                    req.set("op", "create_room");
+                    req.set("trackId", static_cast<int>(roomLobby_.trackId));
+                    req.set("difficulty", static_cast<int>(selectedDifficulty_));
+                } else if (onlineFocusBtn_ == 1) {
+                    req.set("op", "join_room");
+                    req.set("roomCode", onlinePinCode_);
+                } else {
+                    req.set("op", "spectate_room");
+                    req.set("roomCode", onlinePinCode_);
+                }
+                onlineKartAsyncRequest(std::move(req), [this](json::Value reply) {
+                    if (reply["roomCode"].isString() && !reply["roomCode"].str().empty()) {
+                        onlinePinCode_ = reply["roomCode"].str();
+                        onlineMatchId_ = reply["matchId"].str();
+                        onlineWaitingRoom_ = true;
+                        onlineStatusMsg_ = std::string(loftText("Sala Online PIN: ")) + onlinePinCode_;
+                    } else if (reply["error"].isString()) {
+                        onlineStatusMsg_ = loftText("Não foi possível entrar na sala: ") + reply["error"].str();
+                    }
+                });
+            }
+            return;
+        }
+        if (nav.back || nav.esc) {
+            if (onlineFilling_ || onlineWaitingRoom_) {
+                stopOnlineRaceSession(true);
+            } else if (onlineSearching_ && onlineKartAsyncRequest) {
+                auto req = json::Value::object();
+                req.set("op", "cancel_queue");
+                onlineKartAsyncRequest(std::move(req), nullptr);
+            }
+            onlineSearching_ = false;
+            onlineWaitingRoom_ = false;
+            onlineFilling_ = false;
+            startMenuRace();
+            return;
+        }
+        if (onlineFilling_) return;
+        if (nav.up) onlineFocusBtn_ = (onlineFocusBtn_ + 2) % 3;
+        else if (nav.down) onlineFocusBtn_ = (onlineFocusBtn_ + 1) % 3;
+        else if (nav.accept) {
+            if (onlineFocusBtn_ == 0 && onlineKartEnabled_ && onlineKartAsyncRequest) {
+                if (onlineSearching_) {
+                    onlineSearching_ = false;
+                    auto req = json::Value::object();
+                    req.set("op", "cancel_queue");
+                    onlineKartAsyncRequest(std::move(req), nullptr);
+                    onlineStatusMsg_ = loftText("Busca cancelada.");
+                } else {
+                    onlineSearching_ = true;
+                    onlineStatusMsg_ = loftText("Buscando pilotos online (Casual · 2–8 jogadores)...");
+                    auto req = json::Value::object();
+                    req.set("op", "queue");
+                    req.set("mode", "casual");
+                    req.set("difficulty", static_cast<int>(selectedDifficulty_));
+                    const uint64_t gen = onlineSessionGen_;
+                    onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
+                        if (gen != onlineSessionGen_) return;
+                        const std::string st = reply["status"].str();
+                        if (st == "filling") {
+                            onlineSearching_ = false;
+                            onlineFilling_ = true;
+                            onlineMatchId_ = reply["matchId"].str();
+                            onlineFillRemSec_ = static_cast<float>(reply["fillRemainingSec"].asInt(30));
+                            onlineRacersCount_ = static_cast<int>(reply["racersCount"].asInt(2));
+                            onlineIsHost_ = reply["isHost"].asBool();
+                            onlineHostXuid_ = reply["hostXuid"].str();
+                            onlineRacers_.clear();
+                            for (const auto& r : reply["racers"].items()) {
+                                onlineRacers_.emplace_back(r["xuid"].str(), r["name"].str());
+                            }
+                        } else if (st == "ready_check") {
+                            onlineSearching_ = false;
+                            onlineReadyActive_ = true;
+                            onlineMatchId_ = reply["matchId"].str();
+                        }
+                    });
+                }
+            } else if (onlineFocusBtn_ == 1) {
+                onlinePinModalOpen_ = true;
+                onlineFocusBtn_ = 0;
+            } else if (onlineFocusBtn_ == 2) {
+                startMenuRace();
+            }
+        }
+        return;
+    }
+
     // 3a. Between-Race Animated Points Tally Screen (NO Podium between races!)
     if (screen_ == KartScreen::RaceStandings || (engine_.isFinished() && screen_ != KartScreen::Podium)) {
         if (screen_ != KartScreen::RaceStandings) {
@@ -1582,6 +2143,11 @@ void KartUi::handleInput(const ui::NavInput& nav) {
         }
         pendingInput_ = KartInput{};
         if (nav.back || nav.esc) {
+            if (onlineRaceActive_) {
+                stopOnlineRaceSession(true);
+                startMenuRace();
+                return;
+            }
             if (engine_.isCupMode() && !engine_.isCupComplete() && standingsFocusBtn_ != 1) {
                 if (standingsAnimSec_ < 2.25f) standingsAnimSec_ = 2.85f;
                 standingsFocusBtn_ = 1;
@@ -1618,6 +2184,7 @@ void KartUi::handleInput(const ui::NavInput& nav) {
                     triggerRematch();
                 }
             } else {
+                if (onlineRaceActive_) stopOnlineRaceSession(true);
                 startMenuRace();
             }
         }
@@ -1637,6 +2204,7 @@ void KartUi::handleInput(const ui::NavInput& nav) {
             if (podiumFocusBtn_ == 0) {
                 startChampionship();
             } else {
+                if (onlineRaceActive_) stopOnlineRaceSession(true);
                 startMenuRace();
             }
         }
@@ -1660,6 +2228,17 @@ void KartUi::handleInput(const ui::NavInput& nav) {
         }
         return;
     }
+    if (viewerSeat_ == -1 && (nav.l1 || nav.r1 || nav.left || nav.right)) {
+        const int n = std::max(1, engine_.numRacers());
+        const int dir = (nav.r1 || nav.right) ? 1 : -1;
+        spectateTarget_ = (spectateTarget_ + dir + n) % n;
+        return;
+    }
+    if (viewerSeat_ == -1 && (nav.back || nav.esc)) {
+        if (onRoomLeave) onRoomLeave();
+        startMenuRace();
+        return;
+    }
     if (nav.options) {
         paused_ = !paused_;
         pauseFocusBtn_ = 0;
@@ -1679,8 +2258,14 @@ void KartUi::handleInput(const ui::NavInput& nav) {
             if (pauseFocusBtn_ == 0) paused_ = false;
             else if (pauseFocusBtn_ == 1) setRetroShaderEnabled(!playerKartStyle_.retroShader);
             else if (pauseFocusBtn_ == 2) triggerRematch();
-            else if (pauseFocusBtn_ == 3) { paused_ = false; startMenuRace(); }
-            else exitRequested_ = true;
+            else if (pauseFocusBtn_ == 3) {
+                paused_ = false;
+                if (onlineRaceActive_) stopOnlineRaceSession(true);
+                startMenuRace();
+            } else {
+                if (onlineRaceActive_) stopOnlineRaceSession(true);
+                exitRequested_ = true;
+            }
         }
         return;
     }
@@ -1737,7 +2322,7 @@ ui::Rect KartUi::touchControlRect(TouchControl control, const ui::Rect& box) {
 }
 
 bool KartUi::touchControlsActive() const {
-    if (dualScreen_) return false;
+    if (dualScreen_ || viewerSeat_ == -1) return false;
 #if defined(XC_PLATFORM_MOBILE)
     return started_ && screen_ == KartScreen::Racing && !paused_ &&
            !engine_.isFinished() && platform::hasTouchscreen() && !input::hasGamepad();
@@ -2987,7 +3572,16 @@ void KartUi::renderMainMenu(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect
         } else {
             const char* rowTitle = (hasResume && baseIdx == 0) ? loftText("Nova Copa") : loftText(mode.title);
             pixel.draw(canvas, rowTitle, row.x + 92, pixel.centeredY(row.y, row.h, titlePx), titlePx, color);
-            if (mode.upcoming) {
+            if (!isResumeRow && baseIdx == 1 && roomLobby_.inLoftRoom &&
+                (roomLobby_.raceActive || roomLobby_.racerCount > 0 || roomLobby_.spectatorCount > 0)) {
+                const std::string live = roomLobby_.raceActive
+                    ? std::string(loftText("Corrida ativa (Entrar/Assistir)"))
+                    : (std::to_string(roomLobby_.racerCount) + "/8");
+                const int subPx = compact43_ ? 14 : 18;
+                const int subX = compact43_ ? (row.x + 250) : (row.x + 390);
+                pixel.draw(canvas, live.c_str(), subX, pixel.centeredY(row.y, row.h, subPx), subPx,
+                           roomLobby_.raceActive ? kEmerald : (selected ? yellow : kCyanNeon));
+            } else if (mode.upcoming) {
                 const char* soonTxt = loftText("Em breve");
                 const int soonPx = compact43_ ? 16 : 21;
                 const int soonX = compact43_ ? (row.x + 256) : (row.x + 384);
@@ -3066,7 +3660,9 @@ void KartUi::renderMainMenu(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect
 }
 
 void KartUi::renderRaceStandingsScene(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const {
-    const KartState& player = engine_.playerKart();
+    const int activeCamIdx = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : spectateTarget_,
+                                        0, std::max(0, engine_.numRacers() - 1));
+    const KartState& player = engine_.kart(activeCamIdx);
     const int n = engine_.numRacers();
 
     // Subtle darkened live Mode-7 vista of the finished track behind the scoreboard!
@@ -3156,12 +3752,37 @@ void KartUi::renderRaceStandingsScene(ui::Canvas& canvas, const ui::Fonts& fonts
         fonts.bold.draw(canvas, title, hdr.x + 24, hdr.y + 14, 28, kTextPrimary);
 
         std::string sub = loftText("Classe %1  •  Você chegou em %2 (+%3 pts)");
-        auto replaceToken = [](std::string& s, const char* tok, const std::string& val) {
-            if (const auto pos = s.find(tok); pos != std::string::npos) s.replace(pos, 2, val);
-        };
-        replaceToken(sub, "%1", difficultyLabel(engine_.difficulty()));
-        replaceToken(sub, "%2", kartOrdinalPlace(player.place));
-        replaceToken(sub, "%3", std::to_string(player.lastRacePoints));
+        if (onlineRaceActive_ || onlineSettleDone_) {
+            const KartState& leader = [&]() -> const KartState& {
+                for (int i = 0; i < n; ++i) if (engine_.kart(i).place == 1) return engine_.kart(i);
+                return player;
+            }();
+            sub = std::string(loftText("Online Casual  •  1º: ")) + leader.name;
+            if (onlineSettleDone_) {
+                if (onlineRewardGold_ > 0) {
+                    sub += "  •  +" + std::to_string(onlineRewardGold_) + " PSBox Gold";
+                } else if (onlineRewardCapReason_ == "hourly_cap") {
+                    sub += loftText("  •  0G (teto 60G/h)");
+                } else if (onlineRewardCapReason_ == "daily_cap") {
+                    sub += loftText("  •  0G (teto 120G/dia)");
+                }
+            } else {
+                sub += loftText("  •  Confirmando Gold...");
+            }
+        } else if (engine_.isRoomVersus()) {
+            const KartState& leader = [&]() -> const KartState& {
+                for (int i = 0; i < n; ++i) if (engine_.kart(i).place == 1) return engine_.kart(i);
+                return player;
+            }();
+            sub = std::string(loftText("Versus Local  •  1º: ")) + leader.name;
+        } else {
+            auto replaceToken = [](std::string& s, const char* tok, const std::string& val) {
+                if (const auto pos = s.find(tok); pos != std::string::npos) s.replace(pos, 2, val);
+            };
+            replaceToken(sub, "%1", difficultyLabel(engine_.difficulty()));
+            replaceToken(sub, "%2", kartOrdinalPlace(player.place));
+            replaceToken(sub, "%3", std::to_string(player.lastRacePoints));
+        }
         fonts.semibold.draw(canvas, sub, hdr.x + 24, hdr.y + 54, 16,
                             (player.place == 1) ? kGold : kTextSecondary);
 
@@ -3334,7 +3955,9 @@ void KartUi::renderRaceStandingsScene(ui::Canvas& canvas, const ui::Fonts& fonts
 
 void KartUi::renderPodiumScene(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const {
     const float tTrans = std::clamp(podiumTransSec_ / kPodiumTransitionDur, 0.0f, 1.0f);
-    const KartState& player = engine_.playerKart();
+    const int activeCamIdx = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : spectateTarget_,
+                                        0, std::max(0, engine_.numRacers() - 1));
+    const KartState& player = engine_.kart(activeCamIdx);
 
     // Sort standings: by Cup Rank after Final Cup race, otherwise by current Race Place
     const bool showFinalCup = engine_.isCupComplete();
@@ -3796,6 +4419,16 @@ void KartUi::render(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSeconds
         return;
     }
 
+    if (screen_ == KartScreen::RoomLobby) {
+        renderRoomLobby(canvas, fonts, box, nowSeconds);
+        return;
+    }
+
+    if (screen_ == KartScreen::OnlineLobby) {
+        renderOnlineLobby(canvas, fonts, box, nowSeconds);
+        return;
+    }
+
     if (screen_ == KartScreen::RaceStandings || (engine_.isFinished() && screen_ != KartScreen::Podium)) {
         if (dualScreen_) {
             // Dual-screen DS: bottom screen shows the full Race Results & buttons; keep the top screen clean
@@ -3819,7 +4452,9 @@ void KartUi::render(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSeconds
 
     const bool showTouchControls = touchControlsActive();
     // Active Full-Screen Mode-7 Viewport (Track Intro Flyover -> Smooth Lock-In -> Race!)
-    const KartState& player = engine_.playerKart();
+    const int activeCamIdx = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : spectateTarget_,
+                                        0, std::max(0, engine_.numRacers() - 1));
+    const KartState& player = engine_.kart(activeCamIdx);
     const float raceCamTheta = camHeadingInit_ ? camHeading_ : player.heading;
     const float raceFwdX = std::cos(raceCamTheta);
     const float raceFwdY = std::sin(raceCamTheta);
@@ -3869,6 +4504,15 @@ void KartUi::render(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSeconds
     }
 
     renderRaceWorld(canvas, fonts, box, nowSeconds, camX, camY, camTheta, camH, focal);
+    if (viewerSeat_ == -1) {
+        const std::string specBanner = std::string(loftText("ESPECTADOR  •  Seguindo: ")) + player.name +
+                                       " (#" + std::to_string(player.place) + ")  •  [L1/R1] Trocar  •  [O] Sair";
+        const int bw = std::min(box.w - 40, fonts.bold.measure(specBanner, 18) + 36);
+        ui::Rect sb{box.x + (box.w - bw) / 2, box.y + 18, bw, 44};
+        canvas.fillRect(sb, ui::rgba(10, 15, 28, 224), 22);
+        canvas.strokeRect(sb, kCyanNeon, 2, 22);
+        fonts.bold.drawTruncated(canvas, specBanner, sb.x + 18, fonts.bold.centeredY(sb.y, sb.h, 18), 18, bw - 36, kTextPrimary);
+    }
 
     // 4b. Nitro Speed Lines along screen edges during NitroBoost!
     if (engine_.isRacing() && player.nitroTimer > 0.0f) {
@@ -4536,7 +5180,9 @@ void KartUi::renderSecondary(ui::Canvas& canvas, const ui::Fonts& fonts, float n
 
     // Racing / Standings / Podium: 100% PURELY INFORMATIVE DASHBOARD using the exact PSBox Kart arcade HUD style!
     const auto& track = engine_.track();
-    const KartState& player = engine_.playerKart();
+    const int activeCamIdx = std::clamp(viewerSeat_ >= 0 ? viewerSeat_ : spectateTarget_,
+                                        0, std::max(0, engine_.numRacers() - 1));
+    const KartState& player = engine_.kart(activeCamIdx);
 
     struct HudPalette { ui::Color trim, light, panel, label; };
     const auto rgba = ui::rgba;

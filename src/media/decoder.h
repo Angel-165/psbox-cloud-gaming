@@ -152,8 +152,11 @@ private:
     H264BitstreamParser h264Parser_;
     bool preferHw_ = true;
     bool isHw_ = false;
+    int threads_ = 1;
     int consecutiveHwErrors_ = 0;
+    int consecutiveFfmpegHwErrors_ = 0;
     int consecutivePending_ = 0;
+    bool fallbackFfmpegHwToSoftware();
     bool needsKeyframe_ = true;
     bool profileLogged_ = false;
     bool pending_ = false;

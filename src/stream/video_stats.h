@@ -12,6 +12,8 @@ struct VideoReceiveStats {
     std::atomic<uint64_t> packets{0};
     std::atomic<uint64_t> lost{0};        // sequence numbers that went missing
     std::atomic<uint64_t> recovered{0};   // ...and later arrived (retransmitted)
+    std::atomic<uint64_t> rtxRecovered{0};  // unwrapped RFC 4588 RTX packets
+    std::atomic<uint64_t> fecRecovered{0};  // recovered by FlexFEC-03 XOR in 0 RTT
     std::atomic<uint64_t> nacks{0};       // NACK packets sent
     std::atomic<uint64_t> framesOut{0};
     std::atomic<uint64_t> framesDropped{0};  // incomplete, or waiting for a key frame

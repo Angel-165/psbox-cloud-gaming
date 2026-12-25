@@ -100,7 +100,7 @@ struct KartRaceConfig {
     TrackId trackId = TrackId::CircuitoPsbox;
     KartDifficulty difficulty = KartDifficulty::Cc100;
     int totalLaps = 3;
-    int numRacers = kDefaultRacers; // 1 Player + 7 AI Avatars (clamped 2..8)
+    int numRacers = kDefaultRacers; // Up to 8 racers (humans + AI backfill)
     float introSeconds = 0.0f;      // >0 plays Track Presentation Flyover before Countdown (3.6s in gameplay!)
     float countdownSeconds = 3.0f;
     std::string playerName = "Player";
@@ -109,12 +109,19 @@ struct KartRaceConfig {
     uint32_t seed = 0x50534258u;
     bool isCupRace = false;
     int cupRaceIndex = 0; // 0..3 within 4-race Campeonato
-    bool allCpu = false; // Spectator race: all slots use the regular racing AI.
+    bool allCpu = false;  // Spectator race: all slots use the regular racing AI.
+    // Loft Room / Online Versus (up to 8 independent human racers, each on their own device):
+    bool isRoomVersus = false;
+    std::array<bool, kMaxRacers> humanSlots{};
+    std::array<std::string, kMaxRacers> humanNames{};
+    std::array<AvatarConfig, kMaxRacers> humanAvatars{};
+    std::array<KartStyle, kMaxRacers> humanKartStyles{};
 };
 
 struct KartState {
     int index = 0;
     bool isPlayer = false;
+    int humanPlayerIndex = -1; // -1 AI, 0 Player 1, 1 Player 2
     std::string name;
     AvatarConfig avatar{};
     ui::Color kartColor = ui::rgba(230, 32, 32);           // Channel 1 (Main bodywork)
@@ -251,7 +258,14 @@ public:
 
     // Fixed-timestep simulation step (subdivides steps > 1/60s)
     void step(float dtSeconds, const KartInput& playerInput);
+    void step(float dtSeconds, const std::array<KartInput, kMaxRacers>& humanInputs);
     void skipIntro();
+
+    bool isRoomVersus() const { return isRoomVersus_; }
+    bool isProjected() const { return projected_; }
+    int humanCount() const;
+    void setSlotHuman(int slot, bool human);
+    void setSlotIdentity(int slot, const std::string& name, const AvatarConfig& avatar, const KartStyle& style);
 
     // Track & race queries
     const BakedTrackMap& track() const { return track_; }
@@ -300,13 +314,16 @@ public:
     // Deterministic test helper
     bool grantItemForTest(int racerIndex, KartItem item);
 
+    friend struct KartRoom;
+
 private:
     void beginRace(const KartRaceConfig& config);
     uint32_t nextRand();
     AvatarConfig makeRandomOpponentAvatar(int botIdx, uint32_t raceSeed);
     void spawnGrid(const KartRaceConfig& config, bool preserveCupRoster);
     void spawnItemBoxes();
-    void stepSubstep(float dt, const KartInput& playerInput, bool allowPlayerUseItem);
+    void stepSubstep(float dt, const std::array<KartInput, kMaxRacers>& humanInputs,
+                     const std::array<bool, kMaxRacers>& allowUseItem);
     void stepKartPhysics(int index, float dt, const KartInput& input);
     KartInput computeBotInput(int index, float dt);
     void useKartItem(int index);
@@ -330,7 +347,10 @@ private:
     int totalLaps_ = 3;
     int finishedCount_ = 0;
     int nextEntityId_ = 1;
-    bool prevPlayerUseItem_ = false;
+    std::array<bool, kMaxRacers> prevHumanUseItem_{};
+    bool isRoomVersus_ = false;
+    bool projected_ = false;
+    float roomFinishGraceSec_ = 0.0f;
     int pendingWinGold_ = 0;
     bool winGoldAwarded_ = false;
     bool cupPointsFinalized_ = false;

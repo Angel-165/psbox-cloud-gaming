@@ -103,4 +103,25 @@ std::atomic<uint64_t> g_xboxButtonUntil{0};
 std::atomic<bool> g_restartWanted{false};
 std::atomic<bool> g_quit{false};
 
+namespace {
+std::mutex s_accountStatusMutex;
+AccountStatusSnapshot s_accountStatus;
+}  // namespace
+
+AccountStatusSnapshot accountStatusSnapshot() {
+    std::lock_guard<std::mutex> lock(s_accountStatusMutex);
+    return s_accountStatus;
+}
+
+void setAccountStatusSnapshot(const AccountStatusSnapshot& snapshot) {
+    std::lock_guard<std::mutex> lock(s_accountStatusMutex);
+    s_accountStatus = snapshot;
+}
+
+void updateAccountStatus(const std::function<void(AccountStatusSnapshot&)>& fn) {
+    if (!fn) return;
+    std::lock_guard<std::mutex> lock(s_accountStatusMutex);
+    fn(s_accountStatus);
+}
+
 }  // namespace xc::app

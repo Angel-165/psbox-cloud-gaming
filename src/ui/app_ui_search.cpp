@@ -117,8 +117,36 @@ void AppUi::runSearch(bool keepPosition, const std::string* focusedPidOverride,
     std::vector<Hit> hits;
     for (const auto& t : tab_ == Tab::GamePass ? gamePassPool_ : libraryPool_) {
         if (hidden_.count(t.productId) || storeUnavailableLocked(t)) continue;
-        if (tab_ == Tab::GamePass && filterPlan_ != 4) {
-            if (filterPlan_ == 0) {
+        // Provider scope: explicit Filter::Provider overrides; otherwise default to active MasterTab when initialized.
+        if (filterProvider_ == 1 && t.provider != provider::ProviderKind::XboxCloud) continue;
+        if (filterProvider_ == 2 && t.provider != provider::ProviderKind::GeForceNow) continue;
+        if (filterProvider_ == 0 && accountStatusInitialized_ && !matchesMasterTabLocked(t)) continue;
+
+        const bool isGfnSearch = (accountStatusInitialized_ && masterTab_ == MasterTab::GeForceNow && filterProvider_ == 0) ||
+                                 (filterProvider_ == 2);
+        if (isGfnSearch) {
+            static const char* kGfnStoreCodes[] = {"", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG"};
+            if (filterGfnStore_ > 0 && filterGfnStore_ < static_cast<int>(std::size(kGfnStoreCodes))) {
+                const std::string want = kGfnStoreCodes[filterGfnStore_];
+                auto storeMatch = [&](const std::string& s) {
+                    std::string up = s;
+                    for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                    return up.find(want) != std::string::npos;
+                };
+                bool hitStore = storeMatch(t.storePlatform);
+                for (const auto& sv : t.storeVariants) {
+                    if (storeMatch(sv.store)) { hitStore = true; break; }
+                }
+                if (!hitStore) continue;
+            }
+            if (filterFree_ && !(t.freeToPlay || t.freeInStore)) continue;
+            if (filterGfnOwned_ && !(!t.purchasable && !t.freeToPlay)) continue;
+        } else if (tab_ == Tab::GamePass && filterPlan_ != 4) {
+            if (t.provider == provider::ProviderKind::GeForceNow) {
+                // An explicit Xbox plan excludes GFN. The default search
+                // must never filter NVIDIA games by the Xbox subscription.
+                if (filterPlan_ != 0) continue;
+            } else if (filterPlan_ == 0) {
                 uint8_t myPlan = xcloud::planTier(subscription_);
                 bool inPlan = (myPlan > 0) ? xcloud::planIncludes(myPlan, t.plan, t.freeInStore) : true;
                 if (!t.freeInStore && !t.playable && !inPlan) continue;
@@ -130,26 +158,28 @@ void AppUi::runSearch(bool keepPosition, const std::string* focusedPidOverride,
                 if (!xcloud::planIncludes(want, t.plan, t.freeInStore)) continue;
             }
         }
-        if (filterConsole_ && t.platform != kConsoleCodes[filterConsole_]) continue;
+        if (!isGfnSearch && filterConsole_ && t.platform != kConsoleCodes[filterConsole_]) continue;
         if (filterMouseKeyboard_ && !t.mouseKeyboard) continue;
         // Play mode and language need the full details: a game without them
         // yet comes in when they arrive.
         static constexpr uint32_t kModeBits[] = {0, xcloud::kModeSingle, xcloud::kModeOnlineMulti, xcloud::kModeOnlineCoop,
                                                  xcloud::kModeLocal};
-        if (filterMode_ == kLoftCompatibleMode) {
-            if (loftMultiplayerCompatibility(t.productId) != LoftMultiplayerStatus::Confirmed) continue;
-        } else if (filterMode_ && !(t.modes & kModeBits[filterMode_])) {
-            continue;
+        if (!isGfnSearch) {
+            if (filterMode_ == kLoftCompatibleMode) {
+                if (loftMultiplayerCompatibility(t.productId) != LoftMultiplayerStatus::Confirmed) continue;
+            } else if (filterMode_ && !(t.modes & kModeBits[filterMode_])) {
+                continue;
+            }
+            if (filterLanguage_ == 1 && !(t.languages & (xcloud::kLangInterface | xcloud::kLangSubtitles))) continue;
+            if (filterLanguage_ == 2 && !(t.languages & xcloud::kLangAudio)) continue;
         }
-        if (filterLanguage_ == 1 && !(t.languages & (xcloud::kLangInterface | xcloud::kLangSubtitles))) continue;
-        if (filterLanguage_ == 2 && !(t.languages & xcloud::kLangAudio)) continue;
         if (!filterGenre_.empty() && std::find(t.categories.begin(), t.categories.end(), filterGenre_) == t.categories.end())
             continue;
         if (filterPublisher_ && !matchesPublisher(t.publisher, filterPublisher_))
             continue;
         auto price = prices_.find(t.productId);
         bool priced = price != prices_.end();
-        if (tab_ == Tab::Library) {
+        if (!isGfnSearch && tab_ == Tab::Library) {
             if (filterWishlist_ && !wishlist_.count(t.productId)) continue;
             // Free-to-play: free in the store and no regular price. A paid
             // game given away (price 0 now, regular price above 0) is a
@@ -283,6 +313,7 @@ int AppUi::filterSelectedPublic(Filter f) const {
     if (f == Filter::Cheapest) return filterCheapest_ ? 1 : 0;
     if (f == Filter::MouseKeyboard) return filterMouseKeyboard_ ? 1 : 0;
     if (f == Filter::Wishlist) return filterWishlist_ ? 1 : 0;
+    if (f == Filter::GfnOwned) return filterGfnOwned_ ? 1 : 0;
     return filterSelected(f);
 }
 
@@ -292,34 +323,53 @@ bool AppUi::filterOnPublic(Filter f) const {
 }
 
 bool AppUi::anyFilter() const {
-    // Caller holds mutex_. Free and Lowest price only count in "Your games";
+    // Caller holds mutex_. Free and Lowest price only count in "Your games" (or Free/Owned in GFN);
     // Plan only in Game Pass.
+    if (accountStatusInitialized_ && masterTab_ == MasterTab::GeForceNow) {
+        return filterGfnStore_ > 0 || filterFree_ || filterGfnOwned_ || filterProvider_ ||
+               filterMouseKeyboard_ || !filterGenre_.empty() || filterPublisher_;
+    }
     bool library = tab_ == Tab::Library && (filterFree_ || filterCheapest_ || filterWishlist_);
     bool gamePass = tab_ == Tab::GamePass && filterPlan_ > 0;
-    return library || gamePass || filterConsole_ || filterMouseKeyboard_ || filterMode_ || !filterGenre_.empty() ||
+    return library || gamePass || filterConsole_ || filterProvider_ || filterMouseKeyboard_ || filterMode_ || !filterGenre_.empty() ||
            filterPublisher_ || filterLanguage_;
 }
 
 std::vector<AppUi::Filter> AppUi::filterRow(int row) const {
-    // Caller holds mutex_. Prices only matter in "Your games" (Game Pass
-    // games aren't bought).
+    // Caller holds mutex_.
+    if (accountStatusInitialized_ && masterTab_ == MasterTab::GeForceNow) {
+        const bool bothConnected = accountStatus_.xboxConnected && accountStatus_.gfnConnected;
+        if (row == 0) return {Filter::GfnStore, Filter::Free, Filter::GfnOwned};
+        if (row == 1) return {Filter::Genre, Filter::Publisher, Filter::MouseKeyboard};
+        if (row == 2 && bothConnected) return {Filter::Provider};
+        return {};
+    }
+    const bool showProvider = accountStatus_.gfnConnected;
     if (tab_ == Tab::GamePass) {
         if (row == 0) return {Filter::Plan, Filter::Console, Filter::MouseKeyboard};
         if (row == 1) return {Filter::Mode, Filter::Genre, Filter::Publisher};
-        if (row == 2) return {Filter::Language};
+        if (row == 2) {
+            if (showProvider) return {Filter::Provider, Filter::Language};
+            return {Filter::Language};
+        }
         return {};
     }
     if (row == 0) return {Filter::Wishlist, Filter::Free, Filter::Cheapest};
     if (row == 1) return {Filter::Mode, Filter::Genre, Filter::Publisher};
-    if (row == 2) return {Filter::Console, Filter::Language, Filter::MouseKeyboard};
+    if (row == 2) {
+        if (showProvider) return {Filter::Provider, Filter::Console, Filter::Language, Filter::MouseKeyboard};
+        return {Filter::Console, Filter::Language, Filter::MouseKeyboard};
+    }
     return {};
 }
 
 std::vector<std::string> AppUi::poolGenres() const {
     // Caller holds mutex_.
     std::map<std::string, int> count;
-    for (const auto& t : tab_ == Tab::GamePass ? gamePassPool_ : libraryPool_)
+    for (const auto& t : tab_ == Tab::GamePass ? gamePassPool_ : libraryPool_) {
+        if (accountStatusInitialized_ && filterProvider_ == 0 && !matchesMasterTabLocked(t)) continue;
         for (const auto& c : t.categories) ++count[c];
+    }
     std::vector<std::pair<int, std::string>> order;
     for (const auto& [g, n] : count) order.push_back({-n, g});
     std::sort(order.begin(), order.end());
@@ -333,6 +383,8 @@ std::vector<std::string> AppUi::filterOptions(Filter f) const {
     switch (f) {
     case Filter::Plan: return {tr(Str::PlanMine), "Ultimate", "Premium", "Essential", tr(Str::PlanAll)};
     case Filter::Console: return {tr(Str::FilterAllConsoles), "SERIES X|S", "XBOX ONE", "XBOX 360"};
+    case Filter::Provider: return {tr(Str::ProviderFilterAll), tr(Str::XboxCloudName), tr(Str::GeForceNowName)};
+    case Filter::GfnStore: return {tr(Str::GfnStoreAll), "Steam", "Epic Games", "Ubisoft", "Xbox", "EA", "GOG"};
     case Filter::Mode:
         return {tr(Str::ModeAll), tr(Str::ModeSingle), tr(Str::ModeOnlineMulti), tr(Str::ModeOnlineCoop),
                 tr(Str::ModeLocal), tr(Str::ModeLoftCompatible)};
@@ -370,6 +422,8 @@ int AppUi::filterSelected(Filter f) const {
     // Caller holds mutex_.
     if (f == Filter::Plan) return filterPlan_;
     if (f == Filter::Console) return filterConsole_;
+    if (f == Filter::Provider) return filterProvider_;
+    if (f == Filter::GfnStore) return filterGfnStore_;
     if (f == Filter::Mode) return filterMode_;
     if (f == Filter::Publisher) return filterPublisher_;
     if (f == Filter::Language) return filterLanguage_;
@@ -390,6 +444,9 @@ void AppUi::applyFilterLocked(Filter f, int index) {
     // Caller holds mutex_.
     if (f == Filter::Plan) filterPlan_ = index;
     if (f == Filter::Console) filterConsole_ = index;
+    if (f == Filter::Provider) filterProvider_ = (index >= 0 && index <= 2) ? index : 0;
+    if (f == Filter::GfnStore) filterGfnStore_ = (index >= 0 && index <= 6) ? index : 0;
+    if (f == Filter::GfnOwned) filterGfnOwned_ = index != 0;
     if (f == Filter::Mode) filterMode_ = index >= 0 && index <= kLoftCompatibleMode ? index : 0;
     if (f == Filter::Publisher) filterPublisher_ = index;
     if (f == Filter::Language) filterLanguage_ = index;
@@ -417,8 +474,9 @@ std::string AppUi::filterText(Filter f) const {
     if (f == Filter::MouseKeyboard) return tr(Str::FilterMouseKeyboard);
     if (f == Filter::Cheapest) return tr(Str::FilterCheapest);
     if (f == Filter::Wishlist) return tr(Str::Wishlist);
+    if (f == Filter::GfnOwned) return tr(Str::YourGames);
     int sel = filterSelected(f);
-    if (sel > 0 || f == Filter::Console) {
+    if (sel > 0 || f == Filter::Console || f == Filter::Provider || f == Filter::GfnStore) {
         auto options = filterOptions(f);
         if (sel < static_cast<int>(options.size())) return options[static_cast<size_t>(sel)];
     }
@@ -435,6 +493,7 @@ bool AppUi::filterOn(Filter f) const {
     if (f == Filter::Cheapest) return filterCheapest_;
     if (f == Filter::MouseKeyboard) return filterMouseKeyboard_;
     if (f == Filter::Wishlist) return filterWishlist_;
+    if (f == Filter::GfnOwned) return filterGfnOwned_;
     return filterSelected(f) > 0;
 }
 
@@ -449,6 +508,7 @@ void AppUi::pressFilter(Filter f) {
         else if (f == Filter::MouseKeyboard) filterMouseKeyboard_ ^= true;
         else if (f == Filter::Cheapest) filterCheapest_ ^= true;
         else if (f == Filter::Wishlist) filterWishlist_ ^= true;
+        else if (f == Filter::GfnOwned) filterGfnOwned_ ^= true;
         runSearch();
     }
     dirty_ = true;
@@ -456,12 +516,17 @@ void AppUi::pressFilter(Filter f) {
 
 bool AppUi::wantsTextInput() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (wantsOskTextInputLocked()) return true;
     if (screen_ == Screen::Loft && !reportOpen_ && loft_ && loft_->wantsTextInput()) return true;
     return screen_ == Screen::Home && searching_ && searchOnKeys_ && filterList_ < 0 && keyRow_ <= kKeyRows;
 }
 
 void AppUi::typeText(std::string_view utf8) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (wantsOskTextInputLocked()) {
+        typeOskTextLocked(utf8);
+        return;
+    }
     if (screen_ == Screen::Loft && !reportOpen_ && loft_ && loft_->wantsTextInput()) {
         loft_->typeText(utf8);
         dirty_ = true;
@@ -520,8 +585,8 @@ std::vector<int> AppUi::keyCenters(int row) const {
         int r = row - kKeyRows - 1;
         auto chips = filterRow(r);
         int n = static_cast<int>(chips.size());
-        constexpr int kCols = 3;
-        int w = (kKeysW - kChipGap * (kCols - 1)) / kCols;
+        int cols = std::max(3, n);
+        int w = (kKeysW - kChipGap * (cols - 1)) / cols;
         for (int k = 0; k < n; ++k) out.push_back(kMargin + k * (w + kChipGap) + w / 2);
     }
     return out;

@@ -8,6 +8,7 @@
 #include "input/controller.h"
 #include "input/kbm.h"
 #include "stream/stream_session.h"
+#include "stream/stream_transport.h"
 #include "xcloud/gssv.h"
 
 #include <functional>
@@ -31,6 +32,7 @@ extern std::atomic<uint64_t> g_lastVideoPresentMs;
 struct AudioLatency {
     uint64_t nextMs = 0, calmSinceMs = 0;
     int targetMs = 40;
+    int packetMs = 20;
     bool warm = false;  // past the first 3 s, while the queue fills
     size_t lows[5] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};  // each second's lowest
     size_t lowNext = 0;
@@ -42,12 +44,16 @@ struct AudioLatency {
     uint64_t holdUntilMs = 0, holds = 0;
     static constexpr uint64_t kHoldMs = 120;  // a gap this long between packets is one
     void noteHold(uint64_t now, uint64_t gapMs);
+    void setPacketMs(int ms);
+    int minTargetMs() const;
+    int maxTargetMs() const;
     void reset();
     void update(uint64_t now, media::AudioQueue* queue = nullptr);
 };
 
 class StreamPlayer {
 public:
+    explicit StreamPlayer(stream::IStreamSignaling& signaling);
     explicit StreamPlayer(xcloud::GssvClient& gssv);
     ~StreamPlayer();
 
@@ -179,6 +185,8 @@ public:
     void setDecodeThreads(int threads);
     // Before start(): the video bitrate offered to the server, in Mbps (0: the tier's).
     void setMaxBitrate(int mbps);
+    // Before start(): media-level SDP `b=AS:<kbps>` cap for xCloud client-offer streams (0: omit).
+    void setSdpVideoBitrateKbps(uint32_t kbps);
     // Test: hold back this percentage of the video packets (see H264Receiver).
     void setSimulatedLoss(int percent);
     // Before start(): also run every frame through the PS5's hardware

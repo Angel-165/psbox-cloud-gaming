@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "app/updater.h"
 #include "util/json.h"
 
 #include <cctype>
@@ -11,6 +12,23 @@
 #include <vector>
 
 namespace xc::app {
+
+// The service derives this same key from the verified NVIDIA /userinfo sub.
+// It is only an expected response key and profile filename, never proof of identity.
+inline std::string loftGfnAccountId(const std::string& subject) {
+    if (subject.empty() || subject.size() > 255) return {};
+    for (unsigned char c : subject) if (c < 33 || c > 126) return {};
+    return "gfn-" + sha256Hex(subject);
+}
+
+inline bool trustedLoftGfnOrigin(std::string_view origin, std::string_view privateCa,
+                                 std::string_view addressOverride) {
+    return origin == "https://psboxcloudgaming.duckdns.org:10443" &&
+           privateCa.empty() && addressOverride.empty();
+}
+
+void setLoftGfnAccount(const std::string& subject, const std::string& accessToken);
+std::string activeLoftAccountId();
 
 struct LoftPresenceMeta {
     std::string platform;
@@ -23,13 +41,15 @@ struct LoftPresenceMeta {
     bool dualScreen = false;
     std::vector<std::string> features;
     std::string objectActivity;
+    std::string psboxDisplayName;
 
     bool operator==(const LoftPresenceMeta& o) const {
         return platform == o.platform && subscription == o.subscription &&
                streaming == o.streaming && streamGame == o.streamGame &&
                screen == o.screen && appVersion == o.appVersion &&
                clientSessionId == o.clientSessionId && dualScreen == o.dualScreen &&
-               features == o.features && objectActivity == o.objectActivity;
+               features == o.features && objectActivity == o.objectActivity &&
+               psboxDisplayName == o.psboxDisplayName;
     }
     bool operator!=(const LoftPresenceMeta& o) const { return !(*this == o); }
 };
@@ -127,6 +147,7 @@ inline json::Value buildLoftPresencePayload(const LoftPresenceMeta& meta) {
     if (!meta.clientSessionId.empty()) payload.set("clientSessionId", meta.clientSessionId);
     payload.set("dualScreen", meta.dualScreen);
     payload.set("objectActivity", meta.objectActivity);
+    if (!meta.psboxDisplayName.empty()) payload.set("psboxDisplayName", meta.psboxDisplayName);
     if (!meta.features.empty()) {
         auto featuresArr = json::Value::array();
         for (const auto& f : meta.features) {

@@ -37,6 +37,9 @@ std::string g_priceXblAuth, g_priceXuid;      // g_priceMutex
 std::set<std::string> g_notifiedSale;
 std::unique_ptr<xcloud::GssvClient> g_queueClient;  // g_priceMutex
 platform::Thread g_priceThread;
+platform::Thread g_achPrefetchThread;
+std::atomic<bool> g_achPrefetchDone{true};
+std::atomic<uint64_t> g_achPrefetchGen{0};
 std::atomic<bool> g_stopPrices{false};
 std::atomic<bool> g_pricesEnded{false};  // the loop returned: joining won't wait
 std::atomic<bool> g_priceSyncPaused{false};
@@ -69,11 +72,20 @@ void startPriceLoop() {
 
 bool stopPriceLoop(uint32_t ms) {
     g_stopPrices = true;
-    if (!g_priceThread.joinable()) return true;
-    // Its pauses check the flag every 300 ms; a request may take longer.
-    for (uint64_t start = platform::nowMs(); !g_pricesEnded && platform::nowMs() - start < ms;) platform::sleepMs(20);
-    if (!g_pricesEnded) return false;
-    g_priceThread.join();
+    ++g_achPrefetchGen;
+    const uint64_t start = platform::nowMs();
+    if (g_priceThread.joinable()) {
+        // Its pauses check the flag every 300 ms; a request may take longer.
+        for (; !g_pricesEnded && platform::nowMs() - start < ms;) platform::sleepMs(20);
+        if (!g_pricesEnded) return false;
+        g_priceThread.join();
+    }
+    if (g_achPrefetchThread.joinable()) {
+        for (; !g_achPrefetchDone.load(std::memory_order_acquire) && platform::nowMs() - start < ms;)
+            platform::sleepMs(20);
+        if (!g_achPrefetchDone.load(std::memory_order_acquire)) return false;
+        g_achPrefetchThread.join();
+    }
     return true;
 }
 
@@ -160,7 +172,8 @@ void priceLoop() {
         }
         // The open page's description, for games that only have the light
         // catalog data (games to buy, search results).
-        if (std::string rawId = market.empty() ? std::string() : g_ui->detailWanted(platform::nowMs()); !rawId.empty()) {
+        if (std::string rawId = market.empty() ? std::string() : g_ui->detailWanted(platform::nowMs());
+            !rawId.empty() && rawId.rfind("gfn:", 0) != 0) {
             const std::string id = xcloud::normalizeProductId(rawId);
             std::map<std::string, xcloud::Product> full;
             std::string err;
@@ -173,7 +186,8 @@ void priceLoop() {
             XC_LOGI("details of %s: %s", id.c_str(), ok ? "ok" : err.empty() ? "not in the catalog" : err.c_str());
         }
         // Focused game on Home whose hero art is missing.
-        if (std::string rawId = market.empty() ? std::string() : g_ui->heroWanted(platform::nowMs()); !rawId.empty()) {
+        if (std::string rawId = market.empty() ? std::string() : g_ui->heroWanted(platform::nowMs());
+            !rawId.empty() && rawId.rfind("gfn:", 0) != 0) {
             const std::string id = xcloud::normalizeProductId(rawId);
             std::map<std::string, xcloud::Product> full;
             std::string err;
@@ -186,7 +200,8 @@ void priceLoop() {
             XC_LOGI("hero of %s: %s", id.c_str(), ok ? "ok" : err.empty() ? "not in the catalog" : err.c_str());
         }
         // The open page's queue estimate (a game the account can play).
-        if (std::string title = g_ui->queueWanted(platform::nowMs()); !title.empty()) {
+        if (std::string title = g_ui->queueWanted(platform::nowMs());
+            !title.empty() && title.rfind("gfn:", 0) != 0) {
             std::unique_ptr<xcloud::GssvClient> client;
             {
                 std::lock_guard<std::mutex> lock(g_priceMutex);
@@ -207,25 +222,47 @@ void priceLoop() {
             }
             const std::string achCacheDir = platform::dataDir() + "/cache/achievements";
             auto spawnIconPrefetch = [achCacheDir](std::string titleId, xcloud::TitleAchievements snapshot) {
-                static std::atomic<uint64_t> s_prefetchGen{0};
-                const uint64_t myGen = ++s_prefetchGen;
-                std::thread([achCacheDir, titleId = std::move(titleId), snapshot = std::move(snapshot), myGen]() {
-                    // Yield briefly so the JSON response is immediately visible, then cache any missing icons
-                    size_t downloaded = 0;
-                    for (const auto& item : snapshot.items) {
-                        if (g_quit.load(std::memory_order_relaxed) || s_prefetchGen.load(std::memory_order_relaxed) != myGen) break;
-                        if (item.iconUrl.empty() || !xcloud::isSafeAchievementCacheToken(item.id)) continue;
-                        const std::string path = xcloud::achievementIconCachePath(achCacheDir, titleId, item.id);
-                        if (path.empty() || fs::isFile(path)) continue;
-                        std::string bytes;
-                        if (xcloud::fetchAndCacheAchievementIcon(achCacheDir, titleId, item.id, item.iconUrl, bytes)) {
-                            ++downloaded;
-                        }
+                bool hasMissing = false;
+                for (const auto& item : snapshot.items) {
+                    if (item.iconUrl.empty() || !xcloud::isSafeAchievementCacheToken(item.id)) continue;
+                    const std::string path = xcloud::achievementIconCachePath(achCacheDir, titleId, item.id);
+                    if (!path.empty() && !fs::isFile(path)) {
+                        hasMissing = true;
+                        break;
                     }
-                    if (downloaded > 0) {
-                        XC_LOGI("achievements cache: prefetched %zu icon(s) for %s", downloaded, titleId.c_str());
-                    }
-                }).detach();
+                }
+                if (!hasMissing) return;
+
+                const uint64_t myGen = ++g_achPrefetchGen;
+                if (g_achPrefetchThread.joinable()) {
+                    if (!g_achPrefetchDone.load(std::memory_order_acquire)) return;
+                    g_achPrefetchThread.join();
+                }
+                g_achPrefetchDone.store(false, std::memory_order_release);
+                if (!platform::startThread(g_achPrefetchThread,
+                                           [achCacheDir, titleId = std::move(titleId), snapshot = std::move(snapshot), myGen]() {
+                                               size_t downloaded = 0;
+                                               for (const auto& item : snapshot.items) {
+                                                   if (g_quit.load(std::memory_order_relaxed) ||
+                                                       g_stopPrices.load(std::memory_order_relaxed) ||
+                                                       g_achPrefetchGen.load(std::memory_order_relaxed) != myGen)
+                                                       break;
+                                                   if (item.iconUrl.empty() || !xcloud::isSafeAchievementCacheToken(item.id)) continue;
+                                                   const std::string path = xcloud::achievementIconCachePath(achCacheDir, titleId, item.id);
+                                                   if (path.empty() || fs::isFile(path)) continue;
+                                                   std::string bytes;
+                                                   if (xcloud::fetchAndCacheAchievementIcon(achCacheDir, titleId, item.id, item.iconUrl, bytes)) {
+                                                       ++downloaded;
+                                                   }
+                                               }
+                                               if (downloaded > 0) {
+                                                   XC_LOGI("achievements cache: prefetched %zu icon(s) for %s", downloaded, titleId.c_str());
+                                               }
+                                               g_achPrefetchDone.store(true, std::memory_order_release);
+                                           }, 512u << 10)) {
+                    g_achPrefetchDone.store(true, std::memory_order_release);
+                    XC_LOGW("achievements cache: failed to start icon prefetch thread");
+                }
             };
 
             // Instant persistent disk cache hit (zero wait on repeat launches / while in queue!)
@@ -274,10 +311,21 @@ void priceLoop() {
             platform::sleepMs(300);
             continue;
         }
-        for (auto& id : ids) id = xcloud::normalizeProductId(id);
+        std::vector<std::string> xboxIds;
+        xboxIds.reserve(ids.size());
+        for (const auto& raw : ids) {
+            if (raw.rfind("gfn:", 0) == 0) continue;
+            std::string norm = xcloud::normalizeProductId(raw);
+            if (!norm.empty()) xboxIds.push_back(std::move(norm));
+        }
+        if (xboxIds.empty()) {
+            flushCache();
+            platform::sleepMs(300);
+            continue;
+        }
         std::map<std::string, xcloud::Price> rawGot;
         std::string err;
-        bool fetched = xcloud::fetchPrices(ids, market, language, rawGot, err);
+        bool fetched = xcloud::fetchPrices(xboxIds, market, language, rawGot, err);
         std::map<std::string, xcloud::Price> got;
         for (const auto& [rawId, pr] : rawGot) got[xcloud::normalizeProductId(rawId)] = pr;
         // A region can change while the request is in flight (including BR -> JP -> BR).

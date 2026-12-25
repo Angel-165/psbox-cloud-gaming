@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 RafaelNGP
 cmake_minimum_required(VERSION 3.20)
-project(xcloud_ps5 VERSION 1.9.9 LANGUAGES C CXX)
+project(xcloud_ps5 VERSION 2.0.0 LANGUAGES C CXX)
 if(WIN32)
     enable_language(RC)
 endif()
@@ -57,10 +57,13 @@ add_library(xcloud_core STATIC
     src/util/fs.cpp
     src/net/socket.cpp
     src/net/http.cpp
+    src/net/websocket.cpp
     src/auth/msa.cpp
     src/auth/xbox_live.cpp
     src/auth/auth_manager.cpp
+    src/auth/gfn_auth.cpp
     src/auth/account_seal.cpp
+    src/gfn/gfn_client.cpp
     src/xcloud/gssv.cpp
     src/xcloud/catalog.cpp
     src/xcloud/titlehub.cpp
@@ -132,12 +135,15 @@ endif()
 # --- WebRTC streaming: SDP/ICE, data channels, input reports ----------------
 add_library(xcloud_stream STATIC
     src/stream/h264_receiver.cpp
+    src/stream/video_repair.cpp
     src/stream/input_packet.cpp
     src/stream/loft_peer.cpp
     src/stream/net_diag.cpp
     src/stream/wifi_filler.cpp
     src/stream/rtcp_reporter.cpp
     src/stream/stream_session.cpp
+    src/stream/gfn_input.cpp
+    src/gfn/gfn_session.cpp
 )
 if(APPLE AND NOT IOS)
     # Here, not with the desktop backends: every program with the stream player needs it.
@@ -195,6 +201,14 @@ foreach(icon guitar)
         COMMENT "Embedding assets/icons/${icon}.svg")
     list(APPEND XC_BUILTIN_ICONS "${out}")
 endforeach()
+set(kbm_icon_out "${CMAKE_CURRENT_BINARY_DIR}/generated/icon_kbm_png.cpp")
+add_custom_command(
+    OUTPUT "${kbm_icon_out}"
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/kbm.png -DOUT=${kbm_icon_out}
+            -DNAME=xc_icon_kbm_png -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+    DEPENDS assets/icons/kbm.png cmake/embed_file.cmake
+    COMMENT "Embedding assets/icons/kbm.png")
+list(APPEND XC_BUILTIN_ICONS "${kbm_icon_out}")
 
 # The Smartglass WebUI (src/app/webui/{index.html,style.css,app.js}), assembled and embedded at build time.
 set(XC_BUILTIN_WEBUI "${CMAKE_CURRENT_BINARY_DIR}/generated/webui_index_html.cpp")
@@ -242,6 +256,7 @@ add_library(xcloud_ui STATIC
     src/ui/brand.cpp
     src/app/library.cpp
     src/app/library_sync.cpp
+    src/app/catalog_composer.cpp
     src/app/settings.cpp
     src/app/settings_manager.cpp
     src/ui/components/web_control_card.cpp
@@ -388,9 +403,16 @@ elseif(XC_TARGET_PS4)
         src/platform/ps4/trophy_backend_ps4.cpp
         # In the executable itself, so its definitions always replace libkernel's.
         src/platform/ps4/pthread_abi_ps4.c
-        # H.264 SPS parser and colour policy from XCloud4 (GPL-3.0-only).
+        # H.264 SPS parser, colour policy and GPU NV12->RGBA compute converter from XCloud4 (GPL-3.0-only).
         src/platform/ps4/xcloud4/stream_sps.c
         src/platform/ps4/xcloud4/stream_color_policy.c
+        src/platform/ps4/xcloud4/gpu_convert.c
+        src/platform/ps4/xcloud4/gpu_quality_ref.c
+    )
+    set_source_files_properties(
+        src/platform/ps4/xcloud4/gpu_convert.c
+        src/platform/ps4/xcloud4/gpu_quality_ref.c
+        PROPERTIES COMPILE_DEFINITIONS "X4_PUBLIC=1"
     )
     set_target_properties(xcloud_ps4.elf PROPERTIES
         LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ps4/link.x"

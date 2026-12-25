@@ -3,9 +3,11 @@
 #include <cstdint>
 #include "stream/stream_session.h"
 
+#include "stream/gfn_input.h"
 #include "stream/h264_receiver.h"
 #include "stream/net_diag.h"
 #include "stream/rtcp_reporter.h"
+#include "stream/video_repair.h"
 
 #include "platform/platform.h"
 #include "util/json.h"
@@ -15,12 +17,16 @@
 
 #include "net/socket.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -66,6 +72,28 @@ std::vector<std::string> midsInOrder(const std::string& sdp) {
     return mids;
 }
 
+bool parseRtxApt(const std::vector<std::string>& fmtps, int& outApt) {
+    for (const auto& line : fmtps) {
+        std::string lower = line;
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        size_t pos = 0;
+        while ((pos = lower.find("apt=", pos)) != std::string::npos) {
+            const bool boundary = (pos == 0 || lower[pos - 1] == ';' || lower[pos - 1] == ' ' || lower[pos - 1] == '\t');
+            pos += 4;
+            if (!boundary) continue;
+            int apt = -1;
+            const char* begin = lower.data() + pos;
+            const char* end = lower.data() + lower.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, apt);
+            if (ec == std::errc{} && ptr != begin && apt >= 0) {
+                outApt = apt;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void initRtcLogging() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -97,12 +125,14 @@ bool decodeTeredo(const std::string& ipv6, std::string& ipv4, int& port) {
 }
 
 struct StreamSession::Impl {
-    xcloud::GssvClient& gssv;
+    IStreamSignaling& signaling;
+    StreamTransportConfig transportCfg;
     StreamCallbacks cb;
     StreamOptions opt;
 
     std::shared_ptr<rtc::PeerConnection> pc;
-    std::shared_ptr<rtc::DataChannel> chat, control, input, message;
+    std::shared_ptr<rtc::DataChannel> chat, control, controlPartial, input, inputReliable, message;
+    std::vector<std::shared_ptr<rtc::DataChannel>> extraChannels;
     std::shared_ptr<rtc::Track> audio, video;
 
     std::mutex mutex;
@@ -110,8 +140,12 @@ struct StreamSession::Impl {
     std::vector<rtc::Candidate> localCandidates;
     bool gatheringDone = false;
     bool handshakeDone = false;
+    bool hasRemoteApplication = false;
     bool failed = false;
     std::string failReason;
+
+    std::mutex gfnInputMutex;
+    GfnInputEncoder gfnInput;
 
     std::atomic<bool> open{false};
     std::atomic<bool> resolutionPending{false};  // 1440: asked at the first video frame
@@ -120,7 +154,15 @@ struct StreamSession::Impl {
     std::atomic<bool> closedNotified{false};
     std::atomic<uint32_t> inputSequence{1};
     uint64_t lastKeepaliveMs = 0;
+    uint64_t lastGfnInputHeartbeatMs = 0;
+    uint64_t gfnStreamStartMs = 0;
+    uint32_t gfnQosSequence = 0;
     std::atomic<bool> keepaliveInFlight{false};
+    std::mutex keepaliveMutex;
+    std::condition_variable keepaliveCv;
+    bool keepaliveWorkerStarted = false;
+    bool keepaliveRequested = false;
+    bool keepaliveStop = false;
     platform::Thread keepaliveThread;
     uint64_t lastKeyframeMs = 0;
     VideoReceiveStats videoStats;
@@ -167,7 +209,8 @@ struct StreamSession::Impl {
     bool loggedFirstView = false;
     bool loggedFirstMenu = false;
 
-    Impl(xcloud::GssvClient& g, StreamCallbacks c, StreamOptions o) : gssv(g), cb(std::move(c)), opt(o) {}
+    Impl(IStreamSignaling& s, StreamCallbacks c, StreamOptions o)
+        : signaling(s), transportCfg(s.transportConfig()), cb(std::move(c)), opt(std::move(o)) {}
 
     double nowMs() const { return stream::clockMs(); }
 
@@ -198,12 +241,16 @@ struct StreamSession::Impl {
         }
     }
 
-    static void sendBinary(const std::shared_ptr<rtc::DataChannel>& ch, const uint8_t* data, size_t size) {
-        if (!ch || !ch->isOpen() || !data || size == 0) return;
+    static bool sendBinary(const std::shared_ptr<rtc::DataChannel>& ch, const uint8_t* data, size_t size) {
+        if (!ch || !ch->isOpen() || !data || size == 0) return false;
         try {
+            // libdatachannel returns false for a buffered send. It has still
+            // accepted the packet, so the next report needs a new sequence.
             ch->send(reinterpret_cast<const rtc::byte*>(data), size);
+            return true;
         } catch (const std::exception& e) {
             XC_LOGW("send on %s: %s", ch->label().c_str(), e.what());
+            return false;
         }
     }
 
@@ -218,6 +265,41 @@ struct StreamSession::Impl {
     }
 
     // --- message channel -----------------------------------------------------
+
+    std::shared_ptr<rtc::DataChannel> snapshotInput() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return input;
+    }
+
+    std::shared_ptr<rtc::DataChannel> snapshotInputReliable() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return inputReliable ? inputReliable : input;
+    }
+
+    std::shared_ptr<rtc::DataChannel> snapshotControl() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return control;
+    }
+
+    std::shared_ptr<rtc::DataChannel> snapshotControlPartial() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return controlPartial;
+    }
+
+    std::shared_ptr<rtc::DataChannel> snapshotMessage() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return message;
+    }
+
+    std::shared_ptr<rtc::Track> snapshotVideo() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return video;
+    }
+
+    std::shared_ptr<rtc::Track> snapshotAudio() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return audio;
+    }
 
     std::string messageEnvelope(const std::string& target, const json::Value& content) {
         json::Value v = json::Value::object();
@@ -235,7 +317,7 @@ struct StreamSession::Impl {
         v.set("content", content.dump());
         v.set("id", id);
         v.set("cv", "");
-        sendText(message, v.dump());
+        sendText(snapshotMessage(), v.dump());
     }
 
     void cancelTransaction(const std::string& id) {
@@ -243,7 +325,7 @@ struct StreamSession::Impl {
         v.set("type", "ReceiverCancel");
         v.set("id", id);
         v.set("cv", "");
-        sendText(message, v.dump());
+        sendText(snapshotMessage(), v.dump());
     }
 
     void sendResolution(const std::string& alias) {
@@ -255,7 +337,7 @@ struct StreamSession::Impl {
         std::string base = alias;
         if (base.size() > 2 && base.compare(base.size() - 2, 2, "HQ") == 0) base.resize(base.size() - 2);
         // The user's own Xbox offers every tier on any plan: just the one asked for.
-        if (gssv.isHome() || opt.tierSequence == "hq" || opt.tierSequence == "late") base = alias;
+        if (signaling.isHome() || opt.tierSequence == "hq" || opt.tierSequence == "late") base = alias;
         // 1080HQ alone too, as the xbox.com client sends it: a plain "1080"
         // first pins the plain tier. Measured 2026-11-10 in a Fortnite match
         // (Brazil): 1080 then 1080HQ ~11.3 Mbps p50, QP ~28; 1080HQ alone
@@ -265,7 +347,7 @@ struct StreamSession::Impl {
             json::Value res = json::Value::object();
             res.set("message", "userRequestedResolutionUpdate");
             res.set("resolutionAlias", a);
-            sendText(control, res.dump());
+            sendText(snapshotControl(), res.dump());
             XC_LOGI("requested stream resolution %s", a.c_str());
         };
         send(base);
@@ -273,6 +355,7 @@ struct StreamSession::Impl {
     }
 
     void sendClientConfig() {
+        auto msgCh = snapshotMessage();
         json::Value ver = json::Value::array();
         ver.push(0);
         ver.push(2);
@@ -282,21 +365,21 @@ struct StreamSession::Impl {
         json::Value systemUis = json::Value::array();
         if (cb.textInput) systemUis.push(kShowVirtualKeyboard);
         ui.set("systemUis", systemUis);
-        sendText(message, messageEnvelope("/streaming/systemUi/configuration", ui));
+        sendText(msgCh, messageEnvelope("/streaming/systemUi/configuration", ui));
 
         json::Value install = json::Value::object();
         install.set("clientAppInstallId", kClientAppInstallId);
-        sendText(message, messageEnvelope("/streaming/properties/clientappinstallidchanged", install));
+        sendText(msgCh, messageEnvelope("/streaming/properties/clientappinstallidchanged", install));
 
         json::Value orientation = json::Value::object();
         orientation.set("orientation", 0);
-        sendText(message, messageEnvelope("/streaming/characteristics/orientationchanged", orientation));
+        sendText(msgCh, messageEnvelope("/streaming/characteristics/orientationchanged", orientation));
 
         json::Value touch = json::Value::object();
         touch.set("touchInputEnabled", false);
-        sendText(message, messageEnvelope("/streaming/characteristics/touchinputenabledchanged", touch));
+        sendText(msgCh, messageEnvelope("/streaming/characteristics/touchinputenabledchanged", touch));
 
-        sendText(message, messageEnvelope("/streaming/characteristics/clientdevicecapabilities", json::Value::object()));
+        sendText(msgCh, messageEnvelope("/streaming/characteristics/clientdevicecapabilities", json::Value::object()));
 
         // The picture's size, as the web client sends its video element's:
         // a 1440p tier needs a 1440p one (the display itself is 4K).
@@ -313,7 +396,7 @@ struct StreamSession::Impl {
         dims.set("safeAreaRight", w);
         dims.set("safeAreaBottom", h);
         dims.set("supportsCustomResolution", true);
-        sendText(message, messageEnvelope("/streaming/characteristics/dimensionschanged", dims));
+        sendText(msgCh, messageEnvelope("/streaming/characteristics/dimensionschanged", dims));
 
         // Last of the web client's handshake: the title isn't constrained.
         json::Value constrain = json::Value::object();
@@ -324,7 +407,7 @@ struct StreamSession::Impl {
         tx.set("id", uuid4());
         tx.set("target", "/streaming/title/constrain");
         tx.set("cv", "");
-        sendText(message, tx.dump());
+        sendText(msgCh, tx.dump());
     }
 
     void sendGamepadChanged(int index, bool added) {
@@ -336,7 +419,7 @@ struct StreamSession::Impl {
         v.set("message", "gamepadChanged");
         v.set("gamepadIndex", index);
         v.set("wasAdded", added);
-        sendText(control, v.dump());
+        sendText(snapshotControl(), v.dump());
     }
 
     void onHandshakeAck() {
@@ -344,7 +427,7 @@ struct StreamSession::Impl {
         json::Value auth = json::Value::object();
         auth.set("message", "authorizationRequest");
         auth.set("accessKey", kControlAccessKey);
-        sendText(control, auth.dump());
+        sendText(snapshotControl(), auth.dump());
         // Same sequence as the web client: reset slot 0, then attach the pad.
         sendGamepadChanged(0, true);
         sendGamepadChanged(0, false);
@@ -353,7 +436,7 @@ struct StreamSession::Impl {
         // xbox.com client sends it; the other tiers right away.
         if (opt.tierSequence == "none")
             XC_LOGI("stream resolution: none requested (tierseq=none)");
-        else if ((opt.resolutionAlias == "1440" && !gssv.isHome()) || opt.tierSequence == "late")
+        else if ((opt.resolutionAlias == "1440" && !signaling.isHome()) || opt.tierSequence == "late")
             resolutionPending = true;
         else if (!opt.resolutionAlias.empty())
             sendResolution(opt.resolutionAlias);
@@ -363,7 +446,7 @@ struct StreamSession::Impl {
         // packets), so announce 0 touch points by default like desktop
         // xbox.com/play. Announcing touch + toggling touchInputEnabled breaks
         // cross-platform games like Genshin Impact on the naming screen (#757).
-        sendBinary(input, clientMetadataReport(0, nowMs(), static_cast<uint8_t>(std::getenv("XC_TOUCH_POINTS") ? std::atoi(std::getenv("XC_TOUCH_POINTS")) : 0)));
+        sendBinary(snapshotInput(), clientMetadataReport(0, nowMs(), static_cast<uint8_t>(std::getenv("XC_TOUCH_POINTS") ? std::atoi(std::getenv("XC_TOUCH_POINTS")) : 0)));
         sendClientConfig();
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -465,12 +548,157 @@ struct StreamSession::Impl {
         return ch;
     }
 
+    void onNvstControl(const rtc::message_variant& m) {
+        const auto* bytes = std::get_if<rtc::binary>(&m);
+        if (!bytes) return;
+        forEachControlEvent(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size(), cb.vibration,
+                            [this](uint16_t code, uint32_t value) {
+            if (code == 0x0109) {
+                XC_LOGI("GFN server ended session (0x%08x)", static_cast<unsigned>(value));
+                fail("GeForce NOW server ended the session", false);
+            } else {
+                XC_LOGI("GFN session time warning (0x%04x): %u", static_cast<unsigned>(code),
+                        static_cast<unsigned>(value));
+            }
+        });
+    }
+
+    void sendGfnQos() {
+        if (!open || !transportCfg.clientOpensInput) return;
+        const auto ch = snapshotControlPartial();
+        if (!ch || !ch->isOpen()) return;
+        const auto packet = nvstQosPacket(gfnQosSequence + 1, platform::nowMs() - gfnStreamStartMs);
+        if (sendBinary(ch, packet.data(), packet.size())) {
+            if (++gfnQosSequence == 1) XC_LOGI("GFN NVST QoS 0x0207 first report sent");
+        }
+    }
+
+    void openNvstInput(const std::string& offer) {
+        // A GFN seat offers SCTP, but expects its two input channels to be
+        // opened locally. The reliable one delivers the input protocol version
+        // and expects the client to echo the 0x0e handshake packet back.
+        const std::string attr = "a=ri.partialReliableThresholdMs:";
+        auto pos = offer.find(attr);
+        int lifetimeMs = 0;
+        if (pos != std::string::npos) {
+            std::from_chars(offer.data() + pos + attr.size(), offer.data() + offer.size(), lifetimeMs);
+        }
+        if (lifetimeMs <= 0 || lifetimeMs > 65535) {
+            lifetimeMs = signaling.partialReliableThresholdMs();
+        }
+        if (lifetimeMs <= 0 || lifetimeMs > 65535) {
+            lifetimeMs = 300;
+        }
+        rtc::DataChannelInit partial;
+        partial.reliability.unordered = true;
+        partial.reliability.maxPacketLifeTime = std::chrono::milliseconds(lifetimeMs);
+        auto relCh = makeChannel("input_channel_v1", "");
+        auto partialCh = pc->createDataChannel("input_channel_partially_reliable", partial);
+        auto controlPartialCh = pc->createDataChannel("control_channel_partially_reliable", partial);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            inputReliable = relCh;
+            input = partialCh;
+            controlPartial = controlPartialCh;
+            gfnStreamStartMs = platform::nowMs();
+        }
+        controlPartialCh->onOpen([] { XC_LOGI("data channel control_channel_partially_reliable open"); });
+        controlPartialCh->onClosed([] { XC_LOGI("data channel control_channel_partially_reliable closed"); });
+        controlPartialCh->onMessage([this](rtc::message_variant m) { onNvstControl(m); });
+        partialCh->onOpen([] { XC_LOGI("data channel input_channel_partially_reliable open"); });
+        partialCh->onClosed([this] {
+            XC_LOGI("data channel input_channel_partially_reliable closed");
+            if (open) fail("data channel input_channel_partially_reliable closed");
+        });
+        partialCh->onMessage([this](rtc::message_variant m) { onNvstControl(m); });
+        relCh->onMessage([this](rtc::message_variant m) {
+            auto bytes = std::get_if<rtc::binary>(&m);
+            if (!bytes) return;
+            auto data = reinterpret_cast<const uint8_t*>(bytes->data());
+            bool handshake = false;
+            uint16_t protoVer = 2;
+            {
+                std::lock_guard<std::mutex> lock(gfnInputMutex);
+                handshake = gfnInput.acceptHandshake(data, bytes->size());
+                protoVer = gfnInput.protocolVersion();
+            }
+            if (handshake) {
+                // NVST requires echoing the 0x0e handshake packet back on
+                // input_channel_v1 before the server accepts input events.
+                sendBinary(snapshotInputReliable(), data, bytes->size());
+                XC_LOGI("GFN input handshake accepted (v%u, %zu bytes), echoed",
+                        static_cast<unsigned>(protoVer), bytes->size());
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (closed || failed) return;
+                    open = true;
+                    handshakeDone = true;
+                }
+                cv.notify_all();
+            } else {
+                onNvstControl(m);
+            }
+        });
+    }
+
+    void attachVideoTrackCallbacks(const std::shared_ptr<rtc::Track>& track) {
+        guard->self = this;
+        auto rx = std::make_shared<H264Receiver>(
+            [g = guard] {
+                std::lock_guard<std::mutex> lock(g->mutex);
+                if (!g->self || !g->self->open) return;
+                // Defer control data-channel send outside DtlsTransport::ReadCallback
+                // (which holds mSslMutex in MbedTLS).
+                g->self->keyframePending.store(true, std::memory_order_relaxed);
+            },
+            videoStats);
+        rx->setSimulatedLoss(opt.simulatedVideoLoss);
+        this->videoReceiver = rx;
+        videoReporter = std::make_shared<RtcpReporter>(90000, opt.maxBitrate);
+        rx->addToChain(videoReporter);
+        track->setMediaHandler(rx);
+        track->onFrame([this, weakRx = std::weak_ptr<H264Receiver>(rx)](rtc::binary data, rtc::FrameInfo info) {
+            static thread_local bool s_netPinned = false;
+            if (!s_netPinned) {
+                platform::setThreadAffinity(platform::ThreadRole::Network, "xcloud_net");
+                s_netPinned = true;
+            }
+            firstVideoSeen.store(true, std::memory_order_relaxed);
+            uint64_t now = platform::nowMs();
+            uint64_t last = lastVideoMs.exchange(now);
+            if (last && now - last >= 1500) {
+                XC_LOGI("picture back after %llu ms: announcing the controllers again",
+                        static_cast<unsigned long long>(now - last));
+                padsStale = true;
+            }
+            if (cb.video) {
+                auto lockedRx = weakRx.lock();
+                cb.video(reinterpret_cast<const uint8_t*>(data.data()), data.size(), info.timestamp,
+                         lockedRx ? lockedRx->firstPacketUs(info.timestamp) : 0);
+            }
+        });
+    }
+
     void createPeer() {
         initRtcLogging();
-        XC_LOGI("webrtc: createPeer starting");
+        XC_LOGI("webrtc: createPeer starting (remoteOffersFirst=%d, requiresXboxHandshake=%d)",
+                transportCfg.remoteOffersFirst ? 1 : 0, transportCfg.requiresXboxHandshake ? 1 : 0);
         if (std::string res = platform::diagnostics(); !res.empty()) XC_LOGI("webrtc: resources before the peer: %s", res.c_str());
         rtc::Configuration config;
         config.disableAutoNegotiation = true;
+        for (const auto& ice : transportCfg.iceServers) {
+            for (const auto& url : ice.urls) {
+                if (url.empty()) continue;
+                try {
+                    rtc::IceServer srv(url);
+                    if (!ice.username.empty()) srv.username = ice.username;
+                    if (!ice.credential.empty()) srv.password = ice.credential;
+                    config.iceServers.push_back(std::move(srv));
+                } catch (const std::exception& e) {
+                    XC_LOGW("ignoring ICE server %s: %s", url.c_str(), e.what());
+                }
+            }
+        }
         try {
             pc = std::make_shared<rtc::PeerConnection>(config);
         } catch (const std::exception& e) {
@@ -502,31 +730,255 @@ struct StreamSession::Impl {
         pc->onIceStateChange([](rtc::PeerConnection::IceState s) { XC_LOGI("webrtc: ICE state %s", named(s).c_str()); });
         pc->onStateChange([this](rtc::PeerConnection::State s) {
             XC_LOGI("peer connection state: %d (%s)", static_cast<int>(s), named(s).c_str());
-            if (s == rtc::PeerConnection::State::Connected && netdiag::enabled()) {
-                // The pair is read off this thread: the ICE agent may be busy on it.
-                try {
-                    std::thread([w = std::weak_ptr<rtc::PeerConnection>(pc)] {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                        auto p = w.lock();
-                        if (!p) return;
-                        rtc::Candidate local, remote;
-                        if (!p->getSelectedCandidatePair(&local, &remote)) {
-                            XC_LOGW("netdiag: no selected candidate pair");
-                            return;
-                        }
-                        // The local side by port only: a reflexive candidate would be the home's address.
-                        XC_LOGI("netdiag: stream path: local port %u -> server %s:%u",
-                                static_cast<unsigned>(local.port().value_or(0)), remote.address().value_or("?").c_str(),
-                                static_cast<unsigned>(remote.port().value_or(0)));
-                        if (auto port = local.port()) netdiag::watchSocket(*port);
-                    }).detach();
-                } catch (const std::exception& e) {
-                    XC_LOGW("netdiag: failed to spawn probe thread (%s)", e.what());
+            if (s == rtc::PeerConnection::State::Connected) {
+                if (!transportCfg.requiresXboxHandshake && !hasRemoteApplication) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        handshakeDone = true;
+                    }
+                    open = true;
+                    cv.notify_all();
+                }
+                if (netdiag::enabled()) {
+                    // The pair is read off this thread: the ICE agent may be busy on it.
+                    try {
+                        std::thread([w = std::weak_ptr<rtc::PeerConnection>(pc)] {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                            auto p = w.lock();
+                            if (!p) return;
+                            rtc::Candidate local, remote;
+                            if (!p->getSelectedCandidatePair(&local, &remote)) {
+                                XC_LOGW("netdiag: no selected candidate pair");
+                                return;
+                            }
+                            // The local side by port only: a reflexive candidate would be the home's address.
+                            XC_LOGI("netdiag: stream path: local port %u -> server %s:%u",
+                                    static_cast<unsigned>(local.port().value_or(0)), remote.address().value_or("?").c_str(),
+                                    static_cast<unsigned>(remote.port().value_or(0)));
+                            if (auto port = local.port()) netdiag::watchSocket(*port);
+                        }).detach();
+                    } catch (const std::exception& e) {
+                        XC_LOGW("netdiag: failed to spawn probe thread (%s)", e.what());
+                    }
                 }
             }
             if (s == rtc::PeerConnection::State::Failed) fail("WebRTC connection failed");
             if (s == rtc::PeerConnection::State::Disconnected) fail("WebRTC connection lost");
         });
+
+        if (transportCfg.remoteOffersFirst) {
+            pc->onDataChannel([this](std::shared_ptr<rtc::DataChannel> ch) {
+                if (!ch) return;
+                const std::string label = ch->label();
+                XC_LOGI("server opened data channel: %s", label.c_str());
+
+                const bool isInput = (label == "input_channel_partially_reliable" ||
+                                      label == "input_channel_v1" ||
+                                      label == "input");
+                const bool isPartialControl = label == "control_channel_partially_reliable";
+                const bool isControl = (isPartialControl || label == "control" || label == "controlV1" ||
+                                        label == "control_channel" || label == "nvst_control");
+                const bool isMessage = (label == "message");
+
+                if (isInput && transportCfg.clientOpensInput) return;
+                if (isInput) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        const bool isPrimary = (label == "input_channel_partially_reliable") || !input;
+                        if (isPrimary) input = ch;
+                        if (label == "input_channel_v1" || !inputReliable) inputReliable = ch;
+                    }
+
+                    ch->onMessage([this](rtc::message_variant m) {
+                        if (!transportCfg.requiresXboxHandshake) return onNvstControl(m);
+                        auto b = std::get_if<rtc::binary>(&m);
+                        if (!b) return;
+                        auto* d = reinterpret_cast<const uint8_t*>(b->data());
+                        Vibration v;
+                        if (parseVibration(d, b->size(), v) && cb.vibration) {
+                            cb.vibration(v);
+                        }
+                    });
+
+                    auto onInputOpen = [this, label] {
+                        XC_LOGI("data channel %s open", label.c_str());
+                        if (!transportCfg.requiresXboxHandshake) {
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                handshakeDone = true;
+                            }
+                            open = true;
+                            cv.notify_all();
+                        }
+                    };
+                    ch->onOpen(onInputOpen);
+                    if (ch->isOpen()) onInputOpen();
+
+                    ch->onClosed([this, weak = std::weak_ptr<rtc::DataChannel>(ch), label] {
+                        XC_LOGI("data channel %s closed", label.c_str());
+                        auto currentInput = snapshotInput();
+                        if (open && currentInput && weak.lock() == currentInput) {
+                            fail(std::string("data channel ") + label + " closed");
+                        }
+                    });
+                } else if (isControl) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        auto& slot = isPartialControl ? controlPartial : control;
+                        if (slot) extraChannels.push_back(ch);
+                        else slot = ch;
+                    }
+                    ch->onOpen([label] { XC_LOGI("data channel %s open", label.c_str()); });
+                    ch->onClosed([label] { XC_LOGI("data channel %s closed", label.c_str()); });
+                    ch->onMessage([this](rtc::message_variant m) {
+                        if (!transportCfg.requiresXboxHandshake) return onNvstControl(m);
+                        XC_LOGD("control: %s", asText(m).substr(0, 300).c_str());
+                    });
+                } else if (isMessage) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        message = ch;
+                    }
+                    ch->onOpen([this, label] {
+                        XC_LOGI("data channel %s open", label.c_str());
+                        if (transportCfg.requiresXboxHandshake) {
+                            json::Value hs = json::Value::object();
+                            hs.set("type", "Handshake");
+                            hs.set("version", "messageV1");
+                            hs.set("id", kHandshakeId);
+                            hs.set("cv", "0");
+                            sendText(snapshotMessage(), hs.dump());
+                        }
+                    });
+                    ch->onClosed([this, label] {
+                        XC_LOGI("data channel %s closed", label.c_str());
+                        if (open && transportCfg.requiresXboxHandshake) {
+                            fail(std::string("data channel ") + label + " closed");
+                        }
+                    });
+                    ch->onMessage([this](rtc::message_variant m) {
+                        if (transportCfg.requiresXboxHandshake) {
+                            onMessageChannel(m);
+                        } else {
+                            XC_LOGD("message: %s", asText(m).substr(0, 300).c_str());
+                        }
+                    });
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        extraChannels.push_back(ch);
+                    }
+                    ch->onOpen([label] { XC_LOGI("data channel %s open", label.c_str()); });
+                    ch->onClosed([label] { XC_LOGI("data channel %s closed", label.c_str()); });
+                    ch->onMessage([label](rtc::message_variant m) {
+                        if (auto b = std::get_if<rtc::binary>(&m)) {
+                            XC_LOGD("aux channel %s: %zu bytes", label.c_str(), b->size());
+                        } else {
+                            XC_LOGD("aux channel %s: %s", label.c_str(), asText(m).substr(0, 200).c_str());
+                        }
+                    });
+                }
+            });
+
+            pc->onTrack([this](std::shared_ptr<rtc::Track> track) {
+                if (!track) return;
+                auto desc = track->description();
+                const std::string mediaType = desc.type();
+                const std::string mid = desc.mid();
+                XC_LOGI("server track: type=%s mid=%s", mediaType.c_str(), mid.c_str());
+
+                if (mediaType == "video" || mid.find("video") != std::string::npos) {
+                    // Prefer H.264 so H264Receiver + VideoDecoder decode the stream,
+                    // and strip any orphaned RTX payload types whose apt= belonged to
+                    // removed codecs (H.265/HEVC, AV1, VP8/VP9).
+                    bool hasH264 = false;
+                    std::set<int> keptPts;
+                    std::vector<int> rtxPts;
+                    std::vector<int> toRemove;
+                    for (int pt : desc.payloadTypes()) {
+                        const auto* rtpMap = desc.rtpMap(pt);
+                        if (!rtpMap) continue;
+                        std::string fmt = rtpMap->format;
+                        for (char& ch : fmt) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        if (fmt == "H264") {
+                            hasH264 = true;
+                            keptPts.insert(pt);
+                        } else if (fmt == "RED" || fmt == "ULPFEC") {
+                            keptPts.insert(pt);
+                        } else if (fmt == "RTX") {
+                            rtxPts.push_back(pt);
+                        } else {
+                            toRemove.push_back(pt);
+                        }
+                    }
+                    if (!hasH264) {
+                        fail("GeForce NOW did not offer H.264 video", false);
+                        return;
+                    }
+                    for (int pt : rtxPts) {
+                        const auto* rtpMap = desc.rtpMap(pt);
+                        int apt = -1;
+                        if (!rtpMap || !parseRtxApt(rtpMap->fmtps, apt) || keptPts.count(apt) == 0) {
+                            toRemove.push_back(pt);
+                        }
+                    }
+                    if (!toRemove.empty()) {
+                        for (int pt : toRemove) desc.removeRtpMap(pt);
+                        track->setDescription(std::move(desc));
+                        XC_LOGI("video track: kept H.264, stripped %zu non-H.264/orphaned RTX payload types",
+                                toRemove.size());
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        video = track;
+                    }
+                    attachVideoTrackCallbacks(track);
+                } else if (mediaType == "audio" || mid.find("audio") != std::string::npos) {
+                    // Keep standard stereo Opus only; strip RED / multiopus / CN /
+                    // telephone-event / RTX payload types so non-Opus RTP payloads
+                    // never reach FFmpeg's Opus decoder.
+                    std::set<int> keptAudioPts;
+                    std::vector<int> removeAudioPts;
+                    for (int pt : desc.payloadTypes()) {
+                        const auto* rtpMap = desc.rtpMap(pt);
+                        if (!rtpMap) continue;
+                        std::string fmt = rtpMap->format;
+                        for (char& ch : fmt) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        if (fmt == "OPUS") {
+                            keptAudioPts.insert(pt);
+                        } else {
+                            removeAudioPts.push_back(pt);
+                        }
+                    }
+                    if (!keptAudioPts.empty() && !removeAudioPts.empty()) {
+                        for (int pt : removeAudioPts) desc.removeRtpMap(pt);
+                        track->setDescription(std::move(desc));
+                        XC_LOGI("audio track: kept Opus (%zu PT), stripped %zu non-Opus payload types",
+                                keptAudioPts.size(), removeAudioPts.size());
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        audio = track;
+                    }
+                    auto audioDepacketizer = std::make_shared<rtc::OpusRtpDepacketizer>();
+                    audioDepacketizer->addToChain(std::make_shared<RtcpReporter>(48000, 0));
+                    track->setMediaHandler(audioDepacketizer);
+                    track->onFrame([this, keptAudioPts](rtc::binary data, rtc::FrameInfo info) {
+                        if (!keptAudioPts.empty() && !keptAudioPts.count(static_cast<int>(info.payloadType))) {
+                            return;
+                        }
+                        static thread_local bool s_audioNetPinned = false;
+                        if (!s_audioNetPinned) {
+                            platform::setThreadAffinity(platform::ThreadRole::Network, "xcloud_net");
+                            s_audioNetPinned = true;
+                        }
+                        if (cb.audio) cb.audio(reinterpret_cast<const uint8_t*>(data.data()), data.size(), info.timestamp);
+                    });
+                }
+            });
+            XC_LOGI("webrtc: createPeer completed (server-offer mode)");
+            return;
+        }
 
         // Same channels, in the same order, as the web client.
         // Input channel is configured unordered and unreliable (0 retransmissions)
@@ -550,7 +1002,7 @@ struct StreamSession::Impl {
             hs.set("version", "messageV1");
             hs.set("id", kHandshakeId);
             hs.set("cv", "0");
-            sendText(message, hs.dump());
+            sendText(snapshotMessage(), hs.dump());
         });
         message->onMessage([this](rtc::message_variant m) { onMessageChannel(m); });
         control->onMessage([](rtc::message_variant m) { XC_LOGD("control: %s", asText(m).substr(0, 300).c_str()); });
@@ -593,54 +1045,30 @@ struct StreamSession::Impl {
             if (cb.audio) cb.audio(reinterpret_cast<const uint8_t*>(data.data()), data.size(), info.timestamp);
         });
 
-        // Video: H.264 only, High and Main before Constrained Baseline / Baseline.
+        // Video: H.264 only.
         rtc::Description::Video v("1", rtc::Description::Direction::RecvOnly);
-        // High profile (0x64): enables 8x8 integer transform and improved quantization matrices.
-        // Level 5.1 (0x33) allows 1440p60; level 4.2 (0x2a) is xCloud's standard 1080p60 ceiling.
-        v.addH264Codec(100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640033");
-        v.addH264Codec(101, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a");
-        // Main profile at level 5.1 (0x33): fallback if server doesn't negotiate High profile.
-        v.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d0033");
-        v.addH264Codec(104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
-        v.addH264Codec(106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
+        if (platform::isPS4()) {
+            // On PS4, prefer Level 4.2 (1080p60) before 5.1 so the hardware decoder does not
+            // allocate oversized DPB buffers (matching XCloud4).
+            v.addH264Codec(100, "level-asymmetry-allowed=0;packetization-mode=1;profile-level-id=42e02a;max-fs=8704;max-mbps=522240");
+            v.addH264Codec(101, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a");
+            v.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d002a");
+            v.addH264Codec(104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+            v.addH264Codec(106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
+        } else {
+            // High profile (0x64): enables 8x8 integer transform and improved quantization matrices.
+            // Level 5.1 (0x33) allows 1440p60; level 4.2 (0x2a) is xCloud's standard 1080p60 ceiling.
+            v.addH264Codec(100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640033");
+            v.addH264Codec(101, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a");
+            // Main profile at level 5.1 (0x33): fallback if server doesn't negotiate High profile.
+            v.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d0033");
+            v.addH264Codec(104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+            v.addH264Codec(106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
+        }
         video = pc->addTrack(v);
         // Our jitter buffer (NACK, whole frames only) in place of
         // H264RtpDepacketizer, which hands over frames with holes in them.
-        guard->self = this;
-        auto videoReceiver = std::make_shared<H264Receiver>(
-            [g = guard] {
-                std::lock_guard<std::mutex> lock(g->mutex);
-                if (!g->self || !g->self->open) return;
-                // Defer control data-channel send outside DtlsTransport::ReadCallback
-                // (which holds mSslMutex in MbedTLS).
-                g->self->keyframePending.store(true, std::memory_order_relaxed);
-            },
-            videoStats);
-        videoReceiver->setSimulatedLoss(opt.simulatedVideoLoss);
-        this->videoReceiver = videoReceiver;
-        videoReporter = std::make_shared<RtcpReporter>(90000, opt.maxBitrate);
-        videoReceiver->addToChain(videoReporter);
-        video->setMediaHandler(videoReceiver);
-        video->onFrame([this, weakRx = std::weak_ptr<H264Receiver>(videoReceiver)](rtc::binary data, rtc::FrameInfo info) {
-            static thread_local bool s_netPinned = false;
-            if (!s_netPinned) {
-                platform::setThreadAffinity(platform::ThreadRole::Network, "xcloud_net");
-                s_netPinned = true;
-            }
-            firstVideoSeen.store(true, std::memory_order_relaxed);
-            uint64_t now = platform::nowMs();
-            uint64_t last = lastVideoMs.exchange(now);
-            if (last && now - last >= 1500) {
-                XC_LOGI("picture back after %llu ms: announcing the controllers again",
-                        static_cast<unsigned long long>(now - last));
-                padsStale = true;
-            }
-            if (cb.video) {
-                auto rx = weakRx.lock();
-                cb.video(reinterpret_cast<const uint8_t*>(data.data()), data.size(), info.timestamp,
-                         rx ? rx->firstPacketUs(info.timestamp) : 0);
-            }
-        });
+        attachVideoTrackCallbacks(video);
         XC_LOGI("webrtc: createPeer completed");
     }
 
@@ -660,88 +1088,10 @@ struct StreamSession::Impl {
         }
     }
 
-    bool start(std::string& err) {
-        netdiag::refresh();
-        XC_LOGI("webrtc: start() calling createPeer");
-        createPeer();
-        if (!pc || failed) {
-            std::lock_guard<std::mutex> lock(mutex);
-            err = failReason.empty() ? "WebRTC PeerConnection initialization failed" : failReason;
-            return false;
-        }
-        XC_LOGI("webrtc: calling pc->setLocalDescription");
-        try {
-            pc->setLocalDescription(rtc::Description::Type::Offer);
-        } catch (const std::exception& e) {
-            err = std::string("setLocalDescription failed: ") + e.what();
-            return false;
-        }
-        XC_LOGI("webrtc: setLocalDescription returned; waiting for ICE gathering");
-        if (!waitFor([this] { return gatheringDone; }, 10000))
-            XC_LOGW("ICE gathering did not complete; continuing with %zu candidates", localCandidates.size());
-
-        auto local = pc->localDescription();
-        if (!local) {
-            err = "no local SDP offer";
-            return false;
-        }
-        std::string offer = std::string(*local);
-        // No a=imageattr: the xbox.com client adds one only to *limit* a
-        // device to 1080p; a 1440p-capable one sends the plain offer.
-        XC_LOGD("local offer:\n%s", offer.c_str());
-        if (!gssv.sendSdpOffer(offer, err)) return false;
-
-        std::string answer;
-        for (int i = 0; i < 60 && answer.empty(); ++i) {
-            if (!gssv.pollSdpAnswer(answer, err)) return false;
-            if (answer.empty()) platform::sleepMs(500);
-        }
-        if (answer.empty()) {
-            err = "timed out waiting for the SDP answer";
-            return false;
-        }
-        XC_LOGD("remote answer:\n%s", answer.c_str());
-        for (size_t p = answer.find("a=rtpmap:"); p != std::string::npos; p = answer.find("a=rtpmap:", p + 1))
-            XC_LOGI("answer %s", answer.substr(p, answer.find_first_of("\r\n", p) - p).c_str());
-        try {
-            pc->setRemoteDescription(rtc::Description(answer, rtc::Description::Type::Answer));
-        } catch (const std::exception& e) {
-            err = std::string("remote SDP rejected: ") + e.what();
-            return false;
-        }
-
-        // Local candidates -> gssv, with their m-line index in our offer.
-        std::vector<std::string> mids = midsInOrder(offer);
-        std::vector<xcloud::IceCandidate> mine;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (const auto& c : localCandidates) {
-                xcloud::IceCandidate ic;
-                ic.candidate = std::string(c);  // "candidate:...", as a browser sends
-                ic.sdpMid = c.mid();
-                for (size_t i = 0; i < mids.size(); ++i)
-                    if (mids[i] == ic.sdpMid) ic.sdpMLineIndex = static_cast<int>(i);
-                mine.push_back(std::move(ic));
-            }
-        }
-        XC_LOGI("sending %zu local ICE candidates", mine.size());
-        if (!gssv.sendIceCandidates(mine, err)) return false;
-
-        std::vector<xcloud::IceCandidate> theirs;
-        for (int i = 0; i < 30 && theirs.empty(); ++i) {
-            if (!gssv.pollIceCandidates(theirs, err)) return false;
-            if (theirs.empty()) platform::sleepMs(1000);
-        }
-        if (theirs.empty()) {
-            err = "the server sent no ICE candidates";
-            return false;
-        }
-        std::vector<std::string> remoteMids = midsInOrder(answer);
-        std::string bundleMid = remoteMids.empty() ? "0" : remoteMids.front();
+    void addRemoteCandidatesList(const std::vector<xcloud::IceCandidate>& theirs, const std::string& bundleMid) {
         for (const auto& c : theirs) {
             if (c.candidate.find("end-of-candidates") != std::string::npos) continue;
             std::string mid = c.sdpMid.empty() ? bundleMid : c.sdpMid;
-            // The address field of "candidate:<f> <c> <proto> <prio> <addr> <port> ...".
             std::vector<std::string> parts;
             size_t p = 0;
             while (p < c.candidate.size()) {
@@ -753,13 +1103,254 @@ struct StreamSession::Impl {
             std::string ipv4;
             int port = 0;
             if (parts.size() > 4 && decodeTeredo(parts[4], ipv4, port)) {
-                // The console's public address: not in the log.
                 XC_LOGI("teredo candidate -> port %d (and 9002)", port);
                 addRemoteCandidate("a=candidate:10 1 UDP 1 " + ipv4 + " 9002 typ host", mid);
                 addRemoteCandidate("a=candidate:11 1 UDP 1 " + ipv4 + " " + std::to_string(port) + " typ host", mid);
             }
             addRemoteCandidate(c.candidate, mid);
         }
+    }
+
+    std::vector<xcloud::IceCandidate> collectLocalCandidates(const std::string& sdp) {
+        std::vector<std::string> mids = midsInOrder(sdp);
+        std::vector<xcloud::IceCandidate> mine;
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& c : localCandidates) {
+            xcloud::IceCandidate ic;
+            ic.candidate = std::string(c);
+            ic.sdpMid = c.mid();
+            for (size_t i = 0; i < mids.size(); ++i)
+                if (mids[i] == ic.sdpMid) ic.sdpMLineIndex = static_cast<int>(i);
+            mine.push_back(std::move(ic));
+        }
+        return mine;
+    }
+
+    bool startServerOffer(std::string& err) {
+        std::string remoteOffer;
+        const uint64_t offerTimeoutMs =
+            (opt.connectTimeoutMs > 0 && opt.connectTimeoutMs < 5000)
+                ? static_cast<uint64_t>(opt.connectTimeoutMs)
+                : std::max<uint64_t>(60000u, static_cast<uint64_t>(opt.connectTimeoutMs) * 2u);
+        const uint64_t hbIntervalMs = opt.keepaliveIntervalMs > 0
+                                          ? static_cast<uint64_t>(opt.keepaliveIntervalMs)
+                                          : 5000u;
+        const uint64_t offerStartMs = platform::nowMs();
+        uint64_t lastOfferHbMs = offerStartMs;
+        while (remoteOffer.empty() && !closed.load(std::memory_order_acquire)) {
+            if (!signaling.pollSdpAnswer(remoteOffer, err)) return false;
+            if (!remoteOffer.empty()) break;
+            const uint64_t now = platform::nowMs();
+            if (now - offerStartMs >= offerTimeoutMs) break;
+            if (now - lastOfferHbMs >= hbIntervalMs) {
+                lastOfferHbMs = now;
+                std::string hbErr;
+                if (!signaling.keepalive(hbErr)) {
+                    err = hbErr.empty() ? "GeForce NOW signaling session ended" : hbErr;
+                    return false;
+                }
+            }
+            const int sleepMs = static_cast<int>(std::min<uint64_t>(200u, std::max<uint64_t>(10u, hbIntervalMs / 2u)));
+            platform::sleepMs(sleepMs);
+        }
+        if (remoteOffer.empty()) {
+            err = "timed out waiting for server SDP offer";
+            return false;
+        }
+        hasRemoteApplication = (remoteOffer.find("m=application") != std::string::npos);
+        bool offerHasCandidates = false;
+        try {
+            rtc::Description offerDesc(remoteOffer, rtc::Description::Type::Offer);
+            offerHasCandidates = !offerDesc.candidates().empty();
+            if (hasRemoteApplication && transportCfg.clientOpensInput) openNvstInput(remoteOffer);
+            pc->setRemoteDescription(offerDesc);
+        } catch (const std::exception& e) {
+            err = std::string("remote SDP offer rejected: ") + e.what();
+            return false;
+        }
+
+        try {
+            pc->setLocalDescription(rtc::Description::Type::Answer);
+        } catch (const std::exception& e) {
+            err = std::string("setLocalDescription(Answer) failed: ") + e.what();
+            return false;
+        }
+
+        if (!waitFor([this] { return gatheringDone; }, 10000)) {
+            size_t count = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                count = localCandidates.size();
+            }
+            XC_LOGW("ICE gathering did not complete; continuing with %zu candidates", count);
+        }
+
+        auto local = pc->localDescription();
+        if (!local) {
+            err = "no local SDP answer";
+            return false;
+        }
+        std::string answer = std::string(*local);
+        if (!signaling.sendSdpAnswer(answer, err)) return false;
+
+        auto mine = collectLocalCandidates(answer);
+        XC_LOGI("sending %zu local ICE candidates", mine.size());
+        if (!signaling.sendIceCandidates(mine, err)) return false;
+
+        std::vector<std::string> remoteMids = midsInOrder(remoteOffer);
+        std::string bundleMid = remoteMids.empty() ? "0" : remoteMids.front();
+
+        // Continue pumping trickle ICE candidates and signaling heartbeats until
+        // the WebRTC + input handshake finishes (instead of breaking after a
+        // single 50 ms empty poll).
+        std::vector<xcloud::IceCandidate> theirs;
+        const uint64_t connectStartMs = platform::nowMs();
+        const uint64_t connectDeadlineMs = connectStartMs + static_cast<uint64_t>(std::max(1000, opt.connectTimeoutMs));
+        uint64_t lastConnectHbMs = connectStartMs;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (handshakeDone || failed || closed.load(std::memory_order_acquire)) break;
+            }
+            std::vector<xcloud::IceCandidate> batch;
+            if (!signaling.pollIceCandidates(batch, err)) return false;
+            if (!batch.empty()) {
+                addRemoteCandidatesList(batch, bundleMid);
+                theirs.insert(theirs.end(), batch.begin(), batch.end());
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (handshakeDone || failed || closed.load(std::memory_order_acquire)) break;
+            }
+            const uint64_t now = platform::nowMs();
+            if (now >= connectDeadlineMs) break;
+            if (now - lastConnectHbMs >= hbIntervalMs) {
+                lastConnectHbMs = now;
+                std::string hbErr;
+                if (!signaling.keepalive(hbErr)) {
+                    err = hbErr.empty() ? "GeForce NOW signaling session ended" : hbErr;
+                    return false;
+                }
+            }
+            const int waitSliceMs = static_cast<int>(std::min<uint64_t>(50u, connectDeadlineMs - now));
+            if (waitFor([this] { return handshakeDone || closed.load(std::memory_order_acquire); }, waitSliceMs)) {
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!handshakeDone) {
+                if (failed) err = failReason;
+                else if (theirs.empty() && !offerHasCandidates) err = "the server sent no ICE candidates";
+                else err = "timed out connecting the stream";
+                return false;
+            }
+        }
+        lastKeepaliveMs = lastKeyframeMs = platform::nowMs();
+        return true;
+    }
+
+    bool start(std::string& err) {
+        transportCfg = signaling.transportConfig();
+        netdiag::refresh();
+        XC_LOGI("webrtc: start() calling createPeer");
+        createPeer();
+        if (!pc || failed) {
+            std::lock_guard<std::mutex> lock(mutex);
+            err = failReason.empty() ? "WebRTC PeerConnection initialization failed" : failReason;
+            return false;
+        }
+        if (transportCfg.remoteOffersFirst) {
+            return startServerOffer(err);
+        }
+        XC_LOGI("webrtc: calling pc->setLocalDescription");
+        try {
+            pc->setLocalDescription(rtc::Description::Type::Offer);
+        } catch (const std::exception& e) {
+            err = std::string("setLocalDescription failed: ") + e.what();
+            return false;
+        }
+        XC_LOGI("webrtc: setLocalDescription returned; waiting for ICE gathering");
+        if (!waitFor([this] { return gatheringDone; }, 10000)) {
+            size_t count = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                count = localCandidates.size();
+            }
+            XC_LOGW("ICE gathering did not complete; continuing with %zu candidates", count);
+        }
+
+        auto local = pc->localDescription();
+        if (!local) {
+            err = "no local SDP offer";
+            return false;
+        }
+        std::string offer = std::string(*local);
+        if (opt.sdpVideoBitrateKbps > 0) {
+            if (patchSdpVideoBandwidth(offer, opt.sdpVideoBitrateKbps)) {
+                XC_LOGI("sdp offer: applied video b=AS:%u kbps", opt.sdpVideoBitrateKbps);
+            }
+        }
+        RtxFecOffer rtxFecOffer{};
+        if (patchOfferWithRtxAndFlexFec(offer, rtxFecOffer)) {
+            XC_LOGI("sdp offer: advertised RTX (%zu H.264 pairs) + FlexFEC-03 (pt=%u)",
+                    rtxFecOffer.rtxPairs.size(), static_cast<unsigned>(rtxFecOffer.fecPt));
+        }
+        // No a=imageattr: the xbox.com client adds one only to *limit* a
+        // device to 1080p; a 1440p-capable one sends the plain offer.
+        XC_LOGD("local offer:\n%s", offer.c_str());
+        if (!signaling.sendSdpOffer(offer, err)) return false;
+
+        std::string answer;
+        for (int i = 0; i < 60 && answer.empty(); ++i) {
+            if (!signaling.pollSdpAnswer(answer, err)) return false;
+            if (answer.empty()) platform::sleepMs(500);
+        }
+        if (answer.empty()) {
+            err = "timed out waiting for the SDP answer";
+            return false;
+        }
+        const auto ansBw = inspectSdpVideoBandwidth(answer);
+        if (ansBw.asLines > 0) {
+            XC_LOGI("sdp answer: video b=AS:%u kbps (lines=%u)", ansBw.firstAsKbps, ansBw.asLines);
+        }
+        const RtxFecNegotiation neg = parseAnswerRtxAndFlexFec(answer);
+        XC_LOGI("sdp answer: repair rtx=%s (pt=%u ssrc=%u) flexfec=%s (pt=%u ssrc=%u)",
+                neg.rtxAccepted ? "accepted" : "no", static_cast<unsigned>(neg.rtxPt), neg.rtxSsrc,
+                neg.fecAccepted ? "accepted" : "no", static_cast<unsigned>(neg.fecPt), neg.fecSsrc);
+        if (auto rx = videoReceiver.lock()) {
+            rx->configureRepair(neg);
+        }
+        if (videoReporter && (neg.mediaSsrc != 0 || neg.mediaPt != 0)) {
+            videoReporter->setPrimaryFilter(neg.mediaSsrc, neg.mediaPt);
+        }
+        XC_LOGD("remote answer:\n%s", answer.c_str());
+        for (size_t p = answer.find("a=rtpmap:"); p != std::string::npos; p = answer.find("a=rtpmap:", p + 1))
+            XC_LOGI("answer %s", answer.substr(p, answer.find_first_of("\r\n", p) - p).c_str());
+        try {
+            pc->setRemoteDescription(rtc::Description(answer, rtc::Description::Type::Answer));
+        } catch (const std::exception& e) {
+            err = std::string("remote SDP rejected: ") + e.what();
+            return false;
+        }
+
+        // Local candidates -> signaling, with their m-line index in our offer.
+        auto mine = collectLocalCandidates(offer);
+        XC_LOGI("sending %zu local ICE candidates", mine.size());
+        if (!signaling.sendIceCandidates(mine, err)) return false;
+
+        std::vector<xcloud::IceCandidate> theirs;
+        for (int i = 0; i < 30 && theirs.empty(); ++i) {
+            if (!signaling.pollIceCandidates(theirs, err)) return false;
+            if (theirs.empty()) platform::sleepMs(1000);
+        }
+        if (theirs.empty()) {
+            err = "the server sent no ICE candidates";
+            return false;
+        }
+        std::vector<std::string> remoteMids = midsInOrder(answer);
+        std::string bundleMid = remoteMids.empty() ? "0" : remoteMids.front();
+        addRemoteCandidatesList(theirs, bundleMid);
 
         if (!waitFor([this] { return handshakeDone; }, opt.connectTimeoutMs)) {
             std::lock_guard<std::mutex> lock(mutex);
@@ -771,10 +1362,22 @@ struct StreamSession::Impl {
     }
 
     void requestKeyframe() {
+        if (!transportCfg.requiresXboxHandshake) {
+            signaling.sendKeyframeRequest();
+            auto videoSnap = snapshotVideo();
+            if (videoSnap && videoSnap->isOpen()) {
+                try {
+                    videoSnap->requestKeyframe();
+                } catch (const std::exception& e) {
+                    XC_LOGW("RTCP PLI keyframe request failed: %s", e.what());
+                }
+            }
+            return;
+        }
         json::Value v = json::Value::object();
         v.set("message", "videoKeyframeRequested");
         v.set("ifrRequested", true);
-        sendText(control, v.dump());
+        sendText(snapshotControl(), v.dump());
     }
 
     void flushPendingControl() {
@@ -891,7 +1494,16 @@ struct StreamSession::Impl {
         flushPendingControl();
         if (checkpoint) checkpoint("session.tick: RTT probe");
         maybeProbeRtt(now);
-        if (now - lastKeepaliveMs >= 30000) {
+        if (transportCfg.clientOpensInput && now - lastGfnInputHeartbeatMs >= 2000) {
+            static constexpr uint8_t heartbeat[] = {2, 0, 0, 0};
+            sendBinary(snapshotInputReliable(), heartbeat, sizeof heartbeat);
+            lastGfnInputHeartbeatMs = now;
+        }
+        const uint64_t keepaliveIntervalMs =
+            opt.keepaliveIntervalMs > 0
+                ? static_cast<uint64_t>(opt.keepaliveIntervalMs)
+                : (transportCfg.clientOpensInput ? 5000u : 30000u);
+        if (now - lastKeepaliveMs >= keepaliveIntervalMs) {
             if (checkpoint) checkpoint("session.tick: schedule keepalive");
             lastKeepaliveMs = now;
             // Only this thread starts one. While the last one is still out
@@ -900,14 +1512,54 @@ struct StreamSession::Impl {
             // moved onto one still joinable (std::terminate), as checking
             // and then exchanging the flag allowed when the thread ended in
             // between.
-            if (!keepaliveInFlight.load()) {
-                if (keepaliveThread.joinable()) keepaliveThread.join();
-                keepaliveInFlight = true;
-                platform::startThread(keepaliveThread, [this] {
-                    std::string err;
-                    if (!gssv.keepalive(err)) XC_LOGW("%s", err.c_str());
-                    keepaliveInFlight = false;
-                }, 512u << 10);
+            if (!keepaliveInFlight.exchange(true, std::memory_order_acq_rel)) {
+                bool startWorker = false;
+                {
+                    std::lock_guard<std::mutex> lock(keepaliveMutex);
+                    if (keepaliveStop || closed.load(std::memory_order_acquire)) {
+                        keepaliveInFlight.store(false, std::memory_order_release);
+                    } else {
+                        keepaliveRequested = true;
+                        if (!keepaliveWorkerStarted) {
+                            keepaliveWorkerStarted = true;
+                            startWorker = true;
+                        }
+                    }
+                }
+                if (startWorker) {
+                    if (keepaliveThread.joinable()) keepaliveThread.join();
+                    if (!platform::startThread(keepaliveThread, [this] {
+                            for (;;) {
+                                {
+                                    std::unique_lock<std::mutex> lock(keepaliveMutex);
+                                    keepaliveCv.wait(lock, [&] { return keepaliveStop || keepaliveRequested; });
+                                    if (keepaliveStop) {
+                                        keepaliveRequested = false;
+                                        keepaliveWorkerStarted = false;
+                                        keepaliveInFlight.store(false, std::memory_order_release);
+                                        return;
+                                    }
+                                    keepaliveRequested = false;
+                                }
+                                std::string err;
+                                if (!signaling.keepalive(err)) {
+                                    XC_LOGW("%s", err.c_str());
+                                    if (transportCfg.clientOpensInput && !closed.load(std::memory_order_acquire)) {
+                                        fail(err.empty() ? "GeForce NOW signaling session ended" : err, false);
+                                    }
+                                }
+                                keepaliveInFlight.store(false, std::memory_order_release);
+                            }
+                        }, 512u << 10)) {
+                        XC_LOGW("stream: failed to start keepalive worker thread");
+                        std::lock_guard<std::mutex> lock(keepaliveMutex);
+                        keepaliveWorkerStarted = false;
+                        keepaliveRequested = false;
+                        keepaliveInFlight.store(false, std::memory_order_release);
+                    }
+                } else {
+                    keepaliveCv.notify_one();
+                }
             }
         }
         if (opt.keyframeIntervalSec > 0 && now - lastKeyframeMs >= static_cast<uint64_t>(opt.keyframeIntervalSec) * 1000u) {
@@ -919,7 +1571,17 @@ struct StreamSession::Impl {
 
     // Before the session goes: no callback of libdatachannel's (they hold
     // `this`) may run any more. Each reset waits for a call in progress.
+    void stopKeepaliveWorker() {
+        {
+            std::lock_guard<std::mutex> lock(keepaliveMutex);
+            keepaliveStop = true;
+            keepaliveRequested = false;
+        }
+        keepaliveCv.notify_all();
+    }
+
     void detach() {
+        stopKeepaliveWorker();
         if (keepaliveThread.joinable()) {  // after close(): tick() starts no other
             keepaliveThread.join();
         }
@@ -927,15 +1589,34 @@ struct StreamSession::Impl {
             std::lock_guard<std::mutex> lock(guard->mutex);
             guard->self = nullptr;
         }
+        std::shared_ptr<rtc::PeerConnection> pcSnap;
+        std::shared_ptr<rtc::DataChannel> chSnap[6];
+        std::vector<std::shared_ptr<rtc::DataChannel>> extraSnap;
+        std::shared_ptr<rtc::Track> trackSnap[2];
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pcSnap = pc;
+            chSnap[0] = std::move(chat);
+            chSnap[1] = std::move(control);
+            chSnap[2] = std::move(input);
+            chSnap[3] = std::move(inputReliable);
+            chSnap[4] = std::move(message);
+            chSnap[5] = std::move(controlPartial);
+            extraSnap = std::move(extraChannels);
+            trackSnap[0] = std::move(audio);
+            trackSnap[1] = std::move(video);
+        }
         try {
-            for (const auto& ch : {chat, control, input, message})
+            if (pcSnap) pcSnap->resetCallbacks();
+            for (const auto& ch : chSnap)
                 if (ch) ch->resetCallbacks();
-            for (const auto& track : {audio, video})
+            for (const auto& ch : extraSnap)
+                if (ch) ch->resetCallbacks();
+            for (const auto& track : trackSnap)
                 if (track) {
                     track->onFrame(nullptr);
                     track->resetCallbacks();
                 }
-            if (pc) pc->resetCallbacks();
         } catch (const std::exception& e) {
             XC_LOGW("detaching the session: %s", e.what());
         }
@@ -943,6 +1624,7 @@ struct StreamSession::Impl {
 
     void close() {
         closed.store(true, std::memory_order_release);
+        stopKeepaliveWorker();
         {
             std::lock_guard<std::mutex> lock(rttState->mutex);
             rttState->cancelled.store(true, std::memory_order_release);
@@ -964,14 +1646,18 @@ struct StreamSession::Impl {
     }
 
     ~Impl() {
+        stopKeepaliveWorker();
         if (keepaliveThread.joinable()) {
             keepaliveThread.join();
         }
     }
 };
 
+StreamSession::StreamSession(IStreamSignaling& signaling, StreamCallbacks callbacks, StreamOptions options)
+    : impl_(std::make_unique<Impl>(signaling, std::move(callbacks), std::move(options))) {}
+
 StreamSession::StreamSession(xcloud::GssvClient& gssv, StreamCallbacks callbacks, StreamOptions options)
-    : impl_(std::make_unique<Impl>(gssv, std::move(callbacks), options)) {}
+    : StreamSession(static_cast<IStreamSignaling&>(gssv), std::move(callbacks), std::move(options)) {}
 
 StreamSession::~StreamSession() {
     impl_->closedNotified = true;  // no callback while tearing down
@@ -995,19 +1681,40 @@ bool StreamSession::isOpen() const { return impl_->open; }
 
 void StreamSession::sendMouse(const MouseFrame& frame) {
     if (!impl_->open) return;
-    Impl::sendBinary(impl_->input, mouseReport(impl_->inputSequence++, impl_->nowMs(), {frame}));
+    auto inputSnap = impl_->snapshotInput();
+    if (!impl_->transportCfg.requiresXboxHandshake) {
+        std::vector<std::vector<uint8_t>> pkts;
+        {
+            std::lock_guard<std::mutex> lock(impl_->gfnInputMutex);
+            pkts = impl_->gfnInput.encodeMouse(frame, platform::nowUs());
+        }
+        auto reliable = impl_->snapshotInputReliable();
+        for (const auto& p : pkts) Impl::sendBinary(reliable, p);
+        return;
+    }
+    Impl::sendBinary(inputSnap, mouseReport(impl_->inputSequence++, impl_->nowMs(), {frame}));
 }
 
 void StreamSession::sendKeys(const std::vector<KeyFrame>& keys) {
     if (!impl_->open || keys.empty()) return;
-    Impl::sendBinary(impl_->input, keyboardReport(impl_->inputSequence++, impl_->nowMs(), keys));
+    if (!impl_->transportCfg.requiresXboxHandshake) {
+        std::vector<std::vector<uint8_t>> pkts;
+        {
+            std::lock_guard<std::mutex> lock(impl_->gfnInputMutex);
+            pkts = impl_->gfnInput.encodeKeys(keys, platform::nowUs());
+        }
+        auto ch = impl_->snapshotInputReliable();
+        for (const auto& p : pkts) Impl::sendBinary(ch, p);
+        return;
+    }
+    Impl::sendBinary(impl_->snapshotInput(), keyboardReport(impl_->inputSequence++, impl_->nowMs(), keys));
 }
 
 void StreamSession::sendGamepad(const GamepadFrame& frame) {
     if (!impl_->open) return;
     Impl& d = *impl_;
     d.flushPendingControl();
-    if (d.padsStale.exchange(false)) {
+    if (d.transportCfg.requiresXboxHandshake && d.padsStale.exchange(false)) {
         uint32_t attached = d.padsAttached;
         for (int i = 0; i < 4; ++i)
             if (attached & (1u << i)) d.sendGamepadChanged(i, true);
@@ -1028,30 +1735,50 @@ void StreamSession::sendGamepad(const GamepadFrame& frame) {
         d.loggedFirstMenu = true;
         XC_LOGI("input: first kMenu sent (pad %u)", frame.index);
     }
+    auto inputSnap = d.snapshotInput();
+    if (!d.transportCfg.requiresXboxHandshake) {
+        auto reliable = d.snapshotInputReliable();
+        const bool partial = inputSnap && inputSnap != reliable && inputSnap->isOpen();
+        if (!partial) inputSnap = reliable;
+        std::vector<uint8_t> pkt;
+        {
+            std::lock_guard<std::mutex> lock(d.gfnInputMutex);
+            pkt = d.gfnInput.encodeGamepad(frame, platform::nowUs(), partial);
+        }
+        Impl::sendBinary(inputSnap, pkt);
+        return;
+    }
     uint8_t reportBuf[stream::kGamepadReportSize];
     size_t reportLen = stream::writeGamepadReport(reportBuf, sizeof(reportBuf), d.inputSequence++, d.nowMs(), frame);
-    Impl::sendBinary(d.input, reportBuf, reportLen);
+    Impl::sendBinary(inputSnap, reportBuf, reportLen);
 }
 
 void StreamSession::sendAudio(const uint8_t* opus, size_t size, uint32_t timestamp) {
-    if (!impl_ || !impl_->open || !impl_->audio || !opus || size == 0) return;
+    if (!impl_ || !impl_->open || !opus || size == 0) return;
+    auto audioSnap = impl_->snapshotAudio();
+    if (!audioSnap) return;
     try {
         rtc::FrameInfo info(timestamp);
-        impl_->audio->sendFrame(reinterpret_cast<const rtc::byte*>(opus), size, info);
+        audioSnap->sendFrame(reinterpret_cast<const rtc::byte*>(opus), size, info);
     } catch (const std::exception&) {
     }
 }
 
 void StreamSession::setTouchEnabled(bool on) {
-    if (!impl_->open) return;
+    if (!impl_->open || !impl_->transportCfg.requiresXboxHandshake) return;
     json::Value touch = json::Value::object();
     touch.set("touchInputEnabled", on);
-    Impl::sendText(impl_->message, impl_->messageEnvelope("/streaming/characteristics/touchinputenabledchanged", touch));
+    Impl::sendText(impl_->snapshotMessage(), impl_->messageEnvelope("/streaming/characteristics/touchinputenabledchanged", touch));
 }
 
 void StreamSession::setGamepadConnected(int index, bool connected) {
     if (!impl_->open) return;
     XC_LOGI("gamepad %d %s", index, connected ? "attached" : "detached");
+    if (!impl_->transportCfg.requiresXboxHandshake) {
+        std::lock_guard<std::mutex> lock(impl_->gfnInputMutex);
+        impl_->gfnInput.setGamepadConnected(index, connected);
+        return;
+    }
     impl_->sendGamepadChanged(index, connected);
 }
 
@@ -1063,9 +1790,9 @@ void StreamSession::requestKeyframe() {
     }
 }
 void StreamSession::reportFrame(const FrameMetadata& frame) {
-    if (!impl_->open) return;
+    if (!impl_->open || !impl_->transportCfg.requiresXboxHandshake) return;
     impl_->flushPendingControl();
-    Impl::sendBinary(impl_->input, metadataReport(impl_->inputSequence++, impl_->nowMs(), {frame}));
+    Impl::sendBinary(impl_->snapshotInput(), metadataReport(impl_->inputSequence++, impl_->nowMs(), {frame}));
 }
 
 double StreamSession::clockMs() const { return stream::clockMs(); }
@@ -1109,6 +1836,7 @@ void StreamSession::setMaxBitrate(uint32_t bps) {
 }
 
 void StreamSession::tick(const std::function<void(const char*)>& checkpoint) { impl_->tick(checkpoint); }
+void StreamSession::sendGfnQos() { impl_->sendGfnQos(); }
 void StreamSession::close() { impl_->close(); }
 int StreamSession::rttMs() const {
     const int ms = impl_->rttState->cachedRttMs.load(std::memory_order_relaxed);

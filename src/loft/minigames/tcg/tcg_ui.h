@@ -29,7 +29,24 @@ enum class TcgScreen : uint8_t {
     OpponentSelect = 5,
     AiTierSelect = 6,
     OnlineLobby = 7,
-    TutorialSelect = 8
+    TutorialSelect = 8,
+    LocalRoomLobby = 9
+};
+
+struct TcgRoomLobbyInfo {
+    bool inLoftRoom = false;
+    bool isHost = true;
+    bool duelActive = false;
+    bool soloBroadcast = false;
+    int localRole = 0;
+    int localSeat = -2; // -2 none, -1 spectator, 0..1 seat
+    int spectatorCount = 0;
+    float turnRemainingSec = 45.0f;
+    std::array<bool, 2> seatOccupied{false, false};
+    std::array<std::string, 2> seatNames{"", ""};
+    std::array<std::string, 2> seatDeckNames{"", ""};
+    std::array<bool, 2> seatReady{false, false};
+    std::array<bool, 2> seatRematch{false, false};
 };
 
 class TcgUi {
@@ -172,6 +189,22 @@ public:
     bool startDuelAgainstOpponent(int opponentIdx, uint32_t seed = 0);
     // Ranked AI Duel (Valendo Gold): opponent deterministically drawn from (tier, seed)
     bool startDuelNow(TcgAiTier tier, uint32_t seed = 0);
+    bool startLocalVersusDuel(uint32_t seed = 0x54434756u);
+    void openLocalRoomLobby();
+    void setLocalRoomLobbyInfo(const TcgRoomLobbyInfo& info);
+    void setLocalRoomTurnRemaining(float sec);
+    const TcgRoomLobbyInfo& localRoomLobbyInfo() const { return localRoomInfo_; }
+    void applyProjectedRoomDuel(const json::Value& proj, int viewerSeat);
+    bool isSpectatingRoom() const { return roomViewerSeat_ == -1 && engine_.isActive(); }
+    int roomViewerSeat() const { return roomViewerSeat_; }
+    std::function<void()> onRoomStartLocalVersus;
+    std::function<void(const TcgDeck& deck)> onRoomSelectDeck;
+    std::function<void(bool ready)> onRoomToggleReady;
+    std::function<void()> onRoomSpectate;
+    std::function<void()> onRoomRematch;
+    std::function<void()> onRoomLeave;
+    std::function<void(const json::Value& projectedSoloState)> onPublishSoloState;
+    std::function<void(const std::string& kind, int a, int b, int c)> onRoomTcgAction;
     // Online Casual / Private Room PvP Duel (perspective-aware for localSeat 0 or 1)
     bool startOnlinePvpDuel(const TcgDeck& p0Deck,
                             const TcgDeck& p1Deck,
@@ -522,6 +555,7 @@ private:
     void renderAiTierSelect(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const;
     void renderOpponentSelect(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const;
     void renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const;
+    void renderLocalRoomLobby(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const;
     void renderOnlineLobbyDualScreenHeader(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const;
     void renderOnlineLobbySecondary(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const;
     void renderUnavailableModal(ui::Canvas& canvas, const ui::Fonts& fonts) const;
@@ -878,6 +912,17 @@ private:
     std::string onlineRewardCapReason_;
     int onlineSettleRetries_ = 0;
     float onlineSettleRetryTimer_ = 0.0f;
+
+    // Local Loft Room Versus & Unlimited Spectator state (strictly 2 humans, NO bots, NO Co-op!)
+    TcgRoomLobbyInfo localRoomInfo_{};
+    int localLobbyFocus_ = 0;   // 0=Trocar Deck, 1=Pronto, 2=Assistir, 3=Voltar
+    int localLobbyDeckIdx_ = 0;
+    float localRoomTurnRemaining_ = 45.0f;
+    int roomViewerSeat_ = 0;    // -1 spectator (unlimited), 0 seat 0, 1 seat 1
+    int soloBroadcastSeq_ = 0;
+    float soloBroadcastAccum_ = 0.0f;
+    bool localMulliganOffered_ = false;
+    uint32_t localDuelKey_ = 0;
 };
 
 } // namespace xc::loft::tcg

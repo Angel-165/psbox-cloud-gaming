@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 RafaelNGP
+// GeForce NOW GraphQL catalog client, tile mapper, and isolated library cache.
+#pragma once
+
+#include "auth/gfn_auth.h"
+#include "ui/app_ui.h"
+#include "xcloud/provider.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace xc::gfn {
+
+struct GfnVariant {
+    std::string appId;  // variant.id (numeric GFN appId passed to CloudMatch)
+    std::string appStore;
+    std::string osType;
+    std::vector<std::string> supportedControls;
+    bool owned = false;
+    bool freeToPlay = false;
+};
+
+struct GfnGame {
+    std::string cmsId;
+    std::string appId;
+    std::string title;
+    std::string sortName;
+    std::string publisherName;
+    std::string description;
+    std::vector<std::string> genres;
+
+    std::string boxArtUrl;
+    std::string heroUrl;
+    std::string keyArtUrl;
+    std::string tvBannerUrl;
+
+    std::string storePlatform;
+    std::string playType;
+    std::string catalogType;
+    bool freeToPlay = false;
+    bool owned = false;
+    bool selected = false;
+    bool mouseKeyboard = false;
+
+    std::vector<GfnVariant> variants;
+};
+
+std::string canonicalProductId(const std::string& cmsIdOrProductId);
+std::string stripProductIdPrefix(const std::string& productId);
+bool isGfnProductId(const std::string& productId);
+bool matchesStoreFilter(const GfnGame& game, const std::string& storeFilter);
+ui::GameTile toGameTile(const GfnGame& game, const provider::GfnTierPolicy& tierPolicy,
+                        const std::string& storeFilter = {});
+
+class GfnClient {
+public:
+    explicit GfnClient(auth::GfnEndpoints endpoints = {});
+    GfnClient(auth::GfnEndpoints endpoints, const auth::GfnProfile& profile);
+
+    void setEndpoints(auth::GfnEndpoints endpoints) { endpoints_ = std::move(endpoints); }
+    const auth::GfnEndpoints& endpoints() const { return endpoints_; }
+
+    bool fetchCatalog(std::vector<GfnGame>& out, std::string& err,
+                      const std::string& accessToken = {},
+                      const std::string& vpcId = {},
+                      const std::string& language = {},
+                      const std::atomic<bool>* cancel = nullptr,
+                      int pageSize = 200) const;
+
+    bool fetchCatalog(const std::string& accessToken,
+                      const std::string& vpcId,
+                      const std::string& language,
+                      std::vector<GfnGame>& out,
+                      std::string& err,
+                      const std::atomic<bool>* cancel = nullptr,
+                      int pageSize = 200) const;
+
+    bool resolveRegion(const std::string& token, std::string& region, std::string& err,
+                       std::vector<std::string>* streamingRegions = nullptr) const;
+    static bool parseCatalogPage(const std::string& responseBody,
+                                 std::vector<GfnGame>& outGames,
+                                 bool& outHasNextPage,
+                                 std::string& outEndCursor,
+                                 std::string& err);
+
+private:
+    auth::GfnEndpoints endpoints_;
+};
+
+class GfnCatalog {
+public:
+    void setCachePath(std::string path) { cachePath_ = std::move(path); }
+    const std::string& cachePath() const { return cachePath_; }
+
+    void setTierPolicy(provider::GfnTierPolicy policy);
+    void setTier(provider::GfnTier tier);
+    const provider::GfnTierPolicy& tierPolicy() const { return tierPolicy_; }
+
+    void setStoreFilter(std::string storeFilter);
+    const std::string& storeFilter() const { return storeFilter_; }
+
+    void setFavorites(std::vector<std::string> favs) { favorites_ = std::move(favs); }
+    void setPlaytime(const std::map<std::string, uint64_t>& playtime) { playtime_ = playtime; }
+
+    bool load(const GfnClient& client,
+              const std::string& accessToken,
+              const std::string& vpcId,
+              const std::string& language,
+              std::string& err,
+              const std::atomic<bool>* cancel = nullptr);
+
+    void setGames(std::vector<GfnGame> games);
+    void clear();
+
+    bool loadCache();
+    bool saveCache() const;
+
+    bool loaded() const { return loaded_; }
+    bool empty() const { return games_.empty(); }
+    size_t size() const { return games_.size(); }
+    const std::vector<GfnGame>& games() const { return games_; }
+    const std::vector<std::string>& recent() const { return recent_; }
+
+    const GfnGame* findGame(const std::string& productIdOrCmsId, const std::string& titleId = {}) const;
+
+    std::vector<ui::GameRow> rows() const;
+    std::vector<ui::GameTile> owned() const;
+    std::vector<ui::GameTile> purchasable() const;
+    std::vector<ui::GameTile> searchPool() const;
+    ui::GameTile tile(const std::string& productId, const std::string& titleId = {}) const;
+    void recordRecent(const std::string& productIdOrTitleId);
+
+private:
+    std::string cachePath_;
+    provider::GfnTierPolicy tierPolicy_ = provider::policyForTier(provider::GfnTier::Free);
+    bool tierSetExplicitly_ = false;
+    std::string storeFilter_;
+    bool storeFilterSetExplicitly_ = false;
+
+    std::vector<GfnGame> games_;
+    std::vector<std::string> recent_;      // canonical "gfn:<cmsId>", newest first
+    std::vector<std::string> favorites_;   // productIds (may include Xbox + GFN IDs)
+    std::map<std::string, uint64_t> playtime_;
+    bool loaded_ = false;
+};
+
+}  // namespace xc::gfn

@@ -42,6 +42,8 @@ struct WebServerHooks {
     std::function<int(const std::string& action)> companionAction;
     std::function<void(json::Value& out, bool forceRefresh)> getAchievements;
     std::function<std::string(const std::string& xboxTitleId, const std::string& achId)> getAchievementIconUrl;
+    std::function<void(json::Value& out)> getAccounts;
+    std::function<bool(const std::string& action, const json::Value& body, std::string& err)> accountAction;
 };
 void setWebServerHooks(WebServerHooks hooks);
 

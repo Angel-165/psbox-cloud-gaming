@@ -67,8 +67,23 @@ bool hasIdrSlice(const std::vector<uint8_t>& au) {
 }
 }  // namespace
 
+int AudioLatency::minTargetMs() const {
+    return std::clamp(std::max(50, packetMs + 20), 50, 90);
+}
+
+int AudioLatency::maxTargetMs() const {
+    return std::max(100, packetMs * 2 + 20);
+}
+
+void AudioLatency::setPacketMs(int ms) {
+    const int clamped = std::clamp(ms, 5, 120);
+    if (clamped == packetMs) return;
+    packetMs = clamped;
+    targetMs = std::clamp(targetMs, minTargetMs(), maxTargetMs());
+}
+
 void AudioLatency::reset() {
-    nextMs = 0, targetMs = 50, warm = false, lowNext = 0, holdUntilMs = 0, holds = 0;
+    nextMs = 0, packetMs = 20, targetMs = 50, warm = false, lowNext = 0, holdUntilMs = 0, holds = 0;
     for (size_t& l : lows) l = SIZE_MAX;
     media::audioQueue().setRefill(0);
 }
@@ -102,15 +117,17 @@ void AudioLatency::update(uint64_t now, media::AudioQueue* queue) {
         if (dry) return;
     }
     if (dry) {
-        if (targetMs < 100) {
-            targetMs = std::min(targetMs + (dry == 1 ? 5 : 10), 100);
+        const int maxT = maxTargetMs();
+        if (targetMs < maxT) {
+            targetMs = std::min(targetMs + (dry == 1 ? 5 : 10), maxT);
             XC_LOGI("audio: ran dry (%llu grains), target %d ms", static_cast<unsigned long long>(dry), targetMs);
         }
         calmSinceMs = now;
         return;
     }
-    if (now - calmSinceMs >= 30000 && targetMs > 50) {
-        targetMs -= 5, calmSinceMs = now;
+    if (now - calmSinceMs >= 30000 && targetMs > minTargetMs()) {
+        targetMs = std::max(minTargetMs(), targetMs - 5);
+        calmSinceMs = now;
         XC_LOGI("audio: steady for 30s, target %d ms", targetMs);
     }
     if (lowNext < 5) return;  // 5 s seen first
@@ -128,7 +145,7 @@ namespace {
 }  // namespace
 
 struct StreamPlayer::Impl {
-    xcloud::GssvClient& gssv;
+    stream::IStreamSignaling& signaling;
     // The WebRTC session: replaced when the connection drops and the stream
     // reconnects (worker thread), read by the video, input and main threads.
     mutable std::mutex sessionMutex;
@@ -199,6 +216,7 @@ struct StreamPlayer::Impl {
     int decodeThreads = 1;
     int simulatedLoss = 0;
     int maxBitrateMbps = 0;
+    uint32_t sdpVideoBitrateKbps = 0;
     bool hwProbe = false;
     bool preferHwDecode = true;
     std::string tierSequence;  // setTierSequence() (measurements)
@@ -363,7 +381,7 @@ struct StreamPlayer::Impl {
         }
     }
 
-    explicit Impl(xcloud::GssvClient& g) : gssv(g) {}
+    explicit Impl(stream::IStreamSignaling& s) : signaling(s) {}
 
     void end(const std::string& reason, stream::SessionEndCause cause = stream::SessionEndCause::Other) {
         closeMic();
@@ -393,6 +411,11 @@ struct StreamPlayer::Impl {
 
     void inputLoop() {
         platform::setThreadAffinity(platform::ThreadRole::Network, "xcloud_in");
+        // The worker ticks once per second. NVST needs feedback every 50 ms,
+        // including when no controller, keyboard or mouse events are queued.
+        const bool sendQos = signaling.transportConfig().clientOpensInput;
+        constexpr auto qosInterval = std::chrono::milliseconds(50);
+        auto nextQos = std::chrono::steady_clock::now() + qosInterval;
         while (running) {
             std::array<stream::GamepadFrame, input::kMaxPads> pads;
             std::array<bool, input::kMaxPads> dirty{};
@@ -400,12 +423,14 @@ struct StreamPlayer::Impl {
             std::vector<stream::MouseFrame> mouse;
             {
                 std::unique_lock<std::mutex> lock(inputMutex);
-                inputCv.wait(lock, [&] {
+                auto inputReady = [&] {
                     if (!running) return true;
                     if (!pendingKeys.empty() || !pendingMouse.empty()) return true;
                     for (bool d : pendingPadDirty) if (d) return true;
                     return false;
-                });
+                };
+                if (sendQos) inputCv.wait_until(lock, nextQos, inputReady);
+                else inputCv.wait(lock, inputReady);
                 if (!running) break;
                 pads = pendingPads;
                 dirty = pendingPadDirty;
@@ -416,6 +441,10 @@ struct StreamPlayer::Impl {
                 pendingMouse.clear();
             }
             auto s = current();
+            if (sendQos && std::chrono::steady_clock::now() >= nextQos) {
+                nextQos = std::chrono::steady_clock::now() + qosInterval;
+                if (s && running) s->sendGfnQos();
+            }
             if (s && running) {
                 for (int i = 0; i < input::kMaxPads; ++i) {
                     if (dirty[i]) s->sendGamepad(pads[i]);
@@ -438,11 +467,13 @@ struct StreamPlayer::Impl {
         platform::setThreadRealtimePriority();
         audioDecoder.resetPlc();
         audioLatency.reset();
+        media::audioQueue().setRefill(static_cast<size_t>(audioLatency.targetMs) * 48);
         QueuedAudioPacket packet;
         bool first = true;
+        bool haveLastRtpTimestamp = false;
         uint32_t lastRtpTimestamp = 0;
         uint64_t concealedPackets = 0;
-        constexpr uint32_t kOpusFrameSamples = 960;  // 20 ms at 48 kHz
+        uint32_t opusFrameSamples = 960;  // 20 ms at 48 kHz; updated from decoded packets
         while (running) {
             size_t remainingPackets = 0;
             uint64_t holdMs = 0;
@@ -454,16 +485,16 @@ struct StreamPlayer::Impl {
                 // When an RTP timestamp gap appears, if the audio queue has comfortable headroom
                 // (>= 40 ms), wait briefly (up to 12 ms) to allow network jitter or reordering to
                 // deliver the missing packet before assuming it lost and synthesizing PLC.
-                if (lastRtpTimestamp != 0 && !audioPackets_.empty()) {
+                if (haveLastRtpTimestamp && !audioPackets_.empty()) {
                     int32_t frontDiff = static_cast<int32_t>(audioPackets_.front().rtpTimestamp - lastRtpTimestamp);
-                    if (frontDiff > static_cast<int32_t>(kOpusFrameSamples) &&
-                        frontDiff <= static_cast<int32_t>(kOpusFrameSamples * 5)) {
+                    if (frontDiff > static_cast<int32_t>(opusFrameSamples) &&
+                        frontDiff <= static_cast<int32_t>(opusFrameSamples * 5)) {
                         size_t queued = media::audioQueue().queuedFrames();
-                        if (queued >= kOpusFrameSamples * 2) {
+                        if (queued >= opusFrameSamples * 2) {
                             audioCv.wait_for(lock, std::chrono::milliseconds(12), [&] {
                                 if (!running || audioPackets_.empty()) return true;
                                 int32_t d = static_cast<int32_t>(audioPackets_.front().rtpTimestamp - lastRtpTimestamp);
-                                return d <= static_cast<int32_t>(kOpusFrameSamples);
+                                return d <= static_cast<int32_t>(opusFrameSamples);
                             });
                             if (!running) break;
                         }
@@ -485,7 +516,7 @@ struct StreamPlayer::Impl {
                     XC_LOGI("audio A/B: %s", aware ? "audio-new (holds ignored)" : "audio-old (holds counted)");
                 }
             }
-            if (lastRtpTimestamp != 0) {
+            if (haveLastRtpTimestamp) {
                 int32_t diff = static_cast<int32_t>(packet.rtpTimestamp - lastRtpTimestamp);
                 if (diff <= 0) {
                     // Late or duplicate packet: skip to preserve timeline and prevent timestamp drift
@@ -493,19 +524,19 @@ struct StreamPlayer::Impl {
                 }
                 // Detect packet loss from RTP timestamp gap.
                 // Only synthesize PLC if we do not already have pending real packets in the backlog
-                // and the hardware output queue is running low (< 60 ms).
-                if (remainingPackets == 0 && diff > static_cast<int32_t>(kOpusFrameSamples) &&
-                    diff <= static_cast<int32_t>(kOpusFrameSamples * 10)) {
-                    uint32_t lostCount = (static_cast<uint32_t>(diff) + kOpusFrameSamples / 2) / kOpusFrameSamples - 1;
+                // and the hardware output queue is running low (< 60 ms / 3 packets).
+                if (remainingPackets == 0 && diff > static_cast<int32_t>(opusFrameSamples) &&
+                    diff <= static_cast<int32_t>(opusFrameSamples * 10)) {
+                    uint32_t lostCount = (static_cast<uint32_t>(diff) + opusFrameSamples / 2) / opusFrameSamples - 1;
                     size_t queued = media::audioQueue().queuedFrames();
-                    constexpr size_t kTargetHeadroom = kOpusFrameSamples * 3;  // 60 ms
-                    size_t maxPlcCanFit = (kTargetHeadroom > queued + kOpusFrameSamples)
-                                              ? (kTargetHeadroom - queued - kOpusFrameSamples) / kOpusFrameSamples
+                    const size_t targetHeadroom = std::max<size_t>(2880, static_cast<size_t>(opusFrameSamples) * 3);
+                    size_t maxPlcCanFit = (targetHeadroom > queued + opusFrameSamples)
+                                              ? (targetHeadroom - queued - opusFrameSamples) / opusFrameSamples
                                               : 0;
                     uint32_t plcToPush = std::min<uint32_t>({lostCount, static_cast<uint32_t>(maxPlcCanFit), 2u});
                     for (uint32_t i = 0; i < plcToPush; ++i) {
                         pcm.clear();
-                        audioDecoder.conceal(pcm, kOpusFrameSamples);
+                        audioDecoder.conceal(pcm, opusFrameSamples);
                         if (!pcm.empty()) media::audioPush(pcm.data(), pcm.size() / 2);
                         ++concealedPackets;
                     }
@@ -515,6 +546,7 @@ struct StreamPlayer::Impl {
                     }
                 }
             }
+            haveLastRtpTimestamp = true;
             lastRtpTimestamp = packet.rtpTimestamp;
 
             pcm.clear();
@@ -524,13 +556,21 @@ struct StreamPlayer::Impl {
                 XC_LOGI("first audio packet decoded: %zu samples", pcm.size() / 2);
             }
             if (decoded) {
+                const size_t decodedFrames = pcm.size() / 2;
+                if (decodedFrames == 120 || decodedFrames == 240 || decodedFrames == 480 ||
+                    decodedFrames == 960 || decodedFrames == 1920 || decodedFrames == 2880) {
+                    opusFrameSamples = static_cast<uint32_t>(decodedFrames);
+                    audioLatency.setPacketMs(static_cast<int>(decodedFrames * 1000 / 48000));
+                    if (first) media::audioQueue().setRefill(static_cast<size_t>(audioLatency.targetMs) * 48);
+                }
                 if (legacy) {
                     // Before 2026-11-04 (A/B baseline): a packet dropped whole
                     // past 100 ms queued, which left the queue at ~100 ms.
-                    if (media::audioQueue().queuedFrames() >= kOpusFrameSamples * 5) continue;
-                    media::audioPush(pcm.data(), pcm.size() / 2);
+                    const size_t legacyCap = std::max<size_t>(4800, static_cast<size_t>(opusFrameSamples) * 5);
+                    if (media::audioQueue().queuedFrames() >= legacyCap) continue;
+                    media::audioPush(pcm.data(), decodedFrames);
                 } else {
-                    media::audioPush(pcm.data(), pcm.size() / 2);
+                    media::audioPush(pcm.data(), decodedFrames);
                     audioLatency.update(platform::nowMs());
                 }
             }
@@ -1147,9 +1187,9 @@ struct StreamPlayer::Impl {
         cb.closed = [this](const std::string& reason, bool recoverable, stream::SessionEndCause cause) {
             if (std::string res = platform::diagnostics(); !res.empty())
                 XC_LOGI("resources at stream close: %s", res.c_str());
-            // A lost connection: the worker's tick() reconnects. The server
+            // A lost connection: the worker's tick() reconnects when supported. The server
             // ending the session (or no game left) ends the stream.
-            if (recoverable && running) {
+            if (recoverable && running && signaling.transportConfig().supportsReconnect) {
                 if (!reconnecting.exchange(true)) XC_LOGW("connection lost (%s): reconnecting", reason.c_str());
             } else {
                 end(reason, cause);
@@ -1162,32 +1202,31 @@ struct StreamPlayer::Impl {
             cb.textInputCancelled = [this](const std::string& id) { cancelTextInput(id); };
         }
 
+        const stream::StreamTransportConfig tcfg = signaling.transportConfig();
         stream::StreamOptions opts;
         // Each setting asks for the best tier of its resolution, like the
         // xbox.com client: the HQ tiers (higher bitrate) and 1440p need Game
         // Pass Ultimate and a market where Microsoft enabled them; elsewhere
         // the plain tier the session asks for first holds.
-        switch (gssv.resolution()) {
-        case xcloud::Resolution::P1440: opts.resolutionAlias = "1440"; break;
-        case xcloud::Resolution::P1080:
-        case xcloud::Resolution::P1080HQ: opts.resolutionAlias = "1080HQ"; break;
-        case xcloud::Resolution::P720: opts.resolutionAlias = "720HQ"; break;
-        }
+        opts.resolutionAlias = tcfg.resolutionAlias;
         opts.tierSequence = tierSequence;
-        opts.maxBitrate = gssv.resolution() == xcloud::Resolution::P720    ? 12000000
-                          : gssv.resolution() == xcloud::Resolution::P1440 ? 40000000
-                          : gssv.resolution() == xcloud::Resolution::P1080HQ ? 30000000
-                                                                           : 25000000;
+        opts.maxBitrate = tcfg.defaultMaxBitrate;
+        opts.sdpVideoBitrateKbps = sdpVideoBitrateKbps;
         if (maxBitrateMbps == -1 || maxBitrateMbps >= 100) {
-            // Explicit Unlimited bitrate option: uncapped REMB (100 Mbps ceiling)
-            opts.maxBitrate = 100000000u;
-        } else if (maxBitrateMbps > 0) {  // the user's cap (Wi-Fi) or test override: REMB offers this rate
-            opts.maxBitrate = static_cast<uint32_t>(std::clamp(maxBitrateMbps, 5, 50)) * 1000000u;
-        } else if (uint32_t deviceCap = display::caps().defaultMaxBitrate; deviceCap > 0) {
-            // A device that can't keep up with the HQ tiers (PS4): the plain tier, at most
-            // its decoder's rate.
+            // Explicit Unlimited bitrate option: align GFN ceiling (75 Mbps) with NVST SDP, 100 Mbps elsewhere
+            opts.maxBitrate = tcfg.clientOpensInput ? std::max(tcfg.defaultMaxBitrate, 75000000u) : 100000000u;
+            opts.sdpVideoBitrateKbps = 0;
+        } else if (maxBitrateMbps > 0) {  // the user's cap (Wi-Fi) or test override: REMB + SDP b=AS
+            opts.maxBitrate = static_cast<uint32_t>(std::clamp(maxBitrateMbps, 5, 75)) * 1000000u;
+            if (!tcfg.clientOpensInput) {
+                opts.sdpVideoBitrateKbps = static_cast<uint32_t>(std::clamp(maxBitrateMbps, 5, 75)) * 1000u;
+            }
+        } else if (sdpVideoBitrateKbps > 0 && !tcfg.clientOpensInput) {
+            // Profile 1080p (8 Mbps): SDP b=AS:8000 with 12 Mbps REMB ceiling (matches XCloud4 1080p-G8).
+            opts.maxBitrate = std::min(opts.maxBitrate, std::max<uint32_t>(sdpVideoBitrateKbps * 1000u + 4000000u, 12000000u));
+        } else if (uint32_t deviceCap = display::caps().defaultMaxBitrate; deviceCap > 0 && opts.resolutionAlias != "1080HQ") {
+            // Auto mode on constrained devices (PS4): respect deviceCap unless user explicitly asked for 1080p HQ.
             opts.maxBitrate = std::min(opts.maxBitrate, deviceCap);
-            if (opts.resolutionAlias == "1080HQ") opts.resolutionAlias = "1080";
         }
         if (legacy) opts.keyframeIntervalSec = 5;
         opts.simulatedVideoLoss = simulatedLoss;
@@ -1196,7 +1235,7 @@ struct StreamPlayer::Impl {
         options = opts;
         {
             std::lock_guard<std::mutex> lock(sessionMutex);
-            session = std::make_shared<stream::StreamSession>(gssv, cb, opts);
+            session = std::make_shared<stream::StreamSession>(signaling, cb, opts);
         }
         running = true;
         if (!platform::startThread(videoThread, [this] { videoLoop(); }) ||
@@ -1216,31 +1255,37 @@ struct StreamPlayer::Impl {
 
     // One reconnection attempt (worker thread, from tick()).
     void reconnect(const std::function<void(const char*)>& checkpoint) {
+        if (!signaling.transportConfig().supportsReconnect) {
+            reconnecting = false;
+            end("the connection was lost and couldn't be restored", stream::SessionEndCause::ConnectionLost);
+            return;
+        }
         if (reconnectAttempts == 0) platform::notify(ui::tr(ui::Str::Reconnecting));
         if (++reconnectAttempts > 20) {
             end("the connection was lost and couldn't be restored", stream::SessionEndCause::ConnectionLost);
             return;
         }
         // Only while the cloud session is still there to connect to.
-        xcloud::SessionStatus status;
+        bool shouldWait = false;
         std::string err;
         if (checkpoint) checkpoint("player.reconnect: session state");
-        if (!gssv.sessionState(status, err)) {
+        if (!signaling.pollSessionAlive(shouldWait, err)) {
+            if (err.rfind("the session ended on the server", 0) == 0) {
+                const auto cause = err.find("KickForOutOfStreamingTime") != std::string::npos
+                                       ? stream::SessionEndCause::StreamingTimeExpired
+                                       : stream::SessionEndCause::Other;
+                end(err, cause);
+                return;
+            }
             XC_LOGW("reconnect %d: no session state (%s)", reconnectAttempts, err.c_str());
             return;  // the network may not be back yet
         }
-        if (status.state == xcloud::SessionState::Provisioning ||
-            status.state == xcloud::SessionState::WaitingForResources) {
+        if (shouldWait) {
             // Being set up again: wait. A home Xbox's session that dropped
             // stays there for good: a new session is started instead (the
             // caller does it; the game goes on on the console meanwhile).
-            XC_LOGI("reconnect %d: session %s, waiting", reconnectAttempts, status.raw.c_str());
-            if (gssv.isHome() && reconnectAttempts >= 4) end("the connection was lost and couldn't be restored");
-            return;
-        }
-        if (status.state != xcloud::SessionState::Provisioned && status.state != xcloud::SessionState::ReadyToConnect) {
-            end("the session ended on the server while reconnecting (" + status.raw + ")",
-                stream::streamingTimeEndCause(status.errorCode));
+            XC_LOGI("reconnect %d: session %s, waiting", reconnectAttempts, err.c_str());
+            if (signaling.isHome() && reconnectAttempts >= 4) end("the connection was lost and couldn't be restored");
             return;
         }
         std::shared_ptr<stream::StreamSession> old;
@@ -1254,7 +1299,7 @@ struct StreamPlayer::Impl {
         old.reset();
         stream::StreamOptions opts = options;
         opts.connectTimeoutMs = 8000;
-        auto next = std::make_shared<stream::StreamSession>(gssv, callbacks, opts);
+        auto next = std::make_shared<stream::StreamSession>(signaling, callbacks, opts);
         // Cleared first: the new session's own failure must count again.
         reconnecting = false;
         if (checkpoint) checkpoint("player.reconnect: start new session");
@@ -1318,7 +1363,7 @@ struct StreamPlayer::Impl {
         silentTicks = packets == lastRtpPackets ? silentTicks + 1 : 0;
         lastRtpPackets = packets;
         int limit = audioAlive ? 15 : 3;
-        if (silentTicks >= limit && !reconnecting.exchange(true))
+        if (signaling.transportConfig().supportsReconnect && silentTicks >= limit && !reconnecting.exchange(true))
             XC_LOGW("no video for %d s%s: reconnecting", silentTicks, audioAlive ? " (sound still coming)" : "");
     }
 
@@ -1376,7 +1421,7 @@ StreamPlayerTestOps findTestOps(const StreamPlayer& player) {
 }
 }  // namespace
 
-StreamPlayer::StreamPlayer(xcloud::GssvClient& gssv) : impl_(std::make_unique<Impl>(gssv)) {
+StreamPlayer::StreamPlayer(stream::IStreamSignaling& signaling) : impl_(std::make_unique<Impl>(signaling)) {
     if (g_streamPlayerTestHooksEnabled.load(std::memory_order_acquire)) {
         Impl* raw = impl_.get();
         StreamPlayerTestOps ops;
@@ -1404,6 +1449,9 @@ StreamPlayer::StreamPlayer(xcloud::GssvClient& gssv) : impl_(std::make_unique<Im
         g_streamPlayerTestOps[this] = std::move(ops);
     }
 }
+
+StreamPlayer::StreamPlayer(xcloud::GssvClient& gssv)
+    : StreamPlayer(static_cast<stream::IStreamSignaling&>(gssv)) {}
 StreamPlayer::~StreamPlayer() {
     if (g_streamPlayerTestHooksEnabled.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(g_streamPlayerTestMutex);
@@ -1555,6 +1603,7 @@ void StreamPlayer::requestKeyframe() { impl_->keyframeWanted = true; }
 uint32_t StreamPlayer::reconnects() const { return impl_->reconnects; }
 
 void StreamPlayer::requestReconnect() {
+    if (!impl_->signaling.transportConfig().supportsReconnect) return;
     if (!impl_->reconnecting.exchange(true)) {
         XC_LOGI("user requested stream reload / reconnect");
     }
@@ -1604,16 +1653,29 @@ void StreamPlayer::setHwDecodeProbe(bool on) { impl_->hwProbe = on; }
 void StreamPlayer::setPreferHwDecode(bool on) { impl_->preferHwDecode = on; }
 bool StreamPlayer::preferHwDecode() const { return impl_->preferHwDecode; }
 
+void StreamPlayer::setSdpVideoBitrateKbps(uint32_t kbps) {
+    impl_->sdpVideoBitrateKbps = kbps;
+}
+
 void StreamPlayer::setMaxBitrate(int mbps) {
     if (mbps == -1 || mbps >= 100) {
         impl_->maxBitrateMbps = -1;
     } else {
-        impl_->maxBitrateMbps = std::clamp(mbps, 0, 50);
+        impl_->maxBitrateMbps = std::clamp(mbps, 0, 75);
     }
     if (auto s = impl_->current()) {
-        uint32_t bps = (impl_->maxBitrateMbps == -1) ? 100000000u
-                     : (impl_->maxBitrateMbps > 0) ? static_cast<uint32_t>(impl_->maxBitrateMbps) * 1000000u
-                     : 25000000u;
+        const auto tcfg = impl_->signaling.transportConfig();
+        uint32_t bps = 0;
+        if (impl_->maxBitrateMbps == -1) {
+            bps = tcfg.clientOpensInput ? std::max(tcfg.defaultMaxBitrate, 75000000u) : 100000000u;
+        } else if (impl_->maxBitrateMbps > 0) {
+            bps = static_cast<uint32_t>(impl_->maxBitrateMbps) * 1000000u;
+        } else {
+            bps = tcfg.defaultMaxBitrate > 0 ? tcfg.defaultMaxBitrate : 25000000u;
+            if (uint32_t deviceCap = display::caps().defaultMaxBitrate; deviceCap > 0) {
+                bps = std::min(bps, deviceCap);
+            }
+        }
         s->setMaxBitrate(bps);
     }
 }

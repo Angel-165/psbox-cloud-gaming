@@ -20,10 +20,26 @@
 namespace xc::loft::kart {
 
 enum class KartScreen : uint8_t {
-    MainMenu = 0,      // Campeonato (+ 50cc/100cc/150cc), Co-op (Em breve), Online Play (Em breve), Garagem, Sair
+    MainMenu = 0,      // Campeonato (+ 50cc/100cc/150cc), Versus Local, Online, Garagem, Sair
     Racing = 1,        // Active Mode-7 race (+ Pause modal)
     RaceStandings = 2, // Between-race GP Points Tally (animated count-up! NO podium!)
-    Podium = 3         // Championship Finale Visual Podium Ceremony ONLY (after Race 4/4!)
+    Podium = 3,        // Championship Finale Visual Podium Ceremony ONLY (after Race 4/4!)
+    RoomLobby = 4,     // Loft P2P Versus Local Lobby (up to 8 human racers + unlimited spectators!)
+    OnlineLobby = 5    // Online Matchmaking Queue + Private 4-Digit PIN Room (shared online kit!)
+};
+
+struct KartRoomLobbyInfo {
+    bool inLoftRoom = false;
+    bool isHost = true;
+    bool raceActive = false;
+    int localRole = 0;        // 0..9
+    int localSeat = 0;        // -2 none, -1 spectator, 0..7 racer
+    int racerCount = 1;       // 0..8
+    int spectatorCount = 0;   // 0..9 (unlimited within Loft capacity!)
+    TrackId trackId = TrackId::CircuitoPsbox;
+    KartDifficulty difficulty = KartDifficulty::Cc100;
+    std::array<std::string, kMaxRacers> racerNames{};
+    std::array<bool, kMaxRacers> racerOccupied{};
 };
 
 struct KartSavedCup {
@@ -63,6 +79,51 @@ public:
                       float introSeconds = 3.6f);
 
     void startChampionship(float introSeconds = 3.6f);
+    void openRoomLobby();
+    void openOnlineLobby();
+    void setRoomLobbyInfo(const KartRoomLobbyInfo& info);
+    const KartRoomLobbyInfo& roomLobbyInfo() const { return roomLobby_; }
+    void applyProjectedRoomRace(const json::Value& snap, int viewerSeat);
+    void enterRoomRace(int viewerSeat, const KartRaceConfig& cfg);
+    void setViewerSeat(int seat);
+    int viewerSeat() const { return viewerSeat_; }
+    bool isSpectating() const { return viewerSeat_ == -1 && (screen_ == KartScreen::Racing || screen_ == KartScreen::RaceStandings); }
+    int spectateTarget() const { return spectateTarget_; }
+    const KartInput& pendingLocalInput() const { return pendingInput_; }
+    void setOnlineKartEnabled(bool on) { onlineKartEnabled_ = on; }
+    bool isOnlineKartEnabled() const { return onlineKartEnabled_; }
+    bool isOnlineSearching() const { return onlineSearching_; }
+    bool isOnlineFilling() const { return onlineFilling_; }
+    float onlineFillRemainingSec() const { return onlineFillRemSec_; }
+    int onlineRewardGold() const { return onlineRewardGold_; }
+    const std::string& onlineRewardCapReason() const { return onlineRewardCapReason_; }
+    bool isOnlinePinModalOpen() const { return onlinePinModalOpen_; }
+    void setOnlineFillStateForTest(bool filling, float remSec, int racers, bool isHost) {
+        onlineFilling_ = filling;
+        onlineFillRemSec_ = remSec;
+        onlineRacersCount_ = racers;
+        onlineIsHost_ = isHost;
+    }
+    void setOnlineSettleStateForTest(bool active, int rewardGold, const std::string& capReason) {
+        onlineRaceActive_ = active;
+        onlineSettleDone_ = true;
+        onlineRewardGold_ = rewardGold;
+        onlineRewardCapReason_ = capReason;
+    }
+    std::function<void(json::Value payload, std::function<void(json::Value)> onReply)> onlineKartAsyncRequest;
+    std::function<void()> onEnterRoomLobby;
+    std::function<void(const std::string& matchId, bool isHost, int mySeat,
+                       const std::vector<std::pair<std::string, std::string>>& racers,
+                       const KartRaceConfig& cfg)> onOnlineP2pStart;
+    std::function<void(const KartInput&)> onOnlineP2pInput;
+    std::function<void()> onOnlineP2pStop;
+    std::function<void(int goldDelta)> onOnlineGoldAwarded;
+    std::function<void()> onRoomStartRace;
+    std::function<void()> onRoomTogglePlaySpectate;
+    std::function<void(TrackId)> onRoomSelectTrack;
+    std::function<void(KartDifficulty)> onRoomSelectDifficulty;
+    std::function<void()> onRoomLeave;
+    std::function<void(const KartInput&)> onRoomLocalInput;
     void setSavedCup(std::optional<KartSavedCup> saved);
     bool hasSavedCup() const { return savedCup_.has_value(); }
     const std::optional<KartSavedCup>& savedCup() const { return savedCup_; }
@@ -136,6 +197,8 @@ private:
     std::optional<KartSavedCup> savedCup_;
 
     void startMenuRace();
+    void stopOnlineRaceSession(bool notifyLeave);
+    void sendOnlineSettleIfNeeded();
     void updateSkidMarks(float dt);
     void rebuildMenuGaragePreview();
     void rebuildAllKartCaches();
@@ -152,6 +215,8 @@ private:
     void renderMainMenu(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
     void renderRaceStandingsScene(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
     void renderPodiumScene(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
+    void renderRoomLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
+    void renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
     void renderGarageModal(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box) const;
 
     KartEngine engine_;
@@ -170,6 +235,36 @@ private:
 
     int menuFocusIdx_ = 0;       // 0=Campeonato, 1=Co-op, 2=Online Play, 3=Garagem, 4=Sair
     KartDifficulty selectedDifficulty_ = KartDifficulty::Cc100;
+    KartRoomLobbyInfo roomLobby_{};
+    int roomLobbyFocus_ = 0;
+    int viewerSeat_ = 0;      // -1 spectator, 0..7 racer
+    int spectateTarget_ = 0;
+    bool onlineKartEnabled_ = false;
+    bool onlineSearching_ = false;
+    bool onlineFilling_ = false;
+    bool onlinePinModalOpen_ = false;
+    bool onlineWaitingRoom_ = false;
+    bool onlineIsHost_ = false;
+    bool onlineRaceActive_ = false;
+    bool onlineSettleSent_ = false;
+    bool onlineSettleDone_ = false;
+    int onlineRewardGold_ = 0;
+    std::string onlineRewardCapReason_;
+    std::string onlineHostXuid_;
+    std::vector<std::pair<std::string, std::string>> onlineRacers_;
+    float onlineFillRemSec_ = 0.0f;
+    int onlineFocusBtn_ = 0;
+    std::string onlinePinCode_ = "0000";
+    std::string onlineMatchId_;
+    std::string onlineStatusMsg_;
+    int onlineRacersCount_ = 0;
+    int onlineSpectatorsCount_ = 0;
+    float onlinePollTimer_ = 0.0f;
+    bool onlinePollBusy_ = false;
+    bool onlineReadyActive_ = false;
+    bool onlineMyReady_ = false;
+    float onlineReadyRemSec_ = 10.0f;
+    uint64_t onlineSessionGen_ = 1;
     std::string menuNotice_;
     float menuNoticeTimer_ = 0.0f;
     uint32_t menuRaceSerial_ = 0;

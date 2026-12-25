@@ -21,6 +21,8 @@
 #include "app/updater.h"
 #include "app/report.h"
 #include "auth/auth_manager.h"
+#include "auth/gfn_auth.h"
+#include "gfn/gfn_client.h"
 #include "media/decoder.h"
 #include "net/http.h"
 #include "util/json.h"
@@ -56,8 +58,8 @@ namespace {
 int usage() {
     std::fprintf(stderr,
                  "usage: xcloud-cli [-v] <command>\n"
-                 "  login                 sign in with a Microsoft account\n"
-                 "  titles [--recent]     list streamable titles\n"
+                 "  login [--gfn]         sign in with a Microsoft or GeForce NOW account\n"
+                 "  titles [--recent|--gfn] list streamable titles\n"
                  "  provision <titleId>   provision a cloud session, then stop it\n"
                  "  stream <titleId> [seconds] [out.h264]\n"
                  "                        provision and stream; dump video to a file\n"
@@ -65,7 +67,7 @@ int usage() {
                  "                        measure H.264 decode speed\n"
                  "  ui-preview <dir>      render every menu screen to <dir>/*.png\n"
                  "  render-icon <out.png> [size]  draw the app icon (512 for icon0.png)\n"
-                 "  logout                forget the stored account\n");
+                 "  logout [--gfn]        forget the stored account\n");
     return 2;
 }
 
@@ -565,9 +567,30 @@ int main(int argc, char** argv) {
 
     int rc;
     if (cmd == "login") {
-        xcloud::GssvClient gssv;
-        rc = signIn(am, gssv) ? 0 : 1;
-        std::printf("subscription: %s\n", am.profile().subscription.empty() ? "(none or unknown)" : am.profile().subscription.c_str());
+        bool useGfn = false;
+        for (int i = argi; i < argc; ++i)
+            if (std::strcmp(argv[i], "--gfn") == 0) useGfn = true;
+        if (useGfn) {
+            auth::GfnAuthManager gfnAm(platform::dataDir() + "/gfn_account.json");
+            std::string err;
+            auto onUrl = [](const std::string& code, const std::string& url) {
+                std::printf("\nOpen in browser to sign in to GeForce NOW (pairing %s):\n  %s\n\n",
+                            code.c_str(), url.c_str());
+                std::fflush(stdout);
+            };
+            rc = gfnAm.signIn(onUrl, err) ? 0 : 1;
+            if (rc == 0) {
+                std::printf("Signed in to GeForce NOW as %s (tier=%s)\n",
+                            gfnAm.profile().displayName.c_str(),
+                            gfnAm.profile().subscriptionName.c_str());
+            } else {
+                XC_LOGE("gfn login: %s", err.c_str());
+            }
+        } else {
+            xcloud::GssvClient gssv;
+            rc = signIn(am, gssv) ? 0 : 1;
+            std::printf("subscription: %s\n", am.profile().subscription.empty() ? "(none or unknown)" : am.profile().subscription.c_str());
+        }
     } else if (cmd == "titlehub" && argi < argc) {
         // Debugging: titlehub's view of Xbox title ids (devices etc.).
         xcloud::GssvClient gssv;
@@ -589,7 +612,33 @@ int main(int argc, char** argv) {
         std::printf("HTTP %d\n%s\n", r.status, r.body.c_str());
         return r.ok() ? 0 : 1;
     } else if (cmd == "titles") {
-        rc = cmdTitles(am, argi < argc && std::strcmp(argv[argi], "--recent") == 0);
+        bool recent = false, useGfn = false;
+        for (int i = argi; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--recent") == 0) recent = true;
+            else if (std::strcmp(argv[i], "--gfn") == 0) useGfn = true;
+        }
+        if (useGfn) {
+            auth::GfnAuthManager gfnAm(platform::dataDir() + "/gfn_account.json");
+            std::string err;
+            if (!gfnAm.ensureFresh(err)) {
+                XC_LOGE("gfn: %s", err.c_str());
+                rc = 1;
+            } else {
+                gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
+                std::vector<gfn::GfnGame> games;
+                if (!client.fetchCatalog(gfnAm.profile().streamingToken(), gfnAm.profile().vpcId, "en-US", games, err)) {
+                    XC_LOGE("gfn catalog: %s", err.c_str());
+                    rc = 1;
+                } else {
+                    for (const auto& g : games) {
+                        std::printf("%s\t%s\t%s\n", g.appId.c_str(), g.title.c_str(), g.storePlatform.c_str());
+                    }
+                    rc = 0;
+                }
+            }
+        } else {
+            rc = cmdTitles(am, recent);
+        }
     } else if (cmd == "provision" && argi < argc) {
         rc = cmdProvision(am, argv[argi]);
     } else if (cmd == "stream" && argi < argc) {
@@ -1034,8 +1083,17 @@ int main(int argc, char** argv) {
         if (!ok) std::printf("lookup failed: %s\n", err.c_str());
         rc = ok ? 0 : 1;
     } else if (cmd == "logout") {
-        am.signOut();
-        std::printf("Signed out.\n");
+        bool useGfn = false;
+        for (int i = argi; i < argc; ++i)
+            if (std::strcmp(argv[i], "--gfn") == 0) useGfn = true;
+        if (useGfn) {
+            auth::GfnAuthManager gfnAm(platform::dataDir() + "/gfn_account.json");
+            gfnAm.signOut();
+            std::printf("Signed out of GeForce NOW.\n");
+        } else {
+            am.signOut();
+            std::printf("Signed out.\n");
+        }
         rc = 0;
     } else {
         rc = usage();

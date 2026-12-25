@@ -14,7 +14,9 @@ namespace xc::stream {
 namespace {
 
 constexpr uint64_t kReportIntervalUs = 500000;
-constexpr uint32_t kMinBitrate = 6000000;
+constexpr uint64_t kRembIntervalUs = 1000000;
+constexpr uint32_t kMinBitrate = 3000000;
+constexpr int32_t kMaxDelayUs = 30000;
 
 uint64_t nowUs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -50,6 +52,9 @@ void RtcpReporter::setMaxBitrate(uint32_t maxBitrate) {
 
 void RtcpReporter::onRtp(const uint8_t* d, size_t n, uint64_t now) {
     uint32_t ssrc = get32(d + 8);
+    const uint32_t expSsrc = expectedSsrc_.load(std::memory_order_relaxed);
+    const uint8_t expPt = expectedPt_.load(std::memory_order_relaxed);
+    if ((expSsrc != 0 && ssrc != expSsrc) || (expPt != 0 && (d[1] & 0x7Fu) != expPt)) return;
     uint16_t seq = get16(d + 2);
     if (!started_ || ssrc != mediaSsrc_) {  // RFC 3550 A.1, without probation
         started_ = true;
@@ -58,6 +63,10 @@ void RtcpReporter::onRtp(const uint8_t* d, size_t n, uint64_t now) {
         maxSeq_ = seq;
         cycles_ = 0;
         received_ = expectedPrior_ = receivedPrior_ = 0;
+        rembExpectedPrior_ = rembReceivedPrior_ = 0;
+        bytesSinceRemb_ = 0;
+        filteredDelayUs_ = 0;
+        stableSeconds_ = 0;
         haveTransit_ = false;
         jitter_ = 0;
     } else {
@@ -70,6 +79,7 @@ void RtcpReporter::onRtp(const uint8_t* d, size_t n, uint64_t now) {
     }
     ++received_;
     bytesSinceReport_ += n;
+    bytesSinceRemb_ += n;
 
     // Interarrival jitter (A.8), in RTP clock units. Like libwebrtc, only
     // the first packet of each frame counts: the packets of one frame share a
@@ -80,8 +90,13 @@ void RtcpReporter::onRtp(const uint8_t* d, size_t n, uint64_t now) {
     int64_t transit = arrival - static_cast<int64_t>(ts);
     if (haveTransit_) {
         int64_t dt = transit - lastTransit_;
-        if (dt < 0) dt = -dt;
-        if (dt < static_cast<int64_t>(clockRate_)) jitter_ += (static_cast<double>(dt) - jitter_) / 16.0;
+        const int64_t absDt = dt < 0 ? -dt : dt;
+        if (absDt < static_cast<int64_t>(clockRate_)) {
+            jitter_ += (static_cast<double>(absDt) - jitter_) / 16.0;
+            // Signed delay trend in microseconds for congestion backoff (XCloud4 remb_estimator).
+            const int32_t sampleDelayUs = static_cast<int32_t>(dt * 1000000 / static_cast<int64_t>(clockRate_));
+            filteredDelayUs_ = static_cast<int32_t>((int64_t(filteredDelayUs_) * 7 + sampleDelayUs) / 8);
+        }
     }
     lastTransit_ = transit;
     lastTimestamp_ = ts;
@@ -149,33 +164,76 @@ void RtcpReporter::report(uint64_t now, const rtc::message_callback& send) {
 
     uint32_t curMax = maxBitrate_.load(std::memory_order_relaxed);
     if (curMax) {
-        uint32_t rate = intervalUs ? static_cast<uint32_t>(bytesSinceReport_ * 8 * 1000000 / intervalUs) : 0;
-        receiveRate_ = rate;
-        // Like a receive-side estimator, much simplified: back off below
-        // what arrives when the network drops packets, otherwise climb back
-        // to the ceiling.
-        double loss = fraction / 256.0;
-        uint32_t est = estimate_.load(std::memory_order_relaxed);
-        if (loss > 0.10)
-            est = std::max<uint32_t>(kMinBitrate, static_cast<uint32_t>(rate * (1.0 - 0.5 * loss)));
-        else if (loss < 0.02)
-            est = std::min<uint32_t>(curMax, std::max<uint32_t>(est, kMinBitrate) + curMax / 10);
-        estimate_ = est;
+        // Track instantaneous receive rate every RR interval for stats.
+        uint32_t instRate = intervalUs ? static_cast<uint32_t>(bytesSinceReport_ * 8 * 1000000 / intervalUs) : 0;
+        receiveRate_ = instRate;
 
-        uint8_t exp = 0;
-        uint32_t mantissa = est;
-        while (mantissa >= (1u << 18)) {
-            mantissa >>= 1;
-            ++exp;
+        // XCloud4 adaptive REMB estimator:
+        //   - Evaluate every 1 s window.
+        //   - Back off on loss > 2% OR filtered interarrival delay > 30 ms -> 85% of received rate (floor 3 Mbps).
+        //   - Require 3 consecutive stable seconds before ramping gently (+8%/s) back up to curMax.
+        //   - Send REMB immediately on >5% drop, otherwise every 1 s.
+        if (lastRembUpdateUs_ == 0) {
+            lastRembUpdateUs_ = now;
+            rembExpectedPrior_ = expected;
+            rembReceivedPrior_ = received_;
+            bytesSinceRemb_ = 0;
+        } else if (now >= lastRembUpdateUs_ && now - lastRembUpdateUs_ >= kRembIntervalUs) {
+            const uint64_t rembElapsedUs = now - lastRembUpdateUs_;
+            lastRembUpdateUs_ = now;
+            if (rembElapsedUs >= 2 * kRembIntervalUs) stableSeconds_ = 0;
+
+            const uint32_t rExp = expected - rembExpectedPrior_;
+            const uint32_t rRec = received_ - rembReceivedPrior_;
+            rembExpectedPrior_ = expected;
+            rembReceivedPrior_ = received_;
+            const int64_t rLost = static_cast<int64_t>(rExp) - static_cast<int64_t>(rRec);
+            const uint32_t lossPpm = (rExp > 0 && rLost > 0)
+                                       ? static_cast<uint32_t>(std::min<int64_t>(1000000, (rLost * 1000000) / rExp))
+                                       : 0u;
+            const uint32_t recBps = rembElapsedUs ? static_cast<uint32_t>(bytesSinceRemb_ * 8 * 1000000 / rembElapsedUs) : 0u;
+            bytesSinceRemb_ = 0;
+
+            uint32_t est = estimate_.load(std::memory_order_relaxed);
+            if (est == 0) est = curMax;
+            if (lossPpm > 20000u || filteredDelayUs_ > kMaxDelayUs) {
+                stableSeconds_ = 0;
+                const uint32_t reduced = static_cast<uint32_t>(uint64_t(recBps) * 85 / 100);
+                est = std::clamp<uint32_t>(reduced, kMinBitrate, curMax);
+            } else if (recBps == 0) {
+                stableSeconds_ = 0;
+            } else {
+                if (stableSeconds_ < 3) ++stableSeconds_;
+                if (stableSeconds_ == 3) {
+                    const uint64_t raised = uint64_t(est) * 108 / 100;
+                    est = static_cast<uint32_t>(std::min<uint64_t>(raised, curMax));
+                }
+            }
+            estimate_.store(est, std::memory_order_relaxed);
         }
-        b.push_back(0x8F);  // V=2, FMT=15 (application layer feedback)
-        b.push_back(206);   // PSFB
-        put16(b, 5);
-        put32(b, kReceiverSsrc);
-        put32(b, 0);
-        b.insert(b.end(), {'R', 'E', 'M', 'B'});
-        put32(b, (1u << 24) | (uint32_t(exp) << 18) | mantissa);
-        put32(b, mediaSsrc_);
+
+        const uint32_t est = std::min<uint32_t>(estimate_.load(std::memory_order_relaxed), curMax);
+        const bool sendDue = (lastSentRemb_ == 0)
+                          || (uint64_t(est) * 100 < uint64_t(lastSentRemb_) * 95)
+                          || (now >= lastRembSendUs_ && now - lastRembSendUs_ >= kRembIntervalUs);
+        if (sendDue) {
+            lastSentRemb_ = est;
+            lastRembSendUs_ = now;
+            uint8_t exp = 0;
+            uint32_t mantissa = est;
+            while (mantissa >= (1u << 18)) {
+                mantissa >>= 1;
+                ++exp;
+            }
+            b.push_back(0x8F);  // V=2, FMT=15 (application layer feedback)
+            b.push_back(206);   // PSFB
+            put16(b, 5);
+            put32(b, kReceiverSsrc);
+            put32(b, 0);
+            b.insert(b.end(), {'R', 'E', 'M', 'B'});
+            put32(b, (1u << 24) | (uint32_t(exp) << 18) | mantissa);
+            put32(b, mediaSsrc_);
+        }
     }
     bytesSinceReport_ = 0;
 

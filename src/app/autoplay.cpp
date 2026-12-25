@@ -240,6 +240,7 @@ void loadAutoplay() {
         if (opt == "reporttest") g_autoplay.reportTest = true;
         if (opt == "lofttest") g_autoplay.loftTest = true;
         if (opt == "loftlayouttest") g_autoplay.loftLayoutTest = true;
+        if (opt == "gfn" || opt == "provider=gfn") g_autoplay.provider = provider::ProviderKind::GeForceNow;
         if (opt == "norestart") g_autoplay.noRestart = true;
         if (opt.rfind("threads=", 0) == 0) g_autoplay.decodeThreads = std::atoi(opt.c_str() + 8);
     }

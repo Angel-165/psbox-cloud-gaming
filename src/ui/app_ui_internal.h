@@ -60,19 +60,19 @@ constexpr Color kPlaceholder = rgba(44, 44, 44);
 enum Icon { kIconCross, kIconCircle, kIconOptions, kIconTriangle, kIconTouchpad, kIconSquare, kIconR3, kIconL3, kIconL2R2, kIconDpadLR, kIconL1R1 };
 
 // The resolution list, lowest first: SettingsChoice::resolution value per
-// position (0 = 1080p, 1 = 720p, 2 = 1440p, as saved).
-constexpr int kResolutionOrder[3] = {1, 0, 2};
+// position (0 = 1080p, 1 = 720p, 2 = Best/1440p, 3 = 1080p-8m, 4 = 1080p-hq).
+constexpr int kResolutionOrder[5] = {1, 3, 0, 4, 2};
 // Settings' rows on screen, alike ones together (the row ids stay what
 // settingsRow_ and the helpers use): language, sign-in country, and sign-in check; the
 // stream (resolution, a desktop's display mode, 120 Hz, bitrate, region, network test);
 // the controller, keyboard and queue-ready alert; support and updates last. A group starts at each
 // kSettingsGroupStart.
-constexpr int kSettingsCount = 31;
+constexpr int kSettingsCount = 28;
 constexpr int kSignInCheckW = 1180, kSignInCheckH = 740;
 constexpr Rect kSignInCheckAction{(kW - kSignInCheckW) / 2 + 56,
                                   (kH - kSignInCheckH) / 2 + 566, kSignInCheckW - 112, 64};
-constexpr int kSettingsOrder[kSettingsCount] = {0, 28, 2, 8, 27, 17, 18, 29, 24, 25, kAutoReconnectSetting, 22, 1, 20, 13, 9, 26, 30, 10, 14, 12, 3, 15, 4, 21, 5, 6, 16, 19, 7, 23};
-constexpr bool kSettingsGroupStart[kSettingsCount] = {false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, true};
+constexpr int kSettingsOrder[kSettingsCount] = {0, 28, kAccountCenterSetting, 18, 29, 24, 25, kAutoReconnectSetting, 22, 1, 20, 13, 9, 26, 30, 10, 14, 12, 3, 15, 4, 21, 5, 6, 16, 19, 7, 23};
+constexpr bool kSettingsGroupStart[kSettingsCount] = {false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, true};
 // The game settings' rows on screen (ids: 0 profile, 1 upscaler, 2
 // sharpness, 3 block smoothing, 4 resolution, 5 dead zone, 6 triggers, 7
 // confirm, 8 120 Hz, 9 keyboard keys, 10 back to the default, 11 controller
@@ -121,21 +121,21 @@ inline int settingsClipBottom(int scaleChoice = 0) {
     return kH - (scaleChoice >= 2 ? 118 : (scaleChoice == 1 ? 104 : 80));
 }
 
-inline int settingsTotalHeight(const UiCaps& caps, int scaleChoice = 0) {
+inline int settingsTotalHeight(const UiCaps& caps, int scaleChoice = 0, bool xboxConnected = true) {
     int totalH = 0;
     const int rowH = settingsRowH(scaleChoice);
     const int gap = settingsGap(scaleChoice);
     const int groupGap = settingsGroupGap(scaleChoice);
-    for (const auto& [i, groupStart] : visibleSettingsRows(caps)) {
+    for (const auto& [i, groupStart] : visibleSettingsRows(caps, xboxConnected)) {
         if (groupStart) totalH += groupGap;
         totalH += rowH + gap;
     }
     return totalH;
 }
 
-inline float settingsMaxScroll(const UiCaps& caps, int scaleChoice = 0) {
+inline float settingsMaxScroll(const UiCaps& caps, int scaleChoice = 0, bool xboxConnected = true) {
     const float viewportH = static_cast<float>(settingsClipBottom(scaleChoice) - kSettingsListTop);
-    return std::max(0.0f, static_cast<float>(settingsTotalHeight(caps, scaleChoice)) - viewportH);
+    return std::max(0.0f, static_cast<float>(settingsTotalHeight(caps, scaleChoice, xboxConnected)) - viewportH);
 }
 
 // The rows of `order` that `shown` keeps. A group starts on screen where the
@@ -471,5 +471,58 @@ inline void drawStar(Canvas& c, float cx, float cy, float r, Color color) {
         c.line(cx, cy, px[pt], py[pt], 2.0f, color);
     }
 }
+
+inline constexpr int kOskCharRows = 4;
+inline constexpr int kOskCharCols = 10;
+inline constexpr int kOskActionCols = 6;
+inline constexpr const char* kOskChars[kOskCharRows][kOskCharCols] = {
+    {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+    {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"},
+    {"a", "s", "d", "f", "g", "h", "j", "k", "l", "-"},
+    {"z", "x", "c", "v", "b", "n", "m", "_", ".", ":"},
+};
+inline constexpr const char* kOskCharsUpper[kOskCharRows][kOskCharCols] = {
+    {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+    {"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"},
+    {"A", "S", "D", "F", "G", "H", "J", "K", "L", "-"},
+    {"Z", "X", "C", "V", "B", "N", "M", "_", ".", ":"},
+};
+
+inline const char* oskCharAt(int row, int col, bool shift) {
+    return shift ? kOskCharsUpper[row][col] : kOskChars[row][col];
+}
+
+// Deterministic OSK modal geometry shared by drawOskModal(), onMouseDown(),
+// and onMouseMove() so pointer/touch hit-testing works even before first paint.
+inline constexpr int kOskModalW = 1140;
+inline constexpr int kOskModalH = 680;
+inline constexpr int kOskKeyW = 92;
+inline constexpr int kOskKeyH = 72;
+inline constexpr int kOskGap = 12;
+inline constexpr int kOskKeysW = kOskCharCols * kOskKeyW + (kOskCharCols - 1) * kOskGap;
+
+inline Rect oskModalRect() {
+    return {(kW - kOskModalW) / 2, (kH - kOskModalH) / 2 - 20, kOskModalW, kOskModalH};
+}
+
+inline Rect oskCharRect(int row, int col) {
+    const Rect m = oskModalRect();
+    const int kx0 = m.x + (m.w - kOskKeysW) / 2;
+    const int ky0 = m.y + 186;
+    return {kx0 + col * (kOskKeyW + kOskGap), ky0 + row * (kOskKeyH + kOskGap), kOskKeyW, kOskKeyH};
+}
+
+inline Rect oskActionRect(int col) {
+    const Rect m = oskModalRect();
+    const int kx0 = m.x + (m.w - kOskKeysW) / 2;
+    const int ky0 = m.y + 186;
+    const int actY = ky0 + kOskCharRows * (kOskKeyH + kOskGap) + 12;
+    const int actW = (kOskKeysW - (kOskActionCols - 1) * kOskGap) / kOskActionCols;
+    return {kx0 + col * (actW + kOskGap), actY, actW, 66};
+}
+
+inline constexpr const char* kGfnStores[] = {
+    "", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG"
+};
 
 }  // namespace xc::ui

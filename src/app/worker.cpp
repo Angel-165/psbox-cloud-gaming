@@ -7,11 +7,15 @@
 #include "app/worker_internal.h"
 
 #include "app/autoplay.h"
+#include "app/catalog_composer.h"
 #include "app/crash_guard.h"
+#include "app/loft_presence.h"
 #include "app/price_loop.h"
 #include "app/shell.h"
 #include "app/stream_player.h"
 #include "app/update_check.h"
+#include "auth/gfn_auth.h"
+#include "gfn/gfn_client.h"
 #include "net/http.h"
 #include "platform/platform.h"
 #include "ui/cloud_time.h"
@@ -94,7 +98,288 @@ bool g_gameClosedOnServer = false;
 // (for the rest of this run).
 std::map<std::string, std::string> g_regionFallback;
 std::shared_ptr<app::Library> s_library;
+std::shared_ptr<gfn::GfnCatalog> s_gfnCatalog;
 std::mutex s_libraryMutex;
+
+std::string playGfn(auth::GfnAuthManager& gfnAm, const ui::GameTile& game, bool& failed);
+void publishCurrentCatalog();
+
+namespace {
+
+std::string gfnTierLabel(provider::GfnTier tier) {
+    switch (tier) {
+    case provider::GfnTier::Ultimate: return "Ultimate";
+    case provider::GfnTier::Priority: return "Priority";
+    case provider::GfnTier::Free: return "Free";
+    default: return "Free";
+    }
+}
+
+void syncUiAccountStatus() {
+    if (!g_ui) return;
+    const AccountStatusSnapshot snap = accountStatusSnapshot();
+    ui::AccountUiStatus st;
+    st.xboxConnected = snap.xboxConnected;
+    st.xboxNeedsReauth = snap.xboxNeedsReauth;
+    st.xboxGamertag = snap.xboxGamertag;
+    st.xboxXuid = snap.xboxXuid;
+    st.xboxSubscription = snap.xboxSubscription;
+    st.gfnConnected = snap.gfnConnected;
+    st.gfnNeedsReauth = snap.gfnNeedsReauth;
+    st.gfnDisplayName = snap.gfnDisplayName;
+    st.gfnUserId = snap.gfnUserId;
+    st.gfnTier = snap.gfnTier;
+    st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
+    st.psboxDisplayName = snap.psboxDisplayName;
+    st.psboxUserId = snap.psboxUserId;
+    g_ui->setAccountStatus(st);
+}
+
+void publishComposed(const app::Library* libPtr, const gfn::GfnCatalog* gfnPtr,
+                     bool loadingActive = false, size_t loadingDone = 0, size_t loadingTotal = 0) {
+    if (!g_ui) return;
+    const AccountStatusSnapshot snap = accountStatusSnapshot();
+    // Xbox can publish the offline library during a transient network failure.
+    // A rejected credential must never re-enable either provider via its cache.
+    const bool xboxConn = !snap.xboxNeedsReauth && (snap.xboxConnected || libPtr != nullptr);
+    CatalogComposer composer(libPtr, gfnPtr, xboxConn, snap.gfnConnected && !snap.gfnNeedsReauth);
+    g_ui->setCatalogState(composer.rows(), composer.owned(), composer.purchasable(),
+                          composer.ownedKnown(), composer.gamePassMember(),
+                          composer.gamePassSearchPool(), composer.librarySearchPool(),
+                          loadingActive, loadingDone, loadingTotal);
+    g_ui->setFreeTierSession(composer.hasXbox() ? libPtr->freeTierSessionSeconds() : 0);
+}
+
+void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, bool needsReauth) {
+    const auto& p = gfnAm.profile();
+    setLoftGfnAccount(connected && !needsReauth ? p.userId : std::string{}, p.accessToken);
+    updateAccountStatus([&](AccountStatusSnapshot& s) {
+        s.gfnConnected = connected;
+        s.gfnNeedsReauth = needsReauth;
+        if (connected) {
+            s.gfnDisplayName = p.displayName;
+            s.gfnUserId = p.userId;
+            s.gfnTier = gfnTierLabel(p.tier);
+            s.gfnMaxSessionSeconds = p.maxSessionSeconds;
+        } else {
+            s.gfnDisplayName.clear();
+            s.gfnUserId.clear();
+            s.gfnTier.clear();
+            s.gfnMaxSessionSeconds = 3600;
+        }
+    });
+    syncUiAccountStatus();
+}
+
+bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentOffline,
+                    bool waitForXbox = false) {
+    // Keep the published catalog stable while the Xbox hydration thread and
+    // UI read it. Only exchange the snapshot once the new catalog is ready.
+    std::shared_ptr<gfn::GfnCatalog> next;
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        if (s_gfnCatalog) next = std::make_shared<gfn::GfnCatalog>(*s_gfnCatalog);
+    }
+    if (!next) {
+        next = std::make_shared<gfn::GfnCatalog>();
+        next->setCachePath(gfnLibraryCachePath());
+        next->loadCache();
+    }
+    auto finish = [&](const std::string& notice = {}) {
+        publishCurrentCatalog();
+        g_ui->setLoading(false, 0, 0);
+        if (!waitForXbox && !g_cancel && (g_ui->screen() == ui::Screen::Splash ||
+                                          g_ui->screen() == ui::Screen::SignIn)) {
+            g_ui->showHome(notice);
+        }
+    };
+
+    std::string err;
+    const bool fresh = gfnAm.ensureFresh(err);
+    if (!fresh && (gfnAm.lastAuthRejected() || !gfnAm.hasStoredAccount())) {
+        updateGfnStatusFromAuth(gfnAm, false, true);
+        platform::notify(ui::tr(ui::Str::GfnAuthExpired));
+        finish(ui::tr(ui::Str::GfnAuthExpired));
+        return false;
+    }
+    updateGfnStatusFromAuth(gfnAm, true, false);
+    next->setTier(gfnAm.profile().tier);
+    std::string vpc = gfnAm.profile().vpcId;
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        next->setStoreFilter(g_settings.gfnPreferredStore);
+    }
+    bool fetched = false;
+    if (fresh && !g_cancel) {
+        g_ui->setLoading(true, 0, 0);
+        gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
+        std::vector<std::string> regions;
+        if (client.resolveRegion(gfnAm.profile().streamingToken(), vpc, err, &regions) && !g_cancel) {
+            g_ui->setGfnRegions(regions);
+            if (gfnAm.refreshMembership(vpc)) {
+                next->setTier(gfnAm.profile().tier);
+                updateGfnStatusFromAuth(gfnAm, true, false);
+            }
+            fetched = next->load(client, gfnAm.profile().streamingToken(), vpc, ui::catalogLanguage(), err, &g_cancel);
+        }
+    }
+    if (!fetched && !g_cancel) {
+        XC_LOGW("gfn: catalog unavailable (%s)", err.c_str());
+        if (!next->loaded()) platform::notify(ui::trf(ui::Str::LibraryFailed, err));
+        else if (!silentOffline || forceRefresh) platform::notify(ui::tr(ui::Str::GfnOfflineCached));
+    }
+    {
+        std::lock_guard<std::mutex> settingsLock(g_settingsMutex);
+        next->setStoreFilter(g_settings.gfnPreferredStore);
+        next->setFavorites(g_settings.favorites);
+        next->setPlaytime(g_settings.titlePlaytime);
+        std::lock_guard<std::mutex> libraryLock(s_libraryMutex);
+        s_gfnCatalog = next;
+    }
+    finish();
+    return next->loaded();
+}
+
+bool signInGfnInteractive(auth::GfnAuthManager& gfnAm) {
+    const std::string previousUserId = gfnAm.profile().userId;
+    std::string err;
+    auto onCode = [](const std::string& code, const std::string& url) {
+        g_ui->showSignInProvider(provider::ProviderKind::GeForceNow, code, url);
+    };
+    const bool ok = gfnAm.signIn(onCode, err, &g_cancel, !shell::caps().console);
+
+    if (!ok) {
+        XC_LOGW("gfn sign-in failed: %s", err.c_str());
+        if (g_cancel) {
+            if (g_ui->screen() == ui::Screen::Splash || g_ui->screen() == ui::Screen::SignIn) {
+                const auto snap = accountStatusSnapshot();
+                if (snap.xboxConnected || snap.gfnConnected) g_ui->showAccountCenter();
+                else g_ui->showOnboarding();
+            }
+            return false;
+        }
+        const auto snap = accountStatusSnapshot();
+        if (snap.xboxConnected || snap.gfnConnected) {
+            g_ui->showAccountCenter();
+            platform::notify(ui::trf(ui::Str::SignInFailed, err));
+        } else if (g_ui->screen() == ui::Screen::Home || g_ui->screen() == ui::Screen::AccountCenter ||
+                   g_ui->screen() == ui::Screen::Loft) {
+            platform::notify(ui::trf(ui::Str::SignInFailed, err));
+        } else {
+            g_ui->showError(ui::trf(ui::Str::SignInFailed, err));
+        }
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        g_settings.onboardingCompleted = true;
+        g_settings.ensurePsboxUserId();
+        if (g_settings.listsAccount.empty()) {
+            g_settings.useListsOf(g_settings.psboxUserId);
+        }
+        g_settings.save(settingsPath());
+    }
+    // Never reuse ownership or recents from a different NVIDIA account.
+    if (previousUserId.empty() || previousUserId != gfnAm.profile().userId) {
+        fs::removeFile(gfnLibraryCachePath());
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        s_gfnCatalog.reset();
+    }
+    updateGfnStatusFromAuth(gfnAm, true, false);
+    if (g_ui->screen() == ui::Screen::SignIn) {
+        g_ui->showSplash(ui::tr(ui::Str::LoadingGames));
+    }
+    loadGfnCatalog(gfnAm, true, false);
+    platform::notify(ui::trf(ui::Str::SignedInGfnAs, gfnAm.profile().displayName.empty() ? g_ui->effectiveLoftDisplayName() : gfnAm.profile().displayName));
+    return true;
+}
+
+void signOutGfn(auth::GfnAuthManager& gfnAm) {
+    gfnAm.signOut();
+    fs::removeFile(gfnLibraryCachePath());
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        s_gfnCatalog.reset();
+    }
+    updateGfnStatusFromAuth(gfnAm, false, false);
+    publishCurrentCatalog();
+    XC_LOGI("signed out of GeForce NOW");
+}
+
+void signOutXbox(auth::AuthManager& am, xcloud::GssvClient& gssv, xcloud::GssvClient& home) {
+    trophy::cancelTrophySync();
+    stopHydration();
+    setQueueClient(nullptr);
+    am.signOut();
+    g_ui->setSignInCheckState({});
+    gssv = xcloud::GssvClient{};
+    home = xcloud::GssvClient{"xhome"};
+    std::string psboxId;
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        g_settings.sessionClock = {};
+        g_settings.previewRetryAt = 0;
+        g_settings.ensurePsboxUserId();
+        psboxId = g_settings.psboxUserId;
+        if (!psboxId.empty() && g_settings.listsAccount != psboxId) {
+            g_settings.useListsOf(psboxId);
+        }
+        g_settings.save(settingsPath());
+        g_ui->setSettings(ui::choiceFromSettings(g_settings));
+        g_ui->setPrefs(g_settings.hidden, g_settings.librarySort == "az"        ? ui::LibrarySort::AZ
+                                          : g_settings.librarySort == "console" ? ui::LibrarySort::Console
+                                                                                : ui::LibrarySort::Recent,
+                       g_settings.favorites, g_settings.wishlist);
+    }
+    fs::removeFile(platform::dataDir() + "/library.json");
+    fs::removeFile(libraryCachePath());
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        s_library.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_argMutex);
+        g_subscription.clear();
+        g_xblAuth.clear();
+        g_xuid.clear();
+    }
+    setPriceAuth({}, {});
+    g_ui->setProfile({}, {});
+    g_ui->setConsoles({}, false);
+    g_ui->setSubscription("");
+    s_playtimeRemainingSeconds = -1;
+    g_ui->setPlaytime(-1, -1);
+    g_ui->setOnlineLoftEnabled(false);
+    updateAccountStatus([](AccountStatusSnapshot& s) {
+        s.xboxConnected = false;
+        s.xboxNeedsReauth = false;
+        s.xboxGamertag.clear();
+        s.xboxXuid.clear();
+        s.xboxSubscription.clear();
+    });
+    syncUiAccountStatus();
+    publishCurrentCatalog();
+    XC_LOGI("signed out of Xbox: library and its cache cleared");
+}
+
+}  // namespace
+
+void publishCurrentCatalog() {
+    std::shared_ptr<app::Library> lib;
+    std::shared_ptr<gfn::GfnCatalog> gfnCat;
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        lib = s_library;
+        gfnCat = s_gfnCatalog;
+    }
+    if (lib) {
+        auto p = lib->progress();
+        publishComposed(lib.get(), gfnCat.get(), p.active, p.done, p.total);
+    } else {
+        publishComposed(nullptr, gfnCat.get(), false, 0, 0);
+    }
+}
 // Cloud playtime telemetry in seconds (-1 unknown/uncapped).
 // STRICTLY INFORMATIVE: The client never blocks gameplay, streams, or launches
 // based on playtime telemetry, as Microsoft does not enforce client-side blocking.
@@ -102,14 +387,22 @@ int64_t s_playtimeRemainingSeconds = -1;
 
 void updateLibraryFavorites(const std::vector<std::string>& favorites) {
     std::shared_ptr<app::Library> lib;
+    std::shared_ptr<gfn::GfnCatalog> gfnCat;
     {
         std::lock_guard<std::mutex> lock(s_libraryMutex);
         lib = s_library;
+        gfnCat = s_gfnCatalog;
     }
-    if (lib) {
-        lib->setFavorites(favorites);
-        g_ui->setRows(lib->rows());
+    if (lib) lib->setFavorites(favorites);
+    if (gfnCat) {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        if (s_gfnCatalog) {
+            auto updated = std::make_shared<gfn::GfnCatalog>(*s_gfnCatalog);
+            updated->setFavorites(favorites);
+            s_gfnCatalog = std::move(updated);
+        }
     }
+    if (lib || gfnCat) publishCurrentCatalog();
 }
 
 void updateLibraryWishlist(const std::vector<std::string>& wishlist) {
@@ -120,7 +413,53 @@ void updateLibraryWishlist(const std::vector<std::string>& wishlist) {
     }
     if (lib) {
         lib->setWishlist(wishlist);
-        g_ui->setRows(lib->rows());
+        publishCurrentCatalog();
+    }
+}
+
+void updateGfnStoreFilter(const std::string& storeFilter) {
+    bool updatedAny = false;
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        if (s_gfnCatalog) {
+            auto updated = std::make_shared<gfn::GfnCatalog>(*s_gfnCatalog);
+            updated->setStoreFilter(storeFilter);
+            s_gfnCatalog = std::move(updated);
+            updatedAny = true;
+        }
+    }
+    if (updatedAny) publishCurrentCatalog();
+}
+
+void recordGfnSessionPlayed(const std::string& productOrTitleId,
+                            const std::map<std::string, uint64_t>& playtime) {
+    std::shared_ptr<gfn::GfnCatalog> base;
+    std::shared_ptr<gfn::GfnCatalog> updated;
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        base = s_gfnCatalog;
+        if (base) updated = std::make_shared<gfn::GfnCatalog>(*base);
+    }
+    if (!updated) return;
+    updated->setPlaytime(playtime);
+    if (!productOrTitleId.empty()) updated->recordRecent(productOrTitleId);
+    {
+        std::lock_guard<std::mutex> lock(s_libraryMutex);
+        // Never resurrect a signed-out catalog, and never clobber concurrent
+        // favorites/store-filter updates applied while disk save ran unlocked.
+        if (!s_gfnCatalog) return;
+        if (s_gfnCatalog != base) {
+            auto merged = std::make_shared<gfn::GfnCatalog>(*s_gfnCatalog);
+            merged->setPlaytime(playtime);
+            if (!productOrTitleId.empty()) {
+                merged->setCachePath({});
+                merged->recordRecent(productOrTitleId);
+                merged->setCachePath(s_gfnCatalog->cachePath());
+            }
+            s_gfnCatalog = std::move(merged);
+            return;
+        }
+        s_gfnCatalog = std::move(updated);
     }
 }
 
@@ -244,7 +583,9 @@ void signInAndLoad(auth::AuthManager& am, xcloud::GssvClient& gssv) {
         g_ui->setLoading(true, 0, 0);
     }
     std::string err;
-    auto onCode = [](const auth::DeviceCode& dc) { g_ui->showSignIn(dc.userCode, dc.verificationUri); };
+    auto onCode = [](const auth::DeviceCode& dc) {
+        g_ui->showSignInProvider(provider::ProviderKind::XboxCloud, dc.userCode, dc.verificationUri);
+    };
     std::string country;
     bool preview = false;
     {
@@ -256,6 +597,22 @@ void signInAndLoad(auth::AuthManager& am, xcloud::GssvClient& gssv) {
     gssv.setPreviewFeatures(preview);
     if (!am.signIn(gssv, onCode, err, &g_cancel)) {
         XC_LOGE("sign-in failed: %s", err.c_str());
+        const bool rejected = err.find("user interaction is required") != std::string::npos ||
+                              err.find("invalid_grant") != std::string::npos ||
+                              err.find("authorization_declined") != std::string::npos;
+        updateAccountStatus([&](AccountStatusSnapshot& s) {
+            s.xboxConnected = false;
+            if (rejected) s.xboxNeedsReauth = true;
+        });
+        syncUiAccountStatus();
+        if (g_cancel) {
+            if (g_ui->screen() == ui::Screen::Splash || g_ui->screen() == ui::Screen::SignIn) {
+                const auto snap = accountStatusSnapshot();
+                if (snap.gfnConnected) g_ui->showHome();
+                else g_ui->showOnboarding();
+            }
+            return;
+        }
         std::string loginMessage;
         if (gssv.invalidCountry()) {
             loginMessage = country.empty() ? ui::tr(ui::Str::RegionRefused)
@@ -264,6 +621,13 @@ void signInAndLoad(auth::AuthManager& am, xcloud::GssvClient& gssv) {
             loginMessage = ui::tr(ui::Str::LoginRateLimited);
         }
         const auto currentScreen = g_ui->screen();
+        if (accountStatusSnapshot().gfnConnected) {
+            publishCurrentCatalog();
+            if (currentScreen == ui::Screen::Splash || currentScreen == ui::Screen::SignIn)
+                g_ui->showHome(loginMessage.empty() ? ui::trf(ui::Str::SignInFailed, err) : loginMessage);
+            g_ui->setLoading(false, 0, 0);
+            return;
+        }
         if (currentScreen == ui::Screen::Home || currentScreen == ui::Screen::Loft) {
             platform::notify(loginMessage.empty() ? ui::tr(ui::Str::OfflineMode) : loginMessage);
             g_ui->setLoading(false, 0, 0);
@@ -382,6 +746,20 @@ void signInAndLoad(auth::AuthManager& am, xcloud::GssvClient& gssv) {
         }
         if (changed) updateLibraryFavorites(favorites);
     }
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        g_settings.onboardingCompleted = true;
+        g_settings.ensurePsboxUserId();
+        g_settings.save(settingsPath());
+    }
+    updateAccountStatus([&](AccountStatusSnapshot& s) {
+        s.xboxConnected = true;
+        s.xboxNeedsReauth = false;
+        s.xboxGamertag = am.profile().gamertag;
+        s.xboxXuid = am.profile().xuid;
+        s.xboxSubscription = signedInSub;
+    });
+    syncUiAccountStatus();
     platform::notify(ui::trf(ui::Str::SignedInAs, am.profile().gamertag), "signed in (notification)");
     maybeScheduleUpdateCheck(false);
     std::vector<std::string> regions;
@@ -429,10 +807,13 @@ void loadLibrary(auth::AuthManager& am, xcloud::GssvClient& gssv, bool forceRefr
         }
         g_ui->setLoading(true, 0, 0);
         auto publish = [](const app::Library& lib) {
+            std::shared_ptr<gfn::GfnCatalog> gfnCat;
+            {
+                std::lock_guard<std::mutex> lock(s_libraryMutex);
+                gfnCat = s_gfnCatalog;
+            }
             auto p = lib.progress();
-            g_ui->setCatalogState(lib.rows(), lib.owned(), lib.purchasable(), lib.ownedKnown(),
-                                  lib.gamePassMember(), lib.gamePassSearchPool(), lib.librarySearchPool(),
-                                  p.active, p.done, p.total);
+            publishComposed(&lib, gfnCat.get(), p.active, p.done, p.total);
             g_ui->setFreeTierSession(lib.freeTierSessionSeconds());
         };
         struct PriceSyncPauseGuard {
@@ -537,11 +918,13 @@ void loadLibrary(auth::AuthManager& am, xcloud::GssvClient& gssv, bool forceRefr
     bool shown = !onSplash;
     // Hands the library's current state to the UI (coalesced into a single rebuild).
     auto publish = [](const app::Library& lib) {
+        std::shared_ptr<gfn::GfnCatalog> gfnCat;
+        {
+            std::lock_guard<std::mutex> lock(s_libraryMutex);
+            gfnCat = s_gfnCatalog;
+        }
         auto p = lib.progress();
-        g_ui->setCatalogState(lib.rows(), lib.owned(), lib.purchasable(), lib.ownedKnown(),
-                              lib.gamePassMember(), lib.gamePassSearchPool(), lib.librarySearchPool(),
-                              p.active, p.done, p.total);
-        g_ui->setFreeTierSession(lib.freeTierSessionSeconds());
+        publishComposed(&lib, gfnCat.get(), p.active, p.done, p.total);
     };
     bool ok = false;
     {
@@ -736,13 +1119,83 @@ void worker() {
         return;
     }
     auth::AuthManager am(accountPath());  // this console user's own sign-in
+    auth::GfnAuthManager gfnAm(gfnAccountPath());
     xcloud::GssvClient gssv, home("xhome");
     for (;;) {
         int cmd = g_command.exchange(kNone);
         g_cancel = false;
         if (g_quit) break;  // closing (desktop): the command before it was cancelled
         switch (cmd) {
-            case kSignIn:
+            case kSignIn: {
+                const bool hasXbox = am.hasStoredAccount();
+                const bool hasGfn = gfnAm.hasStoredAccount();
+                bool onboarded = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_settingsMutex);
+                    onboarded = g_settings.onboardingCompleted;
+                }
+                if (!hasXbox) setInitialLibrary(nullptr);
+                if (g_autoplay.provider == provider::ProviderKind::GeForceNow &&
+                    !g_autoplay.title.empty() && g_autoplay.title != "AUTOTEST" &&
+                    g_autoplay.title != "UPDATE" && g_autoplay.title != "XHOME") {
+                    if (hasGfn) loadGfnCatalog(gfnAm, false, true);
+                    else signInGfnInteractive(gfnAm);
+                    if (g_cancel || g_quit) break;
+                    std::shared_ptr<gfn::GfnCatalog> catalog;
+                    {
+                        std::lock_guard<std::mutex> lock(s_libraryMutex);
+                        catalog = s_gfnCatalog;
+                    }
+                    if (!catalog || !accountStatusSnapshot().gfnConnected) {
+                        XC_LOGI("AUTOPLAY END: GFN account unavailable");
+                        break;
+                    }
+                    const auto tile = CatalogComposer(nullptr, catalog.get(), false, true).gfnAutoplayTile(g_autoplay.title);
+                    if (!tile.playable) {
+                        XC_LOGI("AUTOPLAY END: GFN title missing or unavailable");
+                        break;
+                    }
+                    g_ui->showLaunching(tile, ui::tr(ui::Str::Connecting));
+                    std::lock_guard<std::mutex> lock(g_argMutex);
+                    g_playTile = tile;
+                    g_command = kPlay;
+                    break;
+                }
+                if (!hasXbox && !hasGfn) {
+                    publishCurrentCatalog();
+                    if (g_autoplay.provider == provider::ProviderKind::GeForceNow) {
+                        signInGfnInteractive(gfnAm);
+                    } else if (!g_autoplay.title.empty()) {
+                        signInAndLoad(am, gssv);
+                        if (!g_quit && am.signedIn()) loadConsoles(am, home);
+                    } else if (!onboarded) {
+                        g_ui->showOnboarding();
+                    } else {
+                        syncUiAccountStatus();
+                        g_ui->showHome();
+                    }
+                    break;
+                }
+                if (hasGfn) {
+                    loadGfnCatalog(gfnAm, false, true, hasXbox);
+                }
+                if (hasXbox && !g_quit && !g_cancel) {
+                    signInAndLoad(am, gssv);
+                    if (!g_quit && am.signedIn()) {
+                        loadConsoles(am, home);
+                        bool syncTrophies = false;
+                        {
+                            std::lock_guard<std::mutex> lock(g_settingsMutex);
+                            syncTrophies = g_settings.syncTrophies;
+                        }
+                        if (syncTrophies && !g_cancel && !g_quit) {
+                            trophy::requestTrophySync(true);
+                        }
+                    }
+                }
+                break;
+            }
+            case kSignInXbox:
                 signInAndLoad(am, gssv);
                 if (!g_quit && am.signedIn()) {
                     loadConsoles(am, home);
@@ -756,6 +1209,28 @@ void worker() {
                     }
                 }
                 break;
+            case kSignOutXbox:
+                signOutXbox(am, gssv, home);
+                if (!am.signedIn() && !am.hasStoredAccount() && !gfnAm.signedIn() && !gfnAm.hasStoredAccount()) {
+                    g_ui->showOnboarding();
+                }
+                break;
+            case kSignInGfn:
+                signInGfnInteractive(gfnAm);
+                break;
+            case kSignOutGfn:
+                signOutGfn(gfnAm);
+                if (!am.signedIn() && !am.hasStoredAccount() && !gfnAm.signedIn() && !gfnAm.hasStoredAccount()) {
+                    g_ui->showOnboarding();
+                }
+                break;
+            case kReloadGfnLibrary:
+                if (gfnAm.signedIn() || gfnAm.hasStoredAccount()) {
+                    loadGfnCatalog(gfnAm, true, false);
+                } else {
+                    g_ui->setLoading(false, 0, 0);
+                }
+                break;
             case kConsoles: loadConsoles(am, home); break;
             case kUpdate: runUpdate(); break;
             case kCheckSignIn: runSignInCheck(am, gssv, false); break;
@@ -764,50 +1239,39 @@ void worker() {
             case kSyncTrophies: trophy::requestTrophySync(true); break;
             case kRemoveTrophies: trophy::requestRemoveTrophies(); break;
             case kReloadLibrary:
-                if (am.signedIn()) loadLibrary(am, gssv, true);
-                else signInAndLoad(am, gssv);
+                if (am.signedIn()) {
+                    loadLibrary(am, gssv, true);
+                    if ((gfnAm.signedIn() || gfnAm.hasStoredAccount()) && !g_quit && !g_cancel) {
+                        loadGfnCatalog(gfnAm, true, false);
+                    }
+                } else if (gfnAm.signedIn() || gfnAm.hasStoredAccount()) {
+                    loadGfnCatalog(gfnAm, true, false);
+                } else if (am.hasStoredAccount()) {
+                    signInAndLoad(am, gssv);
+                    if ((gfnAm.signedIn() || gfnAm.hasStoredAccount()) && !g_quit && !g_cancel) {
+                        loadGfnCatalog(gfnAm, true, false);
+                    }
+                } else {
+                    g_ui->setLoading(false, 0, 0);
+                }
                 break;
-            case kSignOut:
-                // Nothing of this account stays for the next one: its library
-                // stops loading, its cache goes, the lists empty.
-                trophy::cancelTrophySync();
-                stopHydration();
-                setQueueClient(nullptr);
-                am.signOut();
-                g_ui->setSignInCheckState({});
-                gssv = xcloud::GssvClient{};
-                home = xcloud::GssvClient{"xhome"};
-                {
-                    std::lock_guard<std::mutex> lock(g_settingsMutex);
-                    g_settings.sessionClock = {};
-                    g_settings.previewRetryAt = 0;
-                    g_settings.save(settingsPath());
+            case kSignOut: {
+                const bool xboxActive = am.signedIn() || am.hasStoredAccount();
+                const bool gfnActive = gfnAm.signedIn() || gfnAm.hasStoredAccount();
+                if (xboxActive && gfnActive) {
+                    g_ui->showAccountCenter();
+                } else if (!xboxActive && gfnActive) {
+                    signOutGfn(gfnAm);
+                    g_ui->showOnboarding();
+                } else if (xboxActive) {
+                    signOutXbox(am, gssv, home);
+                    signInAndLoad(am, gssv);
+                    if (!g_quit && am.signedIn()) loadConsoles(am, home);
+                } else {
+                    g_ui->showOnboarding();
                 }
-                fs::removeFile(platform::dataDir() + "/library.json");
-                fs::removeFile(libraryCachePath());
-                {
-                    std::lock_guard<std::mutex> lock(s_libraryMutex);
-                    s_library.reset();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(g_argMutex);
-                    g_subscription.clear();
-                    g_xblAuth.clear();
-                    g_xuid.clear();
-                }
-                setPriceAuth({}, {});
-                g_ui->setProfile({}, {});
-                g_ui->setConsoles({}, false);
-                g_ui->setRows({});
-                g_ui->setOwned({}, {}, false);
-                g_ui->setSearchPools({}, {});
-                g_ui->setSubscription("");
-                s_playtimeRemainingSeconds = -1;
-                g_ui->setPlaytime(-1, -1);
-                XC_LOGI("signed out: library and its cache cleared");
-                signInAndLoad(am, gssv);
-                if (!g_quit && am.signedIn()) loadConsoles(am, home);
                 break;
+            }
             case kPlay: {
                 g_playPending = false;  // taken: a cancel from here on stops the launch itself
                 stopHydration();
@@ -817,6 +1281,20 @@ void worker() {
                     tile = g_playTile;
                 }
                 bool failed = false;
+                if (tile.provider == provider::ProviderKind::GeForceNow) {
+                    std::string result = playGfn(gfnAm, tile, failed);
+                    XC_LOGI("gfn play result: %s", result.c_str());
+                    if (gfnAm.lastAuthRejected()) updateGfnStatusFromAuth(gfnAm, false, true);
+                    else if (gfnAm.signedIn()) updateGfnStatusFromAuth(gfnAm, true, false);
+                    publishCurrentCatalog();
+                    if (failed) {
+                        g_ui->showPlayError(result.rfind("ERROR: ", 0) == 0 ? result.substr(7) : result, tile);
+                    } else {
+                        g_ui->showHome(endedToast(result));
+                    }
+                    autoplayFinished(result);
+                    break;
+                }
                 if (tile.homeConsole) {
                     // The user's own Xbox. One that sleeps too deeply fails
                     // at once ("... State WaitingForServerToRegister"): asked
@@ -1070,10 +1548,13 @@ void worker() {
                     // the worker unable to start the game meanwhile; the next refresh brings the
                     // service's own word.
                     {
+                        std::shared_ptr<gfn::GfnCatalog> gfnCat;
+                        {
+                            std::lock_guard<std::mutex> lockGfn(s_libraryMutex);
+                            gfnCat = s_gfnCatalog;
+                        }
                         auto p = lib->progress();
-                        g_ui->setCatalogState(lib->rows(), lib->owned(), lib->purchasable(), lib->ownedKnown(),
-                                              lib->gamePassMember(), lib->gamePassSearchPool(), lib->librarySearchPool(),
-                                              p.active, p.done, p.total);
+                        publishComposed(lib.get(), gfnCat.get(), p.active, p.done, p.total);
                         g_ui->setFreeTierSession(lib->freeTierSessionSeconds());
                     }
                     g_ui->setLoading(false, 0, 0);
@@ -1097,7 +1578,21 @@ void worker() {
                     if (!ok) XC_LOGW("sign-in renewal: %s", err.c_str());
                     nextCheckAt = now + (ok ? 60000 : 300000);  // offline: not every minute
                 }
-                if (am.signedIn()) {
+                static uint64_t nextGfnCheckAt = 0;
+                if (now >= nextGfnCheckAt && gfnAm.hasStoredAccount() && accountStatusSnapshot().gfnConnected) {
+                    std::string err;
+                    const bool ok = gfnAm.ensureFresh(err);
+                    if (ok) {
+                        const auto& profile = gfnAm.profile();
+                        setLoftGfnAccount(profile.userId, profile.accessToken);
+                    } else if (gfnAm.lastAuthRejected()) {
+                        updateGfnStatusFromAuth(gfnAm, false, true);
+                        publishCurrentCatalog();
+                        platform::notify(ui::tr(ui::Str::GfnAuthExpired));
+                    }
+                    nextGfnCheckAt = now + (ok ? 60000 : 300000);
+                }
+                if (am.signedIn() || gfnAm.signedIn()) {
                     maybeScheduleUpdateCheck(true);
                 }
                 platform::sleepMs(50);

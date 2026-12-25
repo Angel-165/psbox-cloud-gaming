@@ -26,7 +26,13 @@ constexpr Color kWarnColor = rgba(255, 176, 32);  // the connection warning
 constexpr int kBitrates[] = {-1, 0, 15, 20, 25, 30, 35, 40, 45, 50};
 constexpr int kBitratesCount = sizeof(kBitrates) / sizeof(kBitrates[0]);
 
-const char* resolutionName(int r) { return r == 1 ? "720p" : r == 2 ? tr(Str::ResBest) : "1080p"; }
+const char* resolutionName(int r) {
+    return r == 1 ? "720p"
+         : r == 3 ? "1080p (8M)"
+         : r == 4 ? "1080p HQ"
+         : r == 2 ? tr(Str::ResBest)
+                  : "1080p";
+}
 
 std::string fmt(const char* f, double v) {
     char b[32];
@@ -129,6 +135,7 @@ bool StreamMenu::itemInTab(int item, MenuTab tab) const {
 
 bool StreamMenu::itemShown(int item) const {
     if (item == SessionItem && homeConsole_) return false;
+    if (item == XboxButton && gfnStream_) return false;
     if (item == Profile) return false;
     if (item >= GuitarLane0 && item <= GuitarReset) return activeTab_ == MenuTab::Guitar;
     if (!itemInTab(item, activeTab_)) return false;
@@ -224,7 +231,8 @@ void StreamMenu::open(int resolution, bool stats, int sharpness, int deband, int
     micMuted_ = micMuted;
     padSpeakerVolume_ = std::clamp(padSpeakerVolume, 0, 100);
     activeTab_ = usbOwnerGuitar_ && usbOwnerPlayer_ >= 0 ? MenuTab::Guitar : MenuTab::General;
-    selected_ = XboxButton;
+    if (gfnStream_ || loftGuest_) selectFirstItem();
+    else selected_ = XboxButton;
     scrollPixelOffset_ = 0.0f;
     resolution_ = applied_ = resolution;
     resolutionAsked_ = false;
@@ -541,7 +549,7 @@ MenuAction StreamMenu::handle(const NavInput& navIn) {
     }
     if (selected_ == Resolution && (in.left || in.right)) {
         int pos = 0;
-        int n = 3;  // 720p, 1080p, Best (Auto)
+        int n = 5;  // 720p, 1080p-8m, 1080p, 1080p-hq, Best (Auto)
         for (int i = 0; i < n; ++i)
             if (kResolutionOrder[i] == resolution_) pos = i;
         pos = in.left ? (pos + n - 1) % n : (pos + 1) % n;

@@ -66,6 +66,7 @@ bool TcgEngine::startDuel(const TcgCatalog& catalog,
     trapPrompt_ = TcgPendingTrapPrompt{};
     hasPendingSpell_ = false;
     pvpMode_ = false;
+    localMode_ = TcgLocalMode::SoloAi;
     gameOver_ = false;
     winner_ = -1;
     mulliganUsed_ = {false, false};
@@ -128,6 +129,7 @@ bool TcgEngine::startPvpDuel(const TcgCatalog& catalog,
     trapPrompt_ = TcgPendingTrapPrompt{};
     hasPendingSpell_ = false;
     pvpMode_ = true;
+    localMode_ = TcgLocalMode::SoloAi;
     gameOver_ = false;
     winner_ = -1;
     mulliganUsed_ = {false, false};
@@ -166,6 +168,25 @@ bool TcgEngine::startPvpDuel(const TcgCatalog& catalog,
     turnEv.dstPlayerIdx = activePlayer_;
     turnEv.amount = turnNumber_;
     pushVisualEvent(turnEv);
+    return true;
+}
+
+bool TcgEngine::startLocalVersusDuel(const TcgCatalog& catalog,
+                                     const TcgDeck& p0Deck,
+                                     const TcgDeck& p1Deck,
+                                     const std::string& p0Name,
+                                     const std::string& p1Name,
+                                     uint32_t seed) {
+    if (!startPvpDuel(catalog, p0Deck, p1Deck,
+                      p0Name.empty() ? std::string("Jogador 1") : p0Name,
+                      p1Name.empty() ? std::string("Jogador 2") : p1Name,
+                      seed)) {
+        return false;
+    }
+    localMode_ = TcgLocalMode::LocalVersus;
+    if (!log_.empty()) {
+        log_.back().message = tcgText("Versus Local iniciado: ") + players_[0].name + " vs " + players_[1].name + "!";
+    }
     return true;
 }
 
@@ -696,17 +717,24 @@ bool TcgEngine::hasTurnOneSummonableCreature(int playerIdx) const {
 }
 
 bool TcgEngine::canMulliganOpeningHand(int playerIdx) const {
-    if (!active_ || gameOver_ || pvpMode_ || trapPrompt_.active) return false;
-    if (playerIdx != 0 || activePlayer_ != 0 || turnNumber_ != 1) return false;
-    if (mulliganUsed_[0]) return false;
-    const auto& p = players_[0];
+    if (!active_ || gameOver_ || trapPrompt_.active) return false;
+    if (playerIdx < 0 || playerIdx > 1) return false;
+    if (pvpMode_ && !isLocalVersus()) return false;
+    if (activePlayer_ != playerIdx) return false;
+    if (isLocalVersus()) {
+        if (turnNumber_ > 2) return false;
+    } else {
+        if (playerIdx != 0 || turnNumber_ != 1) return false;
+    }
+    if (mulliganUsed_[static_cast<size_t>(playerIdx)]) return false;
+    const auto& p = players_[static_cast<size_t>(playerIdx)];
     if (p.creatureSummonsThisTurn > 0 || p.energyPlaysUsedThisTurn > 0) return false;
-    if (!p.graveyard.empty() || !p.freeEnergies.empty() || hasAnyFriendlyCreature(0)) return false;
+    if (!p.graveyard.empty() || !p.freeEnergies.empty() || hasAnyFriendlyCreature(playerIdx)) return false;
     for (const auto& tr : p.traps) {
         if (tr.has_value()) return false;
     }
     if (p.hand.empty() || p.deck.empty()) return false;
-    return !hasTurnOneSummonableCreature(0);
+    return !hasTurnOneSummonableCreature(playerIdx);
 }
 
 bool TcgEngine::mulliganOpeningHand(int playerIdx) {
@@ -2988,6 +3016,9 @@ bool TcgEngine::applyNetAction(const TcgNetAction& act) {
     if (act.kind == "concede") {
         concede(act.actor);
         return true;
+    }
+    if (act.kind == "mulligan") {
+        return mulliganOpeningHand(act.actor);
     }
     if (act.kind == "trap_resp") {
         if (!trapPrompt_.active || trapPrompt_.trapOwner != act.actor) return false;

@@ -19,6 +19,7 @@
 #include "ui/image_cache.h"
 #include "ui/pad_icons.h"
 #include "xcloud/achievements.h"
+#include "xcloud/provider.h"
 
 #include <cstdint>
 #include <map>
@@ -85,6 +86,17 @@ struct GameTile {
     // Active friends playing this game now
     std::vector<FriendPlaying> friends;
     int sessionLimitSeconds = 0;
+    provider::ProviderKind provider = provider::ProviderKind::XboxCloud;
+    std::string providerGameId;     // GFN cmsId / appId
+    std::string storePlatform;      // "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "F2P", ...
+    bool freeToPlay = false;        // F2P playable on GFN Free tier
+    struct StoreVariant {
+        std::string appId;
+        std::string store;
+        bool owned = false;
+        bool freeToPlay = false;
+    };
+    std::vector<StoreVariant> storeVariants;
 };
 
 // One of the user's own consoles, as "My consoles" shows it.
@@ -101,9 +113,10 @@ struct GameRow {
     bool isGrid = false;
 };
 
-enum class Screen { Splash, SignIn, Home, Details, Launching, Streaming, Error, Settings, Updating, Loft };
+enum class Screen { Splash, SignIn, Home, Details, Launching, Streaming, Error, Settings, Updating, Loft, Onboarding, AccountCenter };
 
-// The home screen's tabs (L1 / R1). Triangle searches the current one.
+// The home screen's master tabs (L2 / R2) and sub-tabs (L1 / R1). Triangle searches the current one.
+enum class MasterTab { Xbox = 0, GeForceNow = 1 };
 enum class Tab { GamePass, Library, Consoles };
 
 // What the Settings screen edits.
@@ -111,7 +124,7 @@ struct SettingsChoice {
     int language = 0;      // ui::Language
     int uiScale = 0;       // 0 = Normal (100%), 1 = Large (115%), 2 = Extra Large (130%)
     int safeArea = 0;      // TV overscan safe area: 0 = 0%, 1 = 2.5%, 2 = 5%
-    int resolution = 0;    // 0 = 1080p, 1 = 720p, 2 = 1440p (experimental)
+    int resolution = 0;    // 0 = 1080p, 1 = 720p, 2 = 1440p/best, 3 = 1080p-8m, 4 = 1080p-hq
     std::string region;    // gssv region name; empty = automatic
     std::string storeCountry;  // store offers; empty = the cloud session’s market
     std::string loginCountry;  // "Sign in as another country" (kLoginCountries); empty = off
@@ -196,10 +209,10 @@ struct SettingsRowPos {
 };
 // Settings' rows on screen with `caps`, in order: those it rules out are
 // hidden (their setting stays as it is in settings.json).
-std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps);
+std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps, bool xboxConnected = true);
 // Where row `row` (its id) is among them: the presses of down from the top
 // that reach it; -1 when it is hidden with `caps`.
-int settingsRowPosition(const UiCaps& caps, int row);
+int settingsRowPosition(const UiCaps& caps, int row, bool xboxConnected = true);
 // The same for a game's settings (row ids as AppUi draws them); "Reset to
 // default" only with a profile of its own (`custom`); `mouseSupported` shows
 // the touchpad mouse option on pads with a touchpad.
@@ -215,6 +228,7 @@ constexpr int kSettingRows = 31;  // language, resolution, region, dead zone, tr
                                   // store country, interface & text scale, Loft, smooth motion (macOS 26+ beta)
 
 constexpr int kAutoReconnectSetting = kSettingRows;
+constexpr int kAccountCenterSetting = kAutoReconnectSetting + 1;
 struct SignInStage {
     std::string name;
     bool ok = false;
@@ -270,7 +284,17 @@ enum class Action {
     RemoveTrophies, // remove local PSBox trophy packages
     TestQueueAlert, // play test chime and vibration for queue-ready alert
     ResetSettings,  // restore settings to default
-    CopyClipboard   // copy pairing code to system clipboard
+    CopyClipboard,  // copy pairing code to system clipboard
+    SkipOnboarding,
+    SignInXbox,
+    SignOutXbox,
+    SignInGfn,
+    SignOutGfn,
+    SaveGfnSettings,
+    SavePsboxDisplayName,
+    RefreshGfnLibrary,
+    OpenAccountCenter,
+    CancelSignIn
 };
 
 // How "Your games" is sorted (R3).
@@ -296,6 +320,27 @@ struct UiEvent {
     std::string reportWhat;  // Report: the error on screen (empty from Settings)
     std::string url;         // OpenUrl
     std::string clipboardText; // CopyClipboard
+    std::string textInput;          // SavePsboxDisplayName
+    std::string gfnRegion;          // SaveGfnSettings
+    std::string gfnPreferredStore;  // SaveGfnSettings
+};
+
+struct AccountUiStatus {
+    bool xboxConnected = false;
+    bool xboxNeedsReauth = false;
+    std::string xboxGamertag;
+    std::string xboxXuid;
+    std::string xboxSubscription;
+
+    bool gfnConnected = false;
+    bool gfnNeedsReauth = false;
+    std::string gfnDisplayName;
+    std::string gfnUserId;
+    std::string gfnTier;
+    int gfnMaxSessionSeconds = 3600;
+
+    std::string psboxDisplayName;
+    std::string psboxUserId;
 };
 
 // "SOUTHCENTRALUS" -> "South Central US".
@@ -316,6 +361,21 @@ public:
     // --- Model -------------------------------------------------------------
     void showSplash(const std::string& status);
     void showSignIn(const std::string& code, const std::string& url);
+    void showSignInProvider(provider::ProviderKind provider, const std::string& code, const std::string& url);
+    void showOnboarding();
+    void showAccountCenter();
+    void setAccountStatus(const AccountUiStatus& status);
+    void setGfnSettings(const std::string& region, const std::string& preferredStore);
+    std::vector<std::string> gfnRegions() const;
+    void setGfnRegions(const std::vector<std::string>& regions);
+    void setPendingAuthProvider(provider::ProviderKind provider);
+    provider::ProviderKind pendingAuthProvider() const;
+    void setOnlineLoftEnabled(bool enabled);
+    std::string effectiveLoftDisplayName() const;
+    void setPsboxDisplayName(const std::string& name);
+    bool wantsModalTextInput() const;
+    UiEvent typeModalText(std::string_view utf8);
+    void openOskDisplayName();
     // The signed-in account, top right; `gamerscore` (digits) under the name.
     void setProfile(const std::string& gamertag, const std::string& gamerpicUrl, const std::string& gamerscore = {},
                     const std::string& xuid = {});
@@ -447,7 +507,7 @@ public:
     std::string webUrl() const;
     void setSearchQuery(const std::string& query);
     std::string searchQuery() const;
-    enum class Filter { Plan, Free, Cheapest, Console, Mode, Genre, Publisher, Language, MouseKeyboard, Wishlist };
+    enum class Filter { Plan, Free, Cheapest, Console, Mode, Genre, Publisher, Language, MouseKeyboard, Wishlist, Provider, GfnStore, GfnOwned };
     void setSearchTab(Tab t);
     Tab searchTab() const;
     void setSearchState(const std::string* query, const Tab* tab,
@@ -508,6 +568,8 @@ public:
     void setUpdateStatus(const std::string& status, float fraction);
     Screen screen() const;
     Tab tab() const;
+    MasterTab masterTab() const;
+    void setMasterTab(MasterTab mt);
     // Switches the home screen's tab (autoplay tests).
     void showTab(Tab t);
     void openLoft(const std::string& profilePath = "");
@@ -617,6 +679,9 @@ private:
     bool drawHero(Canvas& c, uint64_t nowMs, const std::string& url, bool details);
     void drawTopBar(Canvas& c);
     void drawLogo(Canvas& c, float cx, float cy, float r);
+    void drawPsboxLogo(Canvas& c, float cx, float cy, float r);
+    void drawGfnLogo(Canvas& c, float cx, float cy, float r);
+    int drawProviderPill(Canvas& c, int x, int y, const GameTile& t, int height = 30, int alpha = 255);
     void drawGamerscoreBadge(Canvas& c, float cx, float cy, float r);
     void drawCloudTime(Canvas& c, int x, int y);
     using Hint = std::pair<int, const char*>;
@@ -626,6 +691,27 @@ private:
     void drawPads(Canvas& c);
     void drawSplash(Canvas& c, uint64_t nowMs);
     void drawSignIn(Canvas& c, uint64_t nowMs);
+    void drawOnboarding(Canvas& c, uint64_t nowMs);
+    void drawAccountCenter(Canvas& c, uint64_t nowMs);
+    void drawOskModal(Canvas& c, uint64_t nowMs);
+    void handleOnboarding(const NavInput& in, UiEvent& ev);
+    void handleAccountCenter(const NavInput& in, UiEvent& ev);
+    void handleOskModal(const NavInput& in, UiEvent& ev);
+    std::vector<int> visibleAccountCenterRowsLocked() const;
+    std::vector<int> accountCenterLeftRowsLocked() const;
+    std::vector<int> accountCenterRightRowsLocked() const;
+    void ensureOnboardingArtLoaded() const;
+    void ensureKbmIconLoaded() const;
+    bool xboxConnectedForUiLocked() const { return !accountStatusInitialized_ || accountStatus_.xboxConnected; }
+    bool matchesMasterTabLocked(const GameTile& t) const;
+    bool isActiveMasterDisconnectedLocked() const;
+    void ensureLaunchingAvatarLoaded() const;
+    void cycleDetailStoreVariantLocked(int delta);
+    std::string effectiveLoftDisplayNameLocked() const;
+    std::string providerStatusPillLocked() const;
+    bool wantsOskTextInputLocked() const;
+    void typeOskTextLocked(std::string_view utf8, UiEvent* outEv = nullptr);
+    void commitOskModalLocked(UiEvent* outEv);
     void drawHome(Canvas& c, uint64_t nowMs);
     void drawTabs(Canvas& c);
     void drawConsoles(Canvas& c, uint64_t nowMs);
@@ -677,7 +763,7 @@ private:
     // The filter buttons of the current tab's search.
     // The search's filters, in two rows: Free, Lowest price (in "Your games"
     // only) and Console; then Mode, Genre, Publisher and Language. The lists open a
-    bool isList(Filter f) const { return f != Filter::Free && f != Filter::Cheapest && f != Filter::MouseKeyboard && f != Filter::Wishlist; }
+    bool isList(Filter f) const { return f != Filter::Free && f != Filter::Cheapest && f != Filter::MouseKeyboard && f != Filter::Wishlist && f != Filter::GfnOwned; }
     std::string filterText(Filter f) const;  // the chip's label: its choice when one is made
     bool filterOn(Filter f) const;
     std::vector<std::string> filterOptions(Filter f) const;
@@ -766,6 +852,43 @@ private:
     bool dirty_ = true;
     std::string status_;
     std::string code_, codeUrl_;
+    provider::ProviderKind signInProvider_ = provider::ProviderKind::XboxCloud;
+    AccountUiStatus accountStatus_;
+    bool accountStatusInitialized_ = false;
+    std::string gfnRegion_, gfnPreferredStore_;
+    std::vector<std::string> gfnZones_{""}; // Auto, followed by the partner's regions
+    int onboardingFocus_ = 0;
+    float onboardingAnimT_ = 0.0f;
+    uint64_t onboardingAnimLastMs_ = 0;
+    mutable float onboardingSplitTopX_ = 1229.0f;
+    mutable float onboardingSplitBotX_ = 1075.0f;
+    mutable bool onboardingArtLoaded_ = false;
+    mutable Image onboardingXboxColor_, onboardingXboxGray_;
+    mutable Image onboardingGfnColor_, onboardingGfnGray_;
+    mutable bool kbmIconLoaded_ = false;
+    mutable Image kbmIconBadge_, kbmIconDetail_;
+    int accountCenterFocus_ = 0;
+    Screen accountCenterReturnScreen_ = Screen::Home;
+    bool signInCheckFromAccountCenter_ = false;
+    float accountCenterScrollY_ = 0.0f;
+    void ensureAccountCenterFocusVisibleLocked();
+    float accountCenterMaxScrollLocked() const;
+    enum class OskMode { None, DisplayName };
+    OskMode oskMode_ = OskMode::None;
+    std::string oskBuffer_;
+    int oskKeyRow_ = 0, oskKeyCol_ = 0;
+    bool oskShift_ = false;
+    int emptyHomeFocus_ = 0;
+    mutable std::vector<Rect> onboardingRects_;
+    mutable std::vector<std::pair<int, Rect>> accountCenterRects_;
+    mutable Rect signInBrowserBtn_{}, signInCodeRect_{}, emptyHomeCenterBtn_{}, emptyHomeLoftBtn_{}, accountCenterBackBtn_{};
+    mutable Rect masterTabRects_[3]{}, subTabRects_[3]{}, masterConnectBtn_{};
+    mutable Rect detailStoreRect_{}, detailFavRect_{}, detailSettingsRect_{};
+    mutable Rect launchingLoftRect_{};
+    mutable Image launchingAvatarImg_;
+    mutable bool launchingAvatarReady_ = false;
+    mutable Rect oskCharRects_[4][10]{};
+    mutable Rect oskActionRects_[6]{};
     std::string loftXuid_;
     void resetLoftUsageLocked();
     std::string gamertag_, gamerpicUrl_, gamerscore_, subscription_;
@@ -777,6 +900,8 @@ private:
     std::vector<int> focusCol_;
     std::vector<Anim> rowScroll_;
     Anim rowY_;
+    MasterTab masterTab_ = MasterTab::Xbox;
+    bool masterTabUserPicked_ = false;
     Tab tab_ = Tab::GamePass;
     std::vector<ConsoleTile> consoles_;
     bool allow1440_ = false;
@@ -796,13 +921,15 @@ private:
     void drawLoftBackgroundProgress(Canvas& c, uint64_t nowMs);
     LibrarySort librarySort_ = LibrarySort::Recent;
     // Search filters (the row of buttons under the keys).
-    bool filterFree_ = false, filterCheapest_ = false, filterMouseKeyboard_ = false, filterWishlist_ = false;
+    bool filterFree_ = false, filterCheapest_ = false, filterMouseKeyboard_ = false, filterWishlist_ = false, filterGfnOwned_ = false;
     int filterPlan_ = 0;      // 0 My plan, 1 Ultimate, 2 Premium, 3 Essential, 4 All plans
     int filterConsole_ = 0;   // 0 all, 1 Series X|S, 2 Xbox One, 3 Xbox 360
     int filterMode_ = 0;      // 0 all, 1–4 Xbox play modes, 5 confirmed Loft multiplayer
     std::string filterGenre_;  // empty: all
     int filterLanguage_ = 0;  // 0 any, 1 subtitles (or menus) in the app's language, 2 audio
     int filterPublisher_ = 0; // 0 all, 1 Xbox/Bethesda, 2 EA, 3 Ubisoft, etc.
+    int filterProvider_ = 0;  // 0 all, 1 Xbox Cloud, 2 GeForce NOW
+    int filterGfnStore_ = 0;  // 0 all, 1 Steam, 2 Epic, 3 Ubisoft, 4 Xbox, 5 EA, 6 GOG
     // The filter whose drop-down is open (-1: none), its focus and first row.
     int filterList_ = -1, filterListIndex_ = 0, filterListTop_ = 0;
     bool ownedKnown_ = false;

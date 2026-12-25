@@ -22,6 +22,7 @@
 #include "input/controller.h"
 #include "ui/app_ui.h"
 #include "ui/canvas.h"
+#include "xcloud/provider.h"
 
 #include <atomic>
 #include <cstdint>
@@ -31,6 +32,7 @@ namespace xc::app {
 
 struct Autoplay {
     std::string title;  // empty: not testing
+    provider::ProviderKind provider = provider::ProviderKind::XboxCloud;
     int seconds = 0;
     bool dump = false;
     int runs = 1;

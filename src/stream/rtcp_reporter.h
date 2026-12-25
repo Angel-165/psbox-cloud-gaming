@@ -36,6 +36,12 @@ public:
     uint32_t receiveRate() const { return receiveRate_; }
     void setMaxBitrate(uint32_t maxBitrate);
     uint32_t maxBitrate() const { return maxBitrate_.load(std::memory_order_relaxed); }
+    // Filters out RTX / FlexFEC-03 packets on the same video track so they
+    // never reset sequence tracking, loss stats, or jitter calculations.
+    void setPrimaryFilter(uint32_t ssrc, uint8_t mediaPt = 0) {
+        expectedSsrc_.store(ssrc, std::memory_order_relaxed);
+        expectedPt_.store(mediaPt, std::memory_order_relaxed);
+    }
 
 private:
     void onRtp(const uint8_t* d, size_t n, uint64_t nowUs);
@@ -44,6 +50,8 @@ private:
 
     const uint32_t clockRate_;
     std::atomic<uint32_t> maxBitrate_{0};
+    std::atomic<uint32_t> expectedSsrc_{0};
+    std::atomic<uint8_t> expectedPt_{0};
     uint32_t mediaSsrc_ = 0;
     bool started_ = false;
     uint16_t maxSeq_ = 0;
@@ -56,8 +64,15 @@ private:
     uint32_t lastSr_ = 0;          // middle 32 bits of the last SR's NTP time
     uint64_t lastSrArrivalUs_ = 0;
     uint64_t lastReportUs_ = 0;
+    uint64_t lastRembUpdateUs_ = 0;
+    uint64_t lastRembSendUs_ = 0;
+    uint32_t lastSentRemb_ = 0;
     uint64_t lastSendReportLogUs_ = 0;  // the server's report on the microphone, last logged
     uint64_t bytesSinceReport_ = 0;
+    uint64_t bytesSinceRemb_ = 0;
+    uint32_t rembExpectedPrior_ = 0, rembReceivedPrior_ = 0;
+    int32_t filteredDelayUs_ = 0;
+    uint8_t stableSeconds_ = 0;
     std::atomic<uint32_t> estimate_{0}, receiveRate_{0};
 };
 

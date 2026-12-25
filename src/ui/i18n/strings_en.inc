@@ -36,6 +36,8 @@ constexpr Column kEnglish = {
     "1080p (Full HD)",                                // Res1080
     "720p (uses less data)",                          // Res720
     "Best (Auto)",                                    // ResBest
+    "1080p (8 Mbps)",                                 // Res1080_8M
+    "1080p Max (HQ)",                                 // Res1080HQ
     "Resolution and region apply to the next game you start.",  // SettingsNote
     "Change",                                         // Change
     "Adjust",                                         // Adjust
@@ -46,9 +48,9 @@ constexpr Column kEnglish = {
     "Could not load the game list: %s",               // LibraryFailed
     "Could not start the stream: %s",                 // StreamFailed
     "No input for a while: you will be disconnected in %s seconds",  // IdleWarning
-    "My games",                                     // YourGames
+    "Own Games",                                    // YourGames
     "Not available on your account",                  // NotPlayable
-    "Game Pass",                                    // TabGamePass
+    "Cloud Gaming",                                 // TabGamePass
     "Search",                                       // TabSearch
     "Type the name of a game",                      // SearchHint
     "No games found",                               // NoResults
@@ -711,4 +713,45 @@ constexpr Column kEnglish = {
     "Loft multiplayer: pending test", // LoftMultiplayerPending
     "Loft multiplayer: P2 prompted for an Xbox profile", // LoftMultiplayerProfilePrompt
     "Loft compatible", // ModeLoftCompatible
+    "Account Center", // AccountCenter
+    "Connect Xbox and GeForce NOW, select a GeForce NOW region and store, and set your PSBox display name.", // SettingDescAccountCenter
+    "Welcome to PSBox Cloud Gaming", // OnboardingTitle
+    "Choose a service to get started", // OnboardingSubtitle
+    "Connect Xbox Cloud", // OnboardingConnectXbox
+    "Connect GeForce NOW", // OnboardingConnectGfn
+    "Continue without account", // OnboardingContinueOffline
+    "Xbox Cloud Gaming", // XboxCloudName
+    "GeForce NOW", // GeForceNowName
+    "Connected", // AccountConnected
+    "Not connected", // AccountDisconnected
+    "Offline (cached)", // AccountOffline
+    "Connect", // ConnectAccount
+    "Reconnect", // ReconnectAccount
+    "Disconnect", // DisconnectAccount
+    "PSBox Display Name", // PsboxDisplayName
+    "Used in PSBox Loft and the top bar when Xbox is not signed in.", // PsboxDisplayNameHint
+    "Edit name", // EditDisplayName
+    "Sign in to GeForce NOW", // GfnSignInTitle
+    "Scan the QR code or open the link below. Sign in to NVIDIA and enter the code if prompted.", // GfnSignInHint
+    "Open NVIDIA login", // GfnOpenBrowser
+    "Waiting for NVIDIA authorization...", // GfnWaitingAuth
+    "GeForce NOW queue: position %s (ETA ~%s)", // GfnQueueStatus
+    "Waiting for a GeForce NOW rig (position %s)...", // GfnQueueWaiting
+    "GeForce NOW %s session ends in %s", // GfnSessionLimitWarning
+    "GFN Tier", // GfnTierLabel
+    "GFN Zone", // GfnRegionLabel
+    "GFN Store", // GfnStoreFilterLabel
+    "All stores", // GfnStoreAll
+    "Refresh GFN catalog", // GfnRefreshLibrary
+    "All", // ProviderFilterAll
+    "Your GeForce NOW session expired. Please sign in again in Account Center.", // GfnAuthExpired
+    "GeForce NOW is unreachable right now; showing your cached catalog.", // GfnOfflineCached
+    "Save", // SaveLabel
+    "Cancel", // CancelLabel
+    "Enter your PSBox display name:", // OskPromptDisplayName
+    "Open Account Center", // OpenAccountCenter
+    "GFN: %s", // SignedInGfnAs
+    "Recently played", // RecentlyPlayed
+    "GeForce NOW • Free to Play", // GfnShelfFreeToPlay
+    "GeForce NOW • Popular", // GfnShelfPopular
 };

@@ -6,6 +6,8 @@
 #include "loft/loft_faq.h"
 #include "loft/loft_screen.h"
 #include "loft/minigames/cards/uno_room.h"
+#include "loft/minigames/kart/kart_room.h"
+#include "loft/minigames/tcg/tcg_room.h"
 #include "loft/loft_text.h"
 #include "app/loft_presence.h"
 
@@ -1981,7 +1983,7 @@ void LoftScreen::open(const std::string& profilePath, const std::string& gamerta
     map_.setRackConsoleSlotsAllowed(!online);
     if (online && gamertag.empty()) {
         map_.wallet().gamertag.clear();
-    } else if (!gamertag.empty()) {
+    } else if (!gamertag.empty() && (online || gamertag != "Player" || map_.wallet().gamertag.empty())) {
         map_.wallet().gamertag = gamertag;
     }
 
@@ -2355,6 +2357,7 @@ void LoftScreen::close() {
     pendingGuestRoom_.reset();
     guestEntryFadeAt_ = 0;
     resetRoomTvFocus();
+    resetTouchDrag();
     roomTvGameChannel_ = false;
     pendingConsumedKeys_.clear();
     carryingActive_ = false;
@@ -2763,6 +2766,7 @@ void LoftScreen::setMode(Mode m) {
         return;
     }
     secondaryDirty_ = true;
+    resetTouchDrag();
     confirmExitOpen_ = false;
     wantsSmartGlassWebView_ = false;
     if (mode_ == Mode::Explore && m != mode_) {
@@ -3220,6 +3224,164 @@ void LoftScreen::bindOnlineTcgCallbacks() {
         pendingTcgOnline_.push_back(std::move(sub));
         pollTcgOnlineSubmissions();
     };
+    tcgUi_.onRoomStartLocalVersus = [this]() {
+        const std::string key = roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame;
+        const auto& prof = tcgUi_.profile();
+        const tcg::TcgDeck* deckPtr = nullptr;
+        if (!prof.decks.empty()) {
+            const int dIdx = std::clamp(prof.activeDeckIdx, 0, static_cast<int>(prof.decks.size()) - 1);
+            deckPtr = &prof.decks[static_cast<size_t>(dIdx)];
+        }
+        if (loftGuestMap_) {
+            requestTcgRoomAction("join_vs", key, "", -1, -1, -1, deckPtr);
+            tcgUi_.openLocalRoomLobby();
+        } else {
+            joinTcgRoom(key, 0, 0, deckPtr);
+        }
+    };
+    tcgUi_.onRoomSelectDeck = [this](const tcg::TcgDeck& deck) {
+        const std::string key = tcgFocus_ ? tcgFocus_->key : (roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame);
+        if (loftGuestMap_) requestTcgRoomAction("deck", key, "", -1, -1, -1, &deck);
+        else setTcgRoomDeck(key, 0, deck);
+    };
+    tcgUi_.onRoomToggleReady = [this](bool ready) {
+        const std::string key = tcgFocus_ ? tcgFocus_->key : (roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame);
+        if (loftGuestMap_) requestTcgRoomAction(ready ? "ready" : "unready", key);
+        else setTcgRoomReady(key, 0, ready);
+    };
+    tcgUi_.onRoomSpectate = [this]() {
+        const std::string key = tcgFocus_ ? tcgFocus_->key : (roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame);
+        if (loftGuestMap_) requestTcgRoomAction("spectate", key);
+        else joinTcgRoom(key, 0, -1);
+    };
+    tcgUi_.onRoomRematch = [this]() {
+        const std::string key = tcgFocus_ ? tcgFocus_->key : (roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame);
+        if (loftGuestMap_) requestTcgRoomAction("rematch", key);
+        else requestTcgRoomRematch(key, 0);
+    };
+    tcgUi_.onRoomLeave = [this]() {
+        leaveTcgRoom();
+    };
+    tcgUi_.onPublishSoloState = [this](const json::Value& projectedSoloState) {
+        const std::string key = roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame;
+        publishSoloTcgTable(key, projectedSoloState);
+    };
+    tcgUi_.onRoomTcgAction = [this](const std::string& kind, int a, int b, int c) {
+        if (!tcgFocus_) return;
+        const std::string key = tcgFocus_->key;
+        if (loftGuestMap_) {
+            requestTcgRoomAction("act", key, kind, a, b, c);
+            return;
+        }
+        auto& table = *tcgFocus_;
+        tcg::TcgNetAction act;
+        act.actor = table.view[0];
+        act.kind = kind;
+        act.a = a;
+        act.b = b;
+        act.c = c;
+        if (act.actor >= 0 && act.actor <= 1 && !table.soloBroadcast && table.game.applyNetAction(act)) {
+            if (table.game.activePlayer() != table.lastActivePlayer) {
+                table.lastActivePlayer = table.game.activePlayer();
+                table.turnRemainingSec = 45.0f;
+            }
+            table.revision = ++tcgRevision_;
+            tcgUi_.applyProjectedRoomDuel(tcg::TcgRoom::project(table.game, table.revision, table.view[0]), table.view[0]);
+        }
+    };
+
+    kartUi_.setOnlineKartEnabled(onlineAccount_ && !waitingForAccount_ &&
+                                 (static_cast<bool>(kartSettlementWriter) || static_cast<bool>(onlineWriter)));
+    kartUi_.onlineKartAsyncRequest = [this](json::Value payload, std::function<void(json::Value)> onReply) {
+        if (!onlineAccount_ || waitingForAccount_ || (!kartSettlementWriter && !onlineWriter)) {
+            if (onReply) {
+                auto err = json::Value::object();
+                err.set("error", "offline");
+                onReply(std::move(err));
+            }
+            return;
+        }
+        auto req = json::Value::object();
+        req.set("kartOnline", std::move(payload));
+        auto sub = std::make_shared<TcgOnlineSubmission>();
+        sub->callback = std::move(onReply);
+        if (kartSettlementWriter) {
+            try {
+                std::thread([sub, writer = kartSettlementWriter, r = std::move(req)]() mutable {
+                    try { sub->reply = writer(std::move(r)); } catch (...) {}
+                    sub->done.store(true, std::memory_order_release);
+                }).detach();
+                pendingTcgOnline_.push_back(std::move(sub));
+                return;
+            } catch (const std::system_error&) {
+                if (sub->callback) {
+                    auto err = json::Value::object();
+                    err.set("error", "thread_error");
+                    sub->callback(std::move(err));
+                }
+                return;
+            }
+        }
+        sub->reply = onlineWriter(std::move(req));
+        sub->done.store(true, std::memory_order_release);
+        pendingTcgOnline_.push_back(std::move(sub));
+        pollTcgOnlineSubmissions();
+    };
+    kartUi_.onEnterRoomLobby = [this]() {
+        const std::string key = kartPendingKey_.empty() ? "arcade_kart/default" : kartPendingKey_;
+        if (loftGuestMap_) {
+            requestKartAction("join", key);
+            kartUi_.openRoomLobby();
+        } else {
+            joinKartRoom(key, 0, false);
+        }
+    };
+    kartUi_.onOnlineP2pStart = [this](const std::string& matchId, bool isHost, int mySeat,
+                                      const std::vector<std::pair<std::string, std::string>>& racers,
+                                      const kart::KartRaceConfig& cfg) {
+        if (kartOnlineP2pStart) kartOnlineP2pStart(matchId, isHost, mySeat, racers, cfg);
+    };
+    kartUi_.onOnlineP2pInput = [this](const kart::KartInput& in) {
+        if (kartOnlineP2pInput) kartOnlineP2pInput(in);
+    };
+    kartUi_.onOnlineP2pStop = [this]() {
+        if (kartOnlineP2pStop) kartOnlineP2pStop();
+    };
+    kartUi_.onOnlineGoldAwarded = [this](int) {
+        if (onUnoReward) onUnoReward();
+    };
+    kartUi_.onRoomStartRace = [this]() {
+        if (!kartFocus_) joinKartRoom("arcade_kart/default", 0, false);
+        if (kartFocus_ && !loftGuestMap_) startKartRoomRace(kartFocus_->key);
+    };
+    kartUi_.onRoomTogglePlaySpectate = [this]() {
+        if (!kartFocus_) return;
+        const int role = localRoomRole();
+        const bool wantSpec = (kartFocus_->view[role] >= 0);
+        if (loftGuestMap_) requestKartAction(wantSpec ? "spectate" : "join", kartFocus_->key);
+        else joinKartRoom(kartFocus_->key, 0, wantSpec);
+    };
+    kartUi_.onRoomSelectTrack = [this](kart::TrackId tr) {
+        if (!kartFocus_ || loftGuestMap_) return;
+        kartFocus_->trackId = tr;
+        kartFocus_->revision = ++kartRevision_;
+        kartUi_.setRoomLobbyInfo(buildKartLobbyInfo(*kartFocus_));
+    };
+    kartUi_.onRoomSelectDifficulty = [this](kart::KartDifficulty df) {
+        if (!kartFocus_ || loftGuestMap_) return;
+        kartFocus_->difficulty = df;
+        kartFocus_->revision = ++kartRevision_;
+        kartUi_.setRoomLobbyInfo(buildKartLobbyInfo(*kartFocus_));
+    };
+    kartUi_.onRoomLeave = [this]() { leaveKartRoom(); };
+    kartUi_.onRoomLocalInput = [this](const kart::KartInput& in) {
+        if (!kartFocus_) return;
+        if (loftGuestMap_) {
+            requestKartAction("in", kartFocus_->key, &in);
+        } else if (kartFocus_->view[0] >= 0 && kartFocus_->view[0] < kart::kMaxRacers) {
+            kartFocus_->inputs[static_cast<size_t>(kartFocus_->view[0])] = in;
+        }
+    };
 }
 
 void LoftScreen::openTcgQuickAlbum() {
@@ -3606,6 +3768,8 @@ static std::optional<LoftScreen::Mode> roomGameMode(std::string_view game) {
 
 #include "room_play.inc"
 #include "uno_table.inc"
+#include "kart_room.inc"
+#include "tcg_room.inc"
 #include "minigames/cards/poker_objects.inc"
 #include "loft_gifts.inc"
 
@@ -3617,6 +3781,7 @@ bool LoftScreen::openRoomGame(const PlacedItem* item) {
     auto& play = roomPlay_;
     if (*mode == Mode::UnoGame) { openUnoTable(*item); return true; }
     if (*mode == Mode::PokerGame) { pokerObjects_.open(*this,*item); return true; }
+    if (*mode == Mode::KartGame) { openKartRoom(*item); return true; }
     play.localGame = roomObjectKey(*item);
     if (*mode == Mode::ArcadeGame) {
         arcadeVersion_ = arcadeRecord(std::string(game));
@@ -5349,6 +5514,8 @@ void LoftScreen::update(uint64_t nowMs) {
         avatar_.standUp();
     tickUnoTable(dt);
     pokerObjects_.tick(*this,dt);
+    tickKartRoom(dt);
+    tickTcgRoom(dt);
     gifts_.update(dt);
     if (dt > 0.0f) {
         if (!focusedRoomTvUid_.empty()) {
@@ -7172,6 +7339,93 @@ bool LoftScreen::handleTouch(const app::shell::TouchEvent& ev) {
         }
         return true;
     }
+    const bool modalTouchMode =
+        gifts_.hasOverlay() || pokerObjects_.hasOverlay() ||
+        mode_ == Mode::AvatarEditor || mode_ == Mode::Faq || mode_ == Mode::Shop ||
+        (mode_ == Mode::Inventory && !carryingActive_) || mode_ == Mode::Design ||
+        mode_ == Mode::Cart || mode_ == Mode::TrophyWall || mode_ == Mode::Multiplayer ||
+        mode_ == Mode::Settings || mode_ == Mode::MiniConsoleMenu || loftFriendsVisible();
+    if (modalTouchMode) {
+        const int ix = static_cast<int>(std::lround(ev.x));
+        const int iy = static_cast<int>(std::lround(ev.y));
+        if (ev.kind == Kind::Cancel) {
+            resetTouchDrag();
+            return true;
+        }
+        if (ev.kind == Kind::Down) {
+            touchDragActive_ = true;
+            touchDragFinger_ = ev.fingerId;
+            touchDragStartX_ = ix;
+            touchDragStartY_ = iy;
+            touchDragLastY_ = iy;
+            touchDragAccumY_ = 0;
+            touchDragScrolled_ = false;
+            if (mode_ == Mode::Faq) {
+                const int sidePad = compact43_ ? 264 : 48;
+                const int boxW = kVirtualW - sidePad * 2;
+                const int listW = std::clamp(boxW * 37 / 100, 300, 480);
+                touchDragFaqZone_ = (ix <= sidePad + 16 + listW) ? 1 : 2;
+            } else {
+                touchDragFaqZone_ = 0;
+            }
+            return true;
+        }
+        if (ev.kind == Kind::Motion) {
+            if (!touchDragActive_ || touchDragFinger_ != ev.fingerId) return false;
+            if ((mode_ == Mode::AvatarEditor || mode_ == Mode::Design) && colorPickerOpen_) {
+                return handlePointer(ix, iy, true, 0);
+            }
+            const int dy = iy - touchDragLastY_;
+            if (!touchDragScrolled_ &&
+                (std::abs(iy - touchDragStartY_) > 16 || std::abs(ix - touchDragStartX_) > 16)) {
+                touchDragScrolled_ = true;
+            }
+            if (touchDragScrolled_ && dy != 0) {
+                touchDragLastY_ = iy;
+                if (mode_ == Mode::AvatarEditor && !colorPickerOpen_) {
+                    ScopedAvatarVis avVisScope(map_, onlineAccount_, std::as_const(lastSnapshot_)["avatarHiddenItems"]);
+                    const ui::Rect box = avatarModalRect(kVirtualW, kVirtualH);
+                    const int maxScroll = std::max(0, avatarGalleryTotalHeight() - (box.h - 90));
+                    avatarScrollOffset_ = std::clamp(avatarScrollOffset_ - dy, 0, maxScroll);
+                    secondaryDirty_ = true;
+                    return true;
+                }
+                if (mode_ == Mode::Faq) {
+                    if (touchDragFaqZone_ == 1) {
+                        faqListScrollPx_ = std::clamp(faqListScrollPx_ - dy, 0, faqMaxListScrollPx_);
+                    } else {
+                        faqAnswerScrollPx_ = std::clamp(faqAnswerScrollPx_ - dy, 0, faqMaxAnswerScrollPx_);
+                    }
+                    secondaryDirty_ = true;
+                    return true;
+                }
+                touchDragAccumY_ += dy;
+                while (std::abs(touchDragAccumY_) >= 40) {
+                    const int step = touchDragAccumY_ > 0 ? 1 : -1;
+                    touchDragAccumY_ -= step * 40;
+                    if (mode_ == Mode::Inventory && !carryingActive_ && !confirmSellOpen_) {
+                        auto inv = collectInventoryItems(map_);
+                        if (!inv.empty()) {
+                            invFocusIdx_ = std::clamp(invFocusIdx_ - step, 0, static_cast<int>(inv.size()) - 1);
+                            secondaryDirty_ = true;
+                        }
+                    } else {
+                        handlePointer(touchDragStartX_, touchDragStartY_, false, step);
+                    }
+                }
+                return true;
+            }
+            return true;
+        }
+        if (ev.kind == Kind::Up) {
+            if (!touchDragActive_ || touchDragFinger_ != ev.fingerId) return false;
+            const bool scrolled = touchDragScrolled_;
+            resetTouchDrag();
+            if (!scrolled) return handlePointer(ix, iy, true, 0);
+            return true;
+        }
+        return true;
+    }
     if (mode_ != Mode::Explore || waitingForAccount_ || !hasLoftVirtualPad()) return false;
     if (ev.kind == Kind::Cancel) {
         touchMoveFinger_.reset();
@@ -7409,6 +7663,7 @@ void LoftScreen::setLoftGuestRoom(const json::Value& room) {
         reconcileUnoTables();
         if (!focusedRoomTvUid_.empty() && !loftGuestMap_->findPlacedByUid(focusedRoomTvUid_))
             resetRoomTvFocus();
+    resetTouchDrag();
     }
     secondaryDirty_ = true;
 }
@@ -13607,6 +13862,42 @@ bool LoftScreen::handleSecondaryTouch(const app::shell::TouchEvent& ev) {
         return handleSecondaryUnoTouch(x, y, true, true);
     }
 
+    // Smooth touch drag scrolling inside unified FAQ modal on DS bottom screen
+    if (mode_ == Mode::Faq && !gifts_.hasOverlay() && !pokerObjects_.hasOverlay()) {
+        const ui::Rect box{18, 84, cw - 36, ch - 84 - 18};
+        const int listW = std::clamp(box.w * 37 / 100, 300, 480);
+        const ui::Rect listRect{box.x + 16, box.y + 80, listW, box.h - 96};
+        if (ev.kind == app::shell::TouchEvent::Kind::Down) {
+            faqTouchDragZone_ = pointInRect(x, y, listRect) ? 1 : (pointInRect(x, y, box) ? 2 : 0);
+            faqTouchLastY_ = y;
+            faqTouchDragged_ = false;
+            return true;
+        }
+        if (ev.kind == app::shell::TouchEvent::Kind::Motion && faqTouchDragZone_ != 0) {
+            const int dy = faqTouchLastY_ - y;
+            if (std::abs(dy) > 4) faqTouchDragged_ = true;
+            if (faqTouchDragged_) {
+                if (faqTouchDragZone_ == 1) {
+                    faqListScrollPx_ = std::clamp(faqListScrollPx_ + dy, 0, faqMaxListScrollPx_);
+                } else {
+                    faqAnswerScrollPx_ = std::clamp(faqAnswerScrollPx_ + dy, 0, faqMaxAnswerScrollPx_);
+                }
+                faqTouchLastY_ = y;
+                secondaryDirty_ = true;
+            }
+            return true;
+        }
+        if (ev.kind == app::shell::TouchEvent::Kind::Up) {
+            const bool dragged = faqTouchDragged_;
+            faqTouchDragZone_ = 0;
+            faqTouchDragged_ = false;
+            if (!dragged) {
+                return handlePointerInCanvas(x, y, true, cw, ch);
+            }
+            return true;
+        }
+    }
+
     static bool sDragging = false;
     static int sDownY = 0;
     static int sLastY = 0;
@@ -13730,42 +14021,6 @@ bool LoftScreen::handleSecondaryTouch(const app::shell::TouchEvent& ev) {
         setMode(mode_ == Mode::Faq ? Mode::Explore : Mode::Faq);
         secondaryDirty_ = true;
         return true;
-    }
-
-    // Smooth touch drag scrolling inside unified FAQ modal on DS bottom screen
-    if (mode_ == Mode::Faq) {
-        const ui::Rect box{18, 84, cw - 36, ch - 84 - 18};
-        const int listW = std::clamp(box.w * 37 / 100, 300, 480);
-        const ui::Rect listRect{box.x + 16, box.y + 80, listW, box.h - 96};
-        if (ev.kind == app::shell::TouchEvent::Kind::Down) {
-            faqTouchDragZone_ = pointInRect(x, y, listRect) ? 1 : (pointInRect(x, y, box) ? 2 : 0);
-            faqTouchLastY_ = y;
-            faqTouchDragged_ = false;
-            return true;
-        }
-        if (ev.kind == app::shell::TouchEvent::Kind::Motion && faqTouchDragZone_ != 0) {
-            const int dy = faqTouchLastY_ - y;
-            if (std::abs(dy) > 4) faqTouchDragged_ = true;
-            if (faqTouchDragged_) {
-                if (faqTouchDragZone_ == 1) {
-                    faqListScrollPx_ = std::clamp(faqListScrollPx_ + dy, 0, faqMaxListScrollPx_);
-                } else {
-                    faqAnswerScrollPx_ = std::clamp(faqAnswerScrollPx_ + dy, 0, faqMaxAnswerScrollPx_);
-                }
-                faqTouchLastY_ = y;
-                secondaryDirty_ = true;
-            }
-            return true;
-        }
-        if (ev.kind == app::shell::TouchEvent::Kind::Up) {
-            const bool dragged = faqTouchDragged_;
-            faqTouchDragZone_ = 0;
-            faqTouchDragged_ = false;
-            if (!dragged) {
-                return handlePointerInCanvas(x, y, true, cw, ch);
-            }
-            return true;
-        }
     }
 
     if (mode_ == Mode::Explore || mode_ == Mode::StartMenu) {

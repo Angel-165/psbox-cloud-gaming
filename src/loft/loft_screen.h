@@ -182,6 +182,7 @@ public:
     void setLoftPeerAvatar(std::optional<LoftPeerAvatar> peer, int role, bool syncHeld = false);
     void setLocalRoomRole(int role) { if (role > 0 && role < 10) guestRole_ = role; }
     int localRoomRole() const { return loftGuestMap_ || pendingGuestRoom_ ? guestRole_ : 0; }
+    bool needsFastRoomSync() const;
     const LoftPeerAvatar* roomPeer(int role) const;
     void setRoomOfferId(int role, int id) { if (role > 0 && role < 10) offers_[role] = id; }
     int roomOfferId(int role) const { return role > 0 && role < 10 ? offers_[role] : 0; }
@@ -275,6 +276,16 @@ public:
     const AvatarConfig& draftAvatarConfig() const { return draftAvatarCfg_; }
     void fastForwardUnoAnimation();
 
+    // Direct WebRTC P2P transport hooks for PSBox Kart Online (bound in app/loft_rtc.cpp via stream::LoftPeer).
+    std::function<void(const std::string& matchId, bool isHost, int mySeat,
+                       const std::vector<std::pair<std::string, std::string>>& racers,
+                       const kart::KartRaceConfig& cfg)> kartOnlineP2pStart;
+    std::function<void(const kart::KartInput&)> kartOnlineP2pInput;
+    std::function<void()> kartOnlineP2pStop;
+    void applyKartOnlineSnapshot(const json::Value& snap, int mySeat) {
+        kartUi_.applyProjectedRoomRace(snap, mySeat);
+    }
+
     const std::string& activeToast() const { return toastText_; }
     void showToast(const std::string& msg, uint64_t durationMs = 3500);
 
@@ -319,7 +330,11 @@ public:
     LoftFaqStore& faqStore() { return faqStore_; }
     const LoftFaqStore& faqStore() const { return faqStore_; }
     int faqSelectedIndex() const { return faqSelectedIdx_; }
+    int faqListScroll() const { return faqListScrollPx_; }
     int faqAnswerScroll() const { return faqAnswerScrollPx_; }
+    int avatarScrollOffset() const { return avatarScrollOffset_; }
+    int shopScrollOffset() const { return shopScrollOffset_; }
+    int inventoryFocusIndex() const { return invFocusIdx_; }
 
     // Daily Wheel helpers
     const DailySpinStatus& dailySpinStatus() const { return dailySpinState_; }
@@ -481,6 +496,83 @@ private:
     json::Value unoRoomMessage(int role) const;
     void receiveUnoRoomMessage(const json::Value&,int role);
     void requestUnoAction(const std::string&,const std::string&,int,int = 0);
+    static constexpr int kLoftRoomRoles = 10;
+    struct KartRoomTable {
+        std::string key;
+        kart::KartEngine game;
+        bool raceActive = false;
+        kart::TrackId trackId = kart::TrackId::CircuitoPsbox;
+        kart::KartDifficulty difficulty = kart::KartDifficulty::Cc100;
+        std::array<int, kLoftRoomRoles> view{};
+        std::array<int, kart::kMaxRacers> owner{};
+        std::array<std::string, kart::kMaxRacers> names{};
+        std::array<AvatarConfig, kart::kMaxRacers> avatars{};
+        std::array<kart::KartInput, kart::kMaxRacers> inputs{};
+        int64_t revision = 0;
+        KartRoomTable() { view.fill(-2); owner.fill(-1); }
+    };
+    struct TcgRoomTable {
+        std::string key;
+        tcg::TcgEngine game;
+        bool soloBroadcast = false;
+        std::array<int, kLoftRoomRoles> view{};
+        std::array<int, 2> owner{-1, -1};
+        std::array<std::string, 2> names{};
+        std::array<tcg::TcgDeck, 2> decks{};
+        std::array<bool, 2> hasDeck{false, false};
+        std::array<bool, 2> ready{false, false};
+        std::array<bool, 2> rematch{false, false};
+        float turnRemainingSec = 45.0f;
+        int lastActivePlayer = 0;
+        int64_t revision = 0;
+        TcgRoomTable() { view.fill(-2); }
+    };
+    std::map<std::string, KartRoomTable> kartTables_;
+    KartRoomTable* kartFocus_ = nullptr;
+    std::string kartPendingKey_;
+    std::array<int64_t, kLoftRoomRoles> kartPeerAck_{};
+    int64_t kartRequest_ = 0, kartAck_ = 0, kartRevision_ = 0;
+    json::Value kartPending_;
+    int kartLocalSeat() const;
+    const KartRoomTable* kartTable(const std::string& key) const;
+    static int kartRacerCount(const KartRoomTable& table);
+    static int kartSpectatorCount(const KartRoomTable& table);
+    kart::KartRoomLobbyInfo buildKartLobbyInfo(const KartRoomTable& table) const;
+    void openKartRoom(const PlacedItem& item);
+    bool joinKartRoom(const std::string& key, int role, bool preferSpectate);
+    void startKartRoomRace(const std::string& key);
+    void leaveKartRoom();
+    void disconnectKartRole(int role);
+    void resetKartRoomSession();
+    void tickKartRoom(float dt);
+    void requestKartAction(const std::string& op, const std::string& key, const kart::KartInput* input = nullptr);
+    json::Value kartRoomMessage(int role) const;
+    void receiveKartRoomMessage(const json::Value& msg, int role);
+
+    std::map<std::string, TcgRoomTable> tcgTables_;
+    TcgRoomTable* tcgFocus_ = nullptr;
+    std::array<int64_t, kLoftRoomRoles> tcgPeerAck_{};
+    int64_t tcgRequest_ = 0, tcgAck_ = 0, tcgRevision_ = 0;
+    json::Value tcgPending_;
+    int tcgLocalSeat() const;
+    const TcgRoomTable* tcgTable(const std::string& key) const;
+    static int tcgSpectatorCount(const TcgRoomTable& table);
+    tcg::TcgRoomLobbyInfo buildTcgLobbyInfo(const TcgRoomTable& table) const;
+    bool joinTcgRoom(const std::string& key, int role, int reqMode, const tcg::TcgDeck* chosenDeck = nullptr);
+    void setTcgRoomDeck(const std::string& key, int role, const tcg::TcgDeck& deck);
+    void setTcgRoomReady(const std::string& key, int role, bool ready);
+    void requestTcgRoomRematch(const std::string& key, int role);
+    void publishSoloTcgTable(const std::string& key, const json::Value& projectedSoloState);
+    void leaveTcgRoom();
+    void disconnectTcgRole(int role);
+    void resetTcgRoomSession();
+    void tickTcgRoom(float dt);
+    void requestTcgRoomAction(const std::string& op, const std::string& key,
+                              const std::string& kind = {}, int a = -1, int b = -1, int c = -1,
+                              const tcg::TcgDeck* deck = nullptr);
+    json::Value tcgRoomMessage(int role) const;
+    void receiveTcgRoomMessage(const json::Value& msg, int role);
+
     cards::UnoEngine uno_;
     friend class cards::PokerObjects;
     cards::PokerObjects pokerObjects_;
@@ -744,6 +836,22 @@ private:
     int faqTouchDragZone_ = 0; // 0=none, 1=list, 2=answer
     int faqTouchLastY_ = 0;
     bool faqTouchDragged_ = false;
+    bool touchDragActive_ = false;
+    uint64_t touchDragFinger_ = 0;
+    int touchDragStartX_ = 0;
+    int touchDragStartY_ = 0;
+    int touchDragLastY_ = 0;
+    int touchDragAccumY_ = 0;
+    int touchDragFaqZone_ = 0; // 0=none, 1=list, 2=answer
+    bool touchDragScrolled_ = false;
+    void resetTouchDrag() {
+        touchDragActive_ = false;
+        touchDragScrolled_ = false;
+        touchDragAccumY_ = 0;
+        touchDragFaqZone_ = 0;
+        faqTouchDragZone_ = 0;
+        faqTouchDragged_ = false;
+    }
     json::Value pendingDailySpinSnapshot_;
     DailySpinStatus dailySpinState_{};
     DailySpinPhase dailySpinPhase_ = DailySpinPhase::Idle;

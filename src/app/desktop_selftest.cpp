@@ -203,6 +203,161 @@ int desktopSelftest(const std::string& dir) {
     ui::Canvas canvas(static_cast<int>(display::kWidth), static_cast<int>(display::kHeight));
 
     Shot shot;
+    // A focused, offline smoke test for the multi-provider flow. No account
+    // files are read, and the sample activation code cannot sign anyone in.
+    if (std::getenv("PSBOX_SELFTEST_ACCOUNTS")) {
+        auto capture = [&](const char* name) {
+            ui.render(canvas, platform::nowMs());
+            drawCanvas(canvas);
+            check(screenshot(dir, name, shot) && varied(shot), name);
+        };
+        ui.showOnboarding();
+        capture("accounts-start-xbox.png");
+        {
+            ui::NavInput right;
+            right.right = true;
+            right.nowMs = platform::nowMs();
+            ui.handle(right);
+            // Step transition to settled GFN state for crisp screenshot
+            for (int k = 0; k < 20; ++k) ui.render(canvas, platform::nowMs() + k * 40);
+            capture("accounts-start-gfn.png");
+        }
+        ui.showSignInProvider(provider::ProviderKind::XboxCloud, "PSBX-9876",
+                              "https://www.microsoft.com/link");
+        capture("accounts-xbox-login.png");
+        ui.showSignInProvider(provider::ProviderKind::GeForceNow, "TEST-1234",
+                              "https://www.nvidia.com/link?user_code=TEST-1234");
+        capture("accounts-gfn-login.png");
+        ui::AccountUiStatus status;
+        status.psboxDisplayName = "Jogador PSBox";
+        status.psboxUserId = "psbox-0123456789ab";
+        for (int mask = 1; mask <= 3; ++mask) {
+            status.xboxConnected = (mask & 1) != 0;
+            status.gfnConnected = (mask & 2) != 0;
+            status.xboxGamertag = status.xboxConnected ? "PlayerXbox" : "";
+            status.xboxSubscription = status.xboxConnected ? "Ultimate" : "";
+            status.gfnDisplayName = status.gfnConnected ? "PlayerGFN" : "";
+            status.gfnTier = status.gfnConnected ? "Free" : "";
+            status.gfnMaxSessionSeconds = 3600;
+            ui.setAccountStatus(status);
+            ui.showAccountCenter();
+            capture(mask == 1 ? "accounts-xbox.png" : mask == 2 ? "accounts-gfn.png" : "accounts-both.png");
+        }
+        {
+            ui.showHome();
+            ui::NavInput opts;
+            opts.options = true;
+            opts.nowMs = platform::nowMs();
+            ui.handle(opts);
+            capture("accounts-settings.png");
+        }
+        // Wave 2 screenshots: 2-level Home (Xbox / GFN / disconnected), contextual GFN Search, GFN Details with multi-store selector
+        {
+            ui::GameTile xbTile;
+            xbTile.provider = provider::ProviderKind::XboxCloud;
+            xbTile.productId = "9NBLGGH4TEST";
+            xbTile.titleId = "HALOINFINITE";
+            xbTile.name = "Halo Infinite";
+            xbTile.publisher = "Xbox Game Studios";
+            xbTile.description = "The legendary Halo series returns with the most expansive Master Chief campaign yet.";
+            xbTile.categories = {"Shooter", "Action"};
+            xbTile.playable = true;
+            xbTile.plan = 3;  // Ultimate
+
+            ui::GameTile gfnTile;
+            gfnTile.provider = provider::ProviderKind::GeForceNow;
+            gfnTile.productId = "gfn:100013311";
+            gfnTile.providerGameId = "100013311";
+            gfnTile.titleId = "100013311";
+            gfnTile.name = "The Forest";
+            gfnTile.publisher = "Endnight Games";
+            gfnTile.description = "As the lone survivor of a passenger jet crash, you find yourself in a mysterious forest.";
+            gfnTile.categories = {"Survival", "Horror"};
+            gfnTile.storePlatform = "STEAM";
+            gfnTile.playable = true;
+            gfnTile.purchasable = false;
+            gfnTile.mouseKeyboard = true;
+            gfnTile.storeVariants = {
+                {"100013311", "STEAM", true, false},
+                {"100013312", "EPIC", false, false},
+                {"100013313", "GOG", false, false},
+            };
+
+            ui::GameTile gfnF2p;
+            gfnF2p.provider = provider::ProviderKind::GeForceNow;
+            gfnF2p.productId = "gfn:100010001";
+            gfnF2p.titleId = "100010001";
+            gfnF2p.name = "Fortnite";
+            gfnF2p.publisher = "Epic Games";
+            gfnF2p.categories = {"Shooter", "Battle Royale"};
+            gfnF2p.storePlatform = "EPIC";
+            gfnF2p.freeToPlay = true;
+            gfnF2p.freeInStore = true;
+            gfnF2p.playable = true;
+            gfnF2p.purchasable = false;
+
+            ui.setPlaytime(36000, 54000, false);
+            ui.setRows({{"Destaques Xbox", {xbTile}, true, false}, {"GeForce NOW", {gfnTile, gfnF2p}, false, false}});
+            ui.setSearchPools({xbTile, gfnTile, gfnF2p}, {xbTile, gfnTile, gfnF2p});
+
+            status.xboxConnected = true;
+            status.gfnConnected = true;
+            status.xboxGamertag = "PlayerXbox";
+            status.xboxSubscription = "Ultimate";
+            status.gfnDisplayName = "PlayerGFN";
+            status.gfnTier = "Free";
+            status.gfnMaxSessionSeconds = 3600;
+            ui.setAccountStatus(status);
+            ui.setMasterTab(ui::MasterTab::Xbox);
+            ui.showTab(ui::Tab::GamePass);
+            ui.showHome();
+            capture("accounts-home-xbox.png");
+
+            ui.setMasterTab(ui::MasterTab::GeForceNow);
+            ui.showHome();
+            capture("accounts-home-gfn.png");
+
+            // Contextual GFN Search
+            {
+                ui::NavInput tri;
+                tri.triangle = true;
+                tri.nowMs = platform::nowMs();
+                ui.handle(tri);
+                capture("accounts-search-gfn.png");
+                ui::NavInput back;
+                back.back = true;
+                back.nowMs = platform::nowMs();
+                ui.handle(back);
+            }
+
+            // GFN Details with multi-store variant selector (< STEAM >)
+            {
+                ui::NavInput accept;
+                accept.accept = true;
+                accept.nowMs = platform::nowMs();
+                ui.handle(accept);
+                capture("accounts-details-gfn.png");
+                ui.showHome();
+            }
+
+            // Disconnected Master Tab prompt (switch to GFN while GFN is disconnected)
+            status.gfnConnected = false;
+            ui.setAccountStatus(status);
+            ui.setMasterTab(ui::MasterTab::GeForceNow);
+            ui.showHome();
+            capture("accounts-home-disconnected.png");
+        }
+        ui::GameTile game;
+        game.provider = provider::ProviderKind::GeForceNow;
+        game.name = "The Forest";
+        ui.showLaunching(game, ui::tr(ui::Str::GettingReady));
+        ui.setLaunchQueueStatus(ui::trf(ui::Str::GfnQueueWaiting, std::string("141")));
+        capture("accounts-gfn-queue.png");
+        input::shutdown();
+        display::shutdown();
+        log::setFile(nullptr);
+        return g_failures ? 1 : 0;
+    }
     ui.showSignIn("PSBX-TEST", "https://www.microsoft.com/link");
     ui.render(canvas, platform::nowMs());
     drawCanvas(canvas);
@@ -222,6 +377,18 @@ int desktopSelftest(const std::string& dir) {
     });
     std::printf("selftest: Settings shows %zu of %d rows\n", rows.size(), ui::kSettingRows);
     check(hidden && rows.size() < static_cast<size_t>(ui::kSettingRows), "Settings hides light bar / 120 Hz rows");
+    check(std::any_of(rows.begin(), rows.end(), [](const ui::SettingsRowPos& r) { return r.row == ui::kAccountCenterSetting; }),
+          "Settings has the Account Center row");
+    {
+        auto noXboxRows = ui::visibleSettingsRows(caps, false);
+        bool xboxHidden = std::none_of(noXboxRows.begin(), noXboxRows.end(), [](const ui::SettingsRowPos& r) {
+            return r.row == 2 || r.row == 8 || r.row == 17 || r.row == 24 || r.row == 25 || r.row == 27;
+        });
+        bool centerKept = std::any_of(noXboxRows.begin(), noXboxRows.end(), [](const ui::SettingsRowPos& r) {
+            return r.row == ui::kAccountCenterSetting;
+        });
+        check(xboxHidden && centerKept, "Settings hides Xbox-only rows when Xbox disconnected");
+    }
     check(caps.desktopWindow && std::any_of(rows.begin(), rows.end(), [](const ui::SettingsRowPos& r) { return r.row == 13; }),
           "Settings has the Display mode row");
     ui.render(canvas, platform::nowMs());
@@ -392,7 +559,7 @@ int desktopSelftest(const std::string& dir) {
         ui.handle(back);
     }
 
-    // PSBox Loft: enter via top-bar R1 tab flow, inspect Explore, StartMenu,
+    // PSBox Loft: enter via the R2 master tabs, inspect Explore, StartMenu,
     // Design (zoomed out), Shop, and Avatar Editor.
     {
         ui.setProfile("SelfTester", "", "12500");
@@ -406,10 +573,9 @@ int desktopSelftest(const std::string& dir) {
             ui.handle(n);
             loftT += 16;
         };
-        sendNav([](ui::NavInput& n) { n.r1 = true; });
-        sendNav([](ui::NavInput& n) { n.r1 = true; });
-        sendNav([](ui::NavInput& n) { n.r1 = true; });
-        check(ui.screen() == ui::Screen::Loft && ui.loftScreen() != nullptr, "Loft opens via R1 past Consoles");
+        sendNav([](ui::NavInput& n) { n.r2 = true; });
+        sendNav([](ui::NavInput& n) { n.r2 = true; });
+        check(ui.screen() == ui::Screen::Loft && ui.loftScreen() != nullptr, "Loft opens via R2 past GeForce NOW");
         if (ui.loftScreen() && ui.loftScreen()->mode() == loft::LoftScreen::Mode::AvatarEditor) {
             sendNav([](ui::NavInput& n) { n.back = true; });
         }

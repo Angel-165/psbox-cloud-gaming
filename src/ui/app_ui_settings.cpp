@@ -617,7 +617,7 @@ std::vector<std::string> AppUi::settingOptions(int row) const {
     if (row == 0) {
         for (int i = 0; i < static_cast<int>(Language::Count); ++i) out.push_back(languageName(static_cast<Language>(i)));
     } else if (row == 1) {
-        out = {tr(Str::Res720), tr(Str::Res1080), tr(Str::ResBest)};  // kResolutionOrder
+        out = {tr(Str::Res720), tr(Str::Res1080_8M), tr(Str::Res1080), tr(Str::Res1080HQ), tr(Str::ResBest)};  // kResolutionOrder
     } else if (row == 3) {
         // Left and right stick (the tester changes them).
         out = {std::to_string(settings_.deadzone[0]) + " %  \xC2\xB7  " + std::to_string(settings_.deadzone[1]) + " %"};
@@ -656,6 +656,8 @@ std::vector<std::string> AppUi::settingOptions(int row) const {
         out = {tr(Str::Deactivated), tr(Str::Activated)};
     } else if (row == kAutoReconnectSetting) {
         for (int i = 0; i < app::sessionChoiceCounts[app::Reconnect]; ++i) out.push_back(sessionChoiceLabel(app::Reconnect, i));
+    } else if (row == kAccountCenterSetting) {
+        out = {providerStatusPillLocked()};
     } else if (row == 15) {
         out = {
             tr(Str::Off),
@@ -703,7 +705,7 @@ int AppUi::settingSelected(int row) const {
     if (row == 22) return settings_.automaticReports ? 1 : 0;
     if (row == 28) return std::clamp(settings_.uiScale, 0, 2);
     if (row == 1) {
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 5; ++i)
             if (kResolutionOrder[i] == settings_.resolution) return i;
     }
     if (row == 3 || row == 12 || row == 14 || row == 17 || row == 18 || row == 19 || row == 23 || row == 25) return 0;
@@ -720,6 +722,7 @@ int AppUi::settingSelected(int row) const {
     if (row == 29) return settings_.loftEnabled ? 1 : 0;
     if (row == 30) return settings_.frameInterpolation ? 1 : 0;
     if (row == kAutoReconnectSetting) return settings_.sessionPrefs.general[app::Reconnect];
+    if (row == kAccountCenterSetting) return 0;
     if (row == 24) return settings_.syncTrophies ? 1 : 0;
     if (row == 26) {
         if (settings_.fpsLimit == 30) return 1;
@@ -870,7 +873,7 @@ void AppUi::applySetting(int row, int index) {
     } else if (row == 28) {
         settings_.uiScale = std::clamp(index, 0, 2);
         fonts_.setScale(app::uiScaleFactor(settings_.uiScale));
-        settingsScrollY_ = std::clamp(settingsScrollY_, 0.0f, settingsMaxScroll(caps_, settings_.uiScale));
+        settingsScrollY_ = std::clamp(settingsScrollY_, 0.0f, settingsMaxScroll(caps_, settings_.uiScale, xboxConnectedForUiLocked()));
     } else if (row == 8) {
         settings_.loginCountry = index == 0 ? std::string() : kLoginCountries[index - 1];
     } else {
@@ -961,11 +964,10 @@ void AppUi::handleGameSettings(const NavInput& in, UiEvent& ev) {
             activeGameHasCustom_ = true;
             dirty_ = true;
             break;
-        case 4: { // Resolution (1 = 720p, 0 = 1080p, 2 = Best (Auto))
-            static constexpr int kOrder[3] = {1, 0, 2};
+        case 4: { // Resolution (1=720p, 3=1080p-8m, 0=1080p, 4=1080p-hq, 2=Best)
             int pos = 0;
-            for (int i = 0; i < 3; ++i) if (kOrder[i] == activeGameProfile_.resolution) pos = i;
-            activeGameProfile_.resolution = kOrder[(pos + 3 + dir) % 3];
+            for (int i = 0; i < 5; ++i) if (kResolutionOrder[i] == activeGameProfile_.resolution) pos = i;
+            activeGameProfile_.resolution = kResolutionOrder[(pos + 5 + dir) % 5];
             activeGameHasCustom_ = true;
             dirty_ = true;
             break;
@@ -1059,10 +1061,9 @@ void AppUi::handleGameSettings(const NavInput& in, UiEvent& ev) {
             dirty_ = true;
             break;
         case 4: {
-            static constexpr int kOrder[3] = {1, 0, 2};
             int pos = 0;
-            for (int i = 0; i < 3; ++i) if (kOrder[i] == activeGameProfile_.resolution) pos = i;
-            activeGameProfile_.resolution = kOrder[(pos + 1) % 3];
+            for (int i = 0; i < 5; ++i) if (kResolutionOrder[i] == activeGameProfile_.resolution) pos = i;
+            activeGameProfile_.resolution = kResolutionOrder[(pos + 1) % 5];
             activeGameHasCustom_ = true;
             dirty_ = true;
             break;
@@ -1274,10 +1275,10 @@ void AppUi::drawSettings(Canvas& c) {
     const int kGroupGap = settingsGroupGap(settings_.uiScale);
     constexpr int kListTop = kSettingsListTop, kClipTop = kSettingsClipTop;
     const int clipBottom = settingsClipBottom(settings_.uiScale);
-    Rect rows[kAutoReconnectSetting+1];  // by row id
+    Rect rows[kAccountCenterSetting + 1];  // by row id
     int y = kListTop - static_cast<int>(std::lround(settingsScrollY_));
     c.setClip({margin - 8, kClipTop, kRowW + 16, clipBottom - kClipTop});
-    for (const auto& [i, groupStart] : visibleSettingsRows(caps_)) {  // what caps_ rules out is hidden
+    for (const auto& [i, groupStart] : visibleSettingsRows(caps_, xboxConnectedForUiLocked())) {  // what caps_ rules out is hidden
         if (groupStart) y += kGroupGap;
         Rect r{margin, y, kRowW, kRowH};
         rows[i] = r;
@@ -1306,9 +1307,12 @@ void AppUi::drawSettings(Canvas& c) {
         } else {
             c.fillRect(r, focused ? rgba(255, 255, 255, 36) : rgba(255, 255, 255, 14), 12);
             if (focused && !dropdownOpen_) c.strokeRect({r.x - 4, r.y - 4, r.w + 8, r.h + 8}, kWhite, 3, 16);
-            int labelEnd = fonts_.semibold.drawTruncated(c, i == kAutoReconnectSetting ? tr(Str::AutoReconnect) : labels[i], r.x + 32, ty, kRowPx, r.w / 2 + 100, kWhite);
+            const char* rowLabel = (i == kAccountCenterSetting) ? tr(Str::AccountCenter)
+                                 : (i == kAutoReconnectSetting) ? tr(Str::AutoReconnect)
+                                                                : labels[i];
+            int labelEnd = fonts_.semibold.drawTruncated(c, rowLabel, r.x + 32, ty, kRowPx, r.w / 2 + 100, kWhite);
             float cx = static_cast<float>(r.x + r.w - 40), cy = static_cast<float>(r.y + r.h / 2);
-            const bool isSubmenuRow = (i == 3 || i == 4 || i == 12 || i == 14 || i == 15);
+            const bool isSubmenuRow = (i == 3 || i == 4 || i == 12 || i == 14 || i == 15 || i == kAccountCenterSetting);
             if (isSubmenuRow) {
                 const int pillW = focused ? 42 : 24;
                 const int pillH = 22;
@@ -1372,10 +1376,12 @@ void AppUi::drawSettings(Canvas& c) {
                 auto options = settingOptions(i);
                 int sel = settingSelected(i);
                 std::string value = sel < static_cast<int>(options.size()) ? options[static_cast<size_t>(sel)] : "";
-                int valBudget = (i == 6 && settings_.lightBarMode == 1) ? (maxValW - 36) : maxValW;
+                int valueRight = isSubmenuRow ? (r.x + r.w - (focused ? 68 : 50)) : vx;
+                int maxValW2 = std::max(80, valueRight - labelEnd - 24);
+                int valBudget = (i == 6 && settings_.lightBarMode == 1) ? (maxValW2 - 36) : maxValW2;
                 if (fonts_.regular.measure(value, kRowPx) > valBudget) value = fonts_.regular.fit(value, kRowPx, valBudget);
                 int w = fonts_.regular.measure(value, kRowPx);
-                fonts_.regular.draw(c, value, vx - w, fonts_.regular.centeredY(r.y, r.h, kRowPx), kRowPx, focused ? kWhite : kGray);
+                fonts_.regular.draw(c, value, valueRight - w, fonts_.regular.centeredY(r.y, r.h, kRowPx), kRowPx, focused ? kWhite : kGray);
                 if (i == 6 && settings_.lightBarMode == 1) {  // the colour chosen
                     c.fillCircle(vx - w - 26.0f, cy, 11, settings_.lightBarColour);
                     c.strokeArc(vx - w - 26.0f, cy, 11, 2, 0, 6.2832f, rgba(255, 255, 255, 120));
@@ -1418,9 +1424,10 @@ void AppUi::drawSettings(Canvas& c) {
         Str::LoftSettingDescription,
         Str::SettingDescSmoothMotion,
     };
-    if (settingsRow_ >= 0 && settingsRow_ <= kAutoReconnectSetting) {
-        const char* desc = settingsRow_ < kSettingRows ? tr(kSettingDescs[settingsRow_]) :
-            tr(Str::SettingDescAutoReconnect);
+    if (settingsRow_ >= 0 && settingsRow_ <= kAccountCenterSetting) {
+        const char* desc = settingsRow_ < kSettingRows ? tr(kSettingDescs[settingsRow_])
+            : (settingsRow_ == kAccountCenterSetting ? tr(Str::SettingDescAccountCenter)
+               : tr(Str::SettingDescAutoReconnect));
         const int descMaxW = settings_.uiScale > 0 ? (kRowW - 20) : (kRowW - 40);
         auto lines = fonts_.regular.wrap(desc, 22, descMaxW, 2);
         const int hintBaseline = kH - 64;
@@ -2497,7 +2504,11 @@ void AppUi::drawGameSettings(Canvas& c) {
         }
         case 4:
             label = tr(Str::Resolution);
-            value = activeGameProfile_.resolution == 1 ? "720p" : activeGameProfile_.resolution == 2 ? tr(Str::ResBest) : "1080p";
+            value = activeGameProfile_.resolution == 1 ? "720p"
+                  : activeGameProfile_.resolution == 3 ? "1080p (8M)"
+                  : activeGameProfile_.resolution == 4 ? "1080p HQ"
+                  : activeGameProfile_.resolution == 2 ? tr(Str::ResBest)
+                                                       : "1080p";
             break;
         case 5:
             label = tr(Str::Deadzone);

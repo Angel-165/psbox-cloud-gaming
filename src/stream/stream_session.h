@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include "stream/input_packet.h"
+#include "stream/stream_transport.h"
 #include "stream/video_stats.h"
 #include "xcloud/gssv.h"
 
@@ -83,6 +84,10 @@ struct StreamOptions {
     int simulatedVideoLoss = 0;
     // Ceiling of the bandwidth estimate sent to the server (REMB), bits/s.
     uint32_t maxBitrate = 25000000;
+    // Media-level SDP `b=AS:<kbps>` cap for m=video on client-offer streams (0 = omit).
+    uint32_t sdpVideoBitrateKbps = 0;
+    // Signaling keepalive interval in ms (0 = provider default: 5000 ms for GFN, 30000 ms for Xbox).
+    int keepaliveIntervalMs = 0;
 };
 
 // "a=candidate:..." with a Teredo (2001::/32) address -> the IPv4 address and
@@ -95,6 +100,7 @@ double clockMs();
 
 class StreamSession {
 public:
+    StreamSession(IStreamSignaling& signaling, StreamCallbacks callbacks, StreamOptions options = {});
     StreamSession(xcloud::GssvClient& gssv, StreamCallbacks callbacks, StreamOptions options = {});
     ~StreamSession();
     StreamSession(const StreamSession&) = delete;
@@ -105,6 +111,8 @@ public:
     bool isOpen() const;
 
     void sendGamepad(const GamepadFrame& frame);
+    // Called every 50 ms on the NVST input thread, even when controls are idle.
+    void sendGfnQos();
     // Voice chat: sends an encoded Opus frame to the stream server (RTP @ 48 kHz).
     void sendAudio(const uint8_t* opus, size_t size, uint32_t timestamp);
     // Native mouse and keyboard (games that take them).

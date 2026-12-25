@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_set>
 #include "ui/app_ui_internal.h"
+#include "app/loft_presence.h"
 #include "ui/components/gyro_wheel_dialog.h"
 #include "loft/loft_map.h"
 #include "loft/loft_screen.h"
@@ -20,7 +22,7 @@ std::string loginCountryName(const std::string& country) {
     return {};
 }
 
-std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps) {
+std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps, bool xboxConnected) {
     auto rows = filterRows(kSettingsOrder, kSettingsGroupStart, [&](int row) {
 #if defined(__ANDROID__)
         if (row == 20) return false; // Hardware video decoder
@@ -28,6 +30,9 @@ std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps) {
         if (row == 4) return false;  // Trigger rumble
         if (row == 21) return false; // Audio haptics
 #endif
+        if (!xboxConnected && (row == 24 || row == 25)) {
+            return false;
+        }
         switch (row) {
         case 4: return caps.triggerRumble || caps.adaptiveTriggers;  // trigger vibration and its tester
         case 21: return caps.triggerRumble || caps.adaptiveTriggers; // audio-to-haptics
@@ -44,8 +49,8 @@ std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps) {
     return rows;
 }
 
-int settingsRowPosition(const UiCaps& caps, int row) {
-    auto rows = visibleSettingsRows(caps);
+int settingsRowPosition(const UiCaps& caps, int row, bool xboxConnected) {
+    auto rows = visibleSettingsRows(caps, xboxConnected);
     for (size_t i = 0; i < rows.size(); ++i)
         if (rows[i].row == row) return static_cast<int>(i);
     return -1;
@@ -143,13 +148,246 @@ void AppUi::showSplash(const std::string& status) {
 }
 
 void AppUi::showSignIn(const std::string& code, const std::string& url) {
+    showSignInProvider(provider::ProviderKind::XboxCloud, code, url);
+}
+
+void AppUi::showSignInProvider(provider::ProviderKind provider, const std::string& code, const std::string& url) {
     std::lock_guard<std::mutex> lock(mutex_);
     leaveLoftIfOpenLocked();
     screen_ = Screen::SignIn;
+    signInProvider_ = provider;
     code_ = code;
     codeUrl_ = url;
+    oskMode_ = OskMode::None;
+    oskBuffer_.clear();
     activeLastTickMs_ = 0;
     dirty_ = true;
+}
+
+void AppUi::showOnboarding() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    leaveLoftIfOpenLocked();
+    screen_ = Screen::Onboarding;
+    onboardingFocus_ = 0;
+    onboardingAnimT_ = 0.0f;
+    onboardingAnimLastMs_ = 0;
+    oskMode_ = OskMode::None;
+    oskBuffer_.clear();
+    activeLastTickMs_ = 0;
+    dirty_ = true;
+}
+
+void AppUi::showAccountCenter() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    leaveLoftIfOpenLocked();
+    accountCenterReturnScreen_ = Screen::Home;
+    signInCheckFromAccountCenter_ = false;
+    screen_ = Screen::AccountCenter;
+    accountCenterFocus_ = 0;
+    accountCenterScrollY_ = 0.0f;
+    oskMode_ = OskMode::None;
+    oskBuffer_.clear();
+    dirty_ = true;
+}
+
+void AppUi::setAccountStatus(const AccountUiStatus& status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool prevUiXbox = xboxConnectedForUiLocked();
+    const bool changedProviders = accountStatus_.gfnConnected != status.gfnConnected ||
+                                  accountStatus_.xboxConnected != status.xboxConnected;
+    accountStatusInitialized_ = true;
+    accountStatus_ = status;
+    const bool xboxChanged = (prevUiXbox != xboxConnectedForUiLocked());
+    // Keep a verified GFN session across catalog refreshes, but drop the
+    // previous wallet immediately on sign-out or a change of account.
+    const bool gfnOwner = loftXuid_.rfind("gfn-", 0) == 0;
+    const bool sameOwner = gfnOwner
+        ? !status.xboxConnected && status.gfnConnected && !status.gfnNeedsReauth &&
+              loftXuid_ == xc::app::loftGfnAccountId(status.gfnUserId)
+        : status.xboxConnected;
+    if (!sameOwner && (onlineLoft_ || !loftXuid_.empty())) {
+        if (loft_ && loft_->isOpened()) closeLoftLocked();
+        onlineLoft_ = false;
+        loftXuid_.clear();
+        loftSnapshot_ = {};
+        loftWriter_ = {};
+        resetLoftUsageLocked();
+    }
+    if (!status.xboxConnected) {
+        gamertag_.clear();
+        gamerpicUrl_.clear();
+        gamerscore_.clear();
+        subscription_.clear();
+    } else {
+        if (gamertag_.empty() && !status.xboxGamertag.empty()) gamertag_ = status.xboxGamertag;
+        if (subscription_.empty() && !status.xboxSubscription.empty()) subscription_ = status.xboxSubscription;
+    }
+    if (changedProviders && screen_ == Screen::AccountCenter) {
+        accountCenterFocus_ = 0;
+        accountCenterScrollY_ = 0.0f;
+        accountCenterRects_.clear();
+        if (!gamertag_.empty()) oskMode_ = OskMode::None;
+    }
+    if (xboxChanged) {
+        const auto rows = visibleSettingsRows(caps_, xboxConnectedForUiLocked());
+        auto shown = [&](int row) {
+            return std::any_of(rows.begin(), rows.end(), [&](const SettingsRowPos& r) { return r.row == row; });
+        };
+        if (!shown(settingsRow_)) settingsRow_ = rows.empty() ? 0 : rows.front().row;
+    }
+    const MasterTab prevMaster = masterTab_;
+    if (!masterTabUserPicked_) {
+        if (!status.xboxConnected && status.gfnConnected) {
+            masterTab_ = MasterTab::GeForceNow;
+            if (tab_ == Tab::Consoles) tab_ = Tab::GamePass;
+        } else if (status.xboxConnected && !status.gfnConnected) {
+            masterTab_ = MasterTab::Xbox;
+        }
+    }
+    if (changedProviders || prevMaster != masterTab_) {
+        rebuild(false);
+    }
+    if (loft_ && loft_->isOpened() &&
+        (!gamertag_.empty() || !status.psboxDisplayName.empty() || !status.gfnDisplayName.empty())) {
+        const std::string tag = effectiveLoftDisplayNameLocked();
+        if (!tag.empty()) loft_->map().wallet().gamertag = tag;
+    }
+    dirty_ = true;
+}
+
+void AppUi::setGfnSettings(const std::string& region, const std::string& preferredStore) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    gfnRegion_ = region;
+    gfnPreferredStore_ = preferredStore;
+    // Persisted store keys are lowercase, while the account selector uses
+    // the uppercase variant names supplied by GeForce NOW.
+    for (char& c : gfnPreferredStore_) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (gfnPreferredStore_ == "ALL") gfnPreferredStore_.clear();
+    dirty_ = true;
+}
+
+std::vector<std::string> AppUi::gfnRegions() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return gfnZones_;
+}
+
+void AppUi::setGfnRegions(const std::vector<std::string>& regions) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    gfnZones_.assign(1, "");
+    gfnZones_.insert(gfnZones_.end(), regions.begin(), regions.end());
+    if (std::find(gfnZones_.begin(), gfnZones_.end(), gfnRegion_) == gfnZones_.end())
+        gfnRegion_.clear();
+    dirty_ = true;
+}
+
+void AppUi::setPendingAuthProvider(provider::ProviderKind provider) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    signInProvider_ = provider;
+    dirty_ = true;
+}
+
+provider::ProviderKind AppUi::pendingAuthProvider() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return signInProvider_;
+}
+
+void AppUi::setOnlineLoftEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled) {
+        if (onlineLoft_ || !loftXuid_.empty() || !loftSnapshot_.isNull() || loftWriter_) {
+            if (loft_ && loft_->isOpened()) closeLoftLocked();
+            onlineLoft_ = false;
+            loftXuid_.clear();
+            loftSnapshot_ = {};
+            loftWriter_ = {};
+            resetLoftUsageLocked();
+            dirty_ = true;
+        }
+        return;
+    }
+    if (!onlineLoft_) {
+        onlineLoft_ = true;
+        dirty_ = true;
+    }
+}
+
+std::string AppUi::effectiveLoftDisplayNameLocked() const {
+    if (!gamertag_.empty()) return gamertag_;
+    if (!accountStatus_.psboxDisplayName.empty()) return accountStatus_.psboxDisplayName;
+    if (accountStatus_.gfnConnected && !accountStatus_.gfnDisplayName.empty()) return accountStatus_.gfnDisplayName;
+    return "Player";
+}
+
+std::string AppUi::effectiveLoftDisplayName() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return effectiveLoftDisplayNameLocked();
+}
+
+void AppUi::setPsboxDisplayName(const std::string& name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    accountStatus_.psboxDisplayName = name;
+    if (loft_ && loft_->isOpened()) {
+        loft_->map().wallet().gamertag = effectiveLoftDisplayNameLocked();
+    }
+    dirty_ = true;
+}
+
+std::string AppUi::providerStatusPillLocked() const {
+    const bool xb = accountStatus_.xboxConnected || !gamertag_.empty();
+    const bool gfn = accountStatus_.gfnConnected;
+    if (xb && gfn) return "Xbox + GeForce NOW";
+    if (xb) return "Xbox";
+    if (gfn) {
+        if (!accountStatus_.gfnTier.empty()) return "GeForce NOW (" + accountStatus_.gfnTier + ")";
+        return "GeForce NOW";
+    }
+    return tr(Str::AccountDisconnected);
+}
+
+std::vector<int> AppUi::accountCenterLeftRowsLocked() const {
+    // Xbox Cloud Gaming column:
+    //   0: Connect Account (when disconnected)
+    //  10: Server Region (cycleable, reuses setting row 2)
+    //  11: Login Country (cycleable, reuses setting row 8)
+    //  12: Store Country (cycleable, reuses setting row 27)
+    //  13: Check Sign-In (when connected)
+    //   1: Disconnect Xbox (when connected)
+    std::vector<int> rows;
+    if (!accountStatus_.xboxConnected) rows.push_back(0);
+    rows.push_back(10);
+    rows.push_back(11);
+    rows.push_back(12);
+    if (accountStatus_.xboxConnected) {
+        rows.push_back(13);
+        rows.push_back(1);
+    }
+    return rows;
+}
+
+std::vector<int> AppUi::accountCenterRightRowsLocked() const {
+    // GeForce NOW column:
+    //   2: Connect / Reconnect Account
+    //   3: GFN Zone / Region (cycleable)
+    //   4: GFN Preferred Store (cycleable)
+    //   5: Refresh GFN Catalog (when connected)
+    //   6: Disconnect GeForce NOW (when connected)
+    std::vector<int> rows;
+    rows.push_back(2);
+    rows.push_back(3);
+    rows.push_back(4);
+    if (accountStatus_.gfnConnected) {
+        rows.push_back(5);
+        rows.push_back(6);
+    }
+    return rows;
+}
+
+std::vector<int> AppUi::visibleAccountCenterRowsLocked() const {
+    std::vector<int> rows = accountCenterLeftRowsLocked();
+    const auto right = accountCenterRightRowsLocked();
+    rows.insert(rows.end(), right.begin(), right.end());
+    if (gamertag_.empty()) rows.push_back(7);
+    return rows;
 }
 
 std::string AppUi::gamertag() const {
@@ -192,8 +430,12 @@ void AppUi::setProfile(const std::string& gamertag, const std::string& gamerpicU
     gamertag_ = gamertag;
     gamerpicUrl_ = gamerpicUrl;
     gamerscore_ = gamerscore;
-    if (loft_ && loft_->isOpened() && !gamertag_.empty()) {
-        loft_->map().wallet().gamertag = gamertag_;
+    accountStatus_.xboxGamertag = gamertag;
+    accountStatus_.xboxXuid = xuid;
+    accountStatus_.xboxConnected = !gamertag.empty() || !xuid.empty();
+    if (loft_ && loft_->isOpened()) {
+        const std::string tag = effectiveLoftDisplayNameLocked();
+        if (!tag.empty()) loft_->map().wallet().gamertag = tag;
     }
     dirty_ = true;
 }
@@ -235,6 +477,7 @@ bool AppUi::isFreeAccount() const {
 
 bool AppUi::isEffectivePlayableLocked(const GameTile& t) const {
     if (!t.playable) return false;
+    if (t.provider == provider::ProviderKind::GeForceNow) return true;
     if (!isFreeAccountLocked() || t.titleId == "CALLOFDUTYHQ" ||
         t.titleId == "CALLOFDUTYBLACKOPS6" || t.titleId == "CALLOFDUTYMODERNWARFAREIII") return true;
     return isFreeGameLocked(t) || isAcquired(t);
@@ -351,6 +594,7 @@ std::vector<GameTile> AppUi::catalogForTrophySync() const {
     std::unordered_set<std::string> seen;
     auto append = [&](const std::vector<GameTile>& tiles) {
         for (const auto& tile : tiles) {
+            if (tile.provider != provider::ProviderKind::XboxCloud) continue;
             const auto& key = !tile.productId.empty() ? tile.productId
                               : !tile.xboxTitleId.empty() ? tile.xboxTitleId : tile.name;
             if (!key.empty() && seen.insert(key).second) games.push_back(tile);
@@ -398,6 +642,39 @@ void AppUi::rebuild(bool keepPosition) {
     rebuildLocked(keepPosition, captureCursorSnapshotLocked());
 }
 
+bool AppUi::matchesMasterTabLocked(const GameTile& t) const {
+    if (!accountStatusInitialized_) return true;
+    if (masterTab_ == MasterTab::GeForceNow) return t.provider == provider::ProviderKind::GeForceNow;
+    return t.provider == provider::ProviderKind::XboxCloud;
+}
+
+bool AppUi::isActiveMasterDisconnectedLocked() const {
+    if (!accountStatusInitialized_) return false;
+    if (masterTab_ == MasterTab::GeForceNow) return !accountStatus_.gfnConnected;
+    return !accountStatus_.xboxConnected;
+}
+
+void AppUi::cycleDetailStoreVariantLocked(int delta) {
+    const int n = static_cast<int>(detail_.storeVariants.size());
+    if (n <= 1) return;
+    int idx = 0;
+    for (int i = 0; i < n; ++i) {
+        const auto& v = detail_.storeVariants[static_cast<size_t>(i)];
+        if (v.appId == detail_.titleId || (!v.store.empty() && v.store == detail_.storePlatform)) {
+            idx = i;
+            break;
+        }
+    }
+    idx = (idx + delta + n) % n;
+    const auto& chosen = detail_.storeVariants[static_cast<size_t>(idx)];
+    detail_.titleId = chosen.appId;
+    detail_.storePlatform = chosen.store;
+    detail_.freeToPlay = chosen.freeToPlay;
+    detail_.freeInStore = chosen.freeToPlay;
+    detail_.purchasable = !chosen.freeToPlay && !chosen.owned;
+    dirty_ = true;
+}
+
 void AppUi::rebuildLocked(bool keepPosition, CursorSnapshot snap) {
     // Caller holds mutex_.
     libLayoutValid_ = false;
@@ -410,7 +687,7 @@ void AppUi::rebuildLocked(bool keepPosition, CursorSnapshot snap) {
         std::vector<GameTile> out;
         out.reserve(in.size());
         for (const auto& t : in)
-            if (!hidden_.count(t.productId) && !storeUnavailableLocked(t)) out.push_back(t);
+            if (!hidden_.count(t.productId) && !storeUnavailableLocked(t) && matchesMasterTabLocked(t)) out.push_back(t);
         return out;
     };
     auto sortByName = [](std::vector<GameTile>& v) {
@@ -484,7 +761,7 @@ void AppUi::rebuildLocked(bool keepPosition, CursorSnapshot snap) {
     // (a few rows away, not past ~2000 games to buy). Once each, A-Z.
     std::set<std::string> seen;
     auto collect = [&](std::vector<GameTile>& into, const GameTile& t) {
-        if (!storeUnavailableLocked(t) && hidden_.count(t.productId) && seen.insert(t.productId).second) into.push_back(t);
+        if (!storeUnavailableLocked(t) && matchesMasterTabLocked(t) && hidden_.count(t.productId) && seen.insert(t.productId).second) into.push_back(t);
     };
     hiddenTiles_.clear();
     for (const auto* list : {&allOwned_, &allPurchasable_})
@@ -506,7 +783,7 @@ void AppUi::rebuildLocked(bool keepPosition, CursorSnapshot snap) {
         r.gamePassBadges = row.gamePassBadges;
         r.isGrid = row.isGrid;
         r.tiles = visible(row.tiles);
-        rows.push_back(std::move(r));
+        if (!r.tiles.empty() || !accountStatusInitialized_) rows.push_back(std::move(r));
     }
     if (!hiddenRow.tiles.empty()) rows.push_back(std::move(hiddenRow));
     setRowsLocked(std::move(rows), &snap);
@@ -674,11 +951,11 @@ bool AppUi::isAcquired(const GameTile& t) const {
     const std::string tPid = xcloud::normalizeProductId(t.productId);
     if (!tPid.empty()) {
         for (const auto& o : allOwned_)
-            if (xcloud::normalizeProductId(o.productId) == tPid) return true;
+            if (o.provider == t.provider && xcloud::normalizeProductId(o.productId) == tPid) return true;
     }
     if (!t.titleId.empty() && t.titleId != "CALLOFDUTYHQ") {
         for (const auto& o : allOwned_)
-            if (o.titleId == t.titleId) return true;
+            if (o.provider == t.provider && o.titleId == t.titleId) return true;
     }
     return false;
 }
@@ -826,6 +1103,7 @@ std::vector<std::string> AppUi::pricesWanted(size_t max, bool background) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> out;
     auto want = [&](const GameTile& t) {
+        if (t.provider != provider::ProviderKind::XboxCloud || t.productId.rfind("gfn:", 0) == 0) return;
         if (out.size() < max && t.purchasable && !prices_.count(t.productId) && pricesAsked_.insert(t.productId).second)
             out.push_back(t.productId);
     };
@@ -856,6 +1134,7 @@ std::vector<std::string> AppUi::pricesWanted(size_t max, bool background) {
 std::string AppUi::detailWanted(uint64_t nowMs) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (screen_ != Screen::Details) return {};
+    if (detail_.provider != provider::ProviderKind::XboxCloud || detail_.productId.rfind("gfn:", 0) == 0) return {};
     std::string pid = xcloud::normalizeProductId(detail_.productId);
     if (!pid.empty() && pid != detail_.productId) detail_.productId = pid;
     if (pid.empty() && !detail_.titleId.empty()) {
@@ -895,6 +1174,7 @@ std::string AppUi::heroWanted(uint64_t nowMs) {
     if (screen_ != Screen::Home || searching_ || tab_ != Tab::GamePass) return {};
     const GameTile* focus = focusedTile();
     if (!focus || !focus->heroUrl.empty()) return {};
+    if (focus->provider != provider::ProviderKind::XboxCloud || focus->productId.rfind("gfn:", 0) == 0) return {};
 
     std::string pid = xcloud::normalizeProductId(focus->productId);
     if (pid.empty() && !focus->titleId.empty()) {
@@ -946,6 +1226,7 @@ std::string AppUi::heroWanted(uint64_t nowMs) {
 std::string AppUi::queueWanted(uint64_t nowMs) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (screen_ != Screen::Details || !detail_.playable || detail_.purchasable || detail_.titleId.empty()) return {};
+    if (detail_.provider != provider::ProviderKind::XboxCloud || detail_.productId.rfind("gfn:", 0) == 0) return {};
     if (detail_.titleId == queueAskedFor_ && nowMs - queueAskedAt_ < 60000) return {};
     queueAskedFor_ = detail_.titleId;
     queueAskedAt_ = nowMs;
@@ -960,9 +1241,13 @@ void AppUi::setQueueTime(const std::string& titleId, int seconds) {
 }
 
 std::string AppUi::resolveActiveXboxTitleIdLocked() {
-    if (screen_ == Screen::Details) return detail_.xboxTitleId;
+    if (screen_ == Screen::Details) {
+        if (detail_.provider != provider::ProviderKind::XboxCloud || detail_.productId.rfind("gfn:", 0) == 0) return {};
+        return detail_.xboxTitleId;
+    }
     if (screen_ != Screen::Launching && screen_ != Screen::Streaming) return {};
     if (launching_.homeConsole) return {};
+    if (launching_.provider != provider::ProviderKind::XboxCloud || launching_.productId.rfind("gfn:", 0) == 0) return {};
     if (!launching_.xboxTitleId.empty()) return launching_.xboxTitleId;
     const std::string normPid = xcloud::normalizeProductId(launching_.productId);
     auto matchTile = [&](const GameTile& t) -> bool {
@@ -1295,6 +1580,7 @@ void AppUi::showFilteredSearch(Tab tab, bool cheapest, int mode, const std::stri
     filterGenre_ = genre;
     filterLanguage_ = language;
     filterPublisher_ = 0;
+    filterProvider_ = 0;
     runSearch();
     keyRow_ = kKeyRows + 2;  // row 1 of filters
     keyCol_ = std::max(0, openList);
@@ -1357,6 +1643,21 @@ Tab AppUi::tab() const {
     return tab_;
 }
 
+MasterTab AppUi::masterTab() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return masterTab_;
+}
+
+void AppUi::setMasterTab(MasterTab mt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    masterTab_ = mt;
+    masterTabUserPicked_ = true;
+    if (mt == MasterTab::GeForceNow && tab_ == Tab::Consoles) tab_ = Tab::GamePass;
+    searching_ = false;
+    rebuild(false);
+    dirty_ = true;
+}
+
 void AppUi::openLoft(const std::string& profilePath) {
     std::function<void()> nudge;
     {
@@ -1401,9 +1702,11 @@ bool AppUi::isActiveUsageScreen(Screen s) {
     case Screen::Launching:
     case Screen::Streaming:
     case Screen::Loft:
+    case Screen::AccountCenter:
         return true;
     case Screen::Splash:
     case Screen::SignIn:
+    case Screen::Onboarding:
     case Screen::Error:
     case Screen::Updating:
         return false;
@@ -1668,6 +1971,18 @@ void AppUi::bindLoftWriterLocked() {
 void AppUi::setOnlineLoftSnapshot(json::Value snapshot, LoftWriter writer) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!settings_.loftEnabled) return;
+    const std::string incoming = snapshot["xuid"].str();
+    if (incoming.rfind("gfn-", 0) == 0) {
+        if (accountStatus_.xboxConnected || !accountStatus_.gfnConnected || accountStatus_.gfnNeedsReauth ||
+            incoming != xc::app::loftGfnAccountId(accountStatus_.gfnUserId)) return;
+        if (loftXuid_.empty()) {
+            if (loft_ && loft_->isOpened()) closeLoftLocked();
+            resetLoftUsageLocked();
+            loftXuid_ = incoming;
+        }
+    } else if (!snapshot.isNull() && accountStatus_.gfnConnected && !accountStatus_.xboxConnected) {
+        return;
+    }
     if (!snapshot.isNull() && !loftXuid_.empty() && snapshot["xuid"].str() != loftXuid_) return;
     if (!snapshot.isNull() && snapshot["xuid"].str() == loftSnapshot_["xuid"].str()) {
         if (snapshot["revision"].asInt() < loftSnapshot_["revision"].asInt()) return;
@@ -1788,7 +2103,7 @@ void AppUi::openLoftLocked(const std::string& profilePath, std::function<void()>
             }
         }
     }
-    const std::string initialTag = onlineLoft_ ? gamertag_ : (gamertag_.empty() ? std::string("Player") : gamertag_);
+    const std::string initialTag = effectiveLoftDisplayNameLocked();
     loft_->open(path, initialTag, onlineLoft_);
     if (onlineLoft_) {
         if (loftSnapshot_.isNull() && loftPresenceNudge_) {
@@ -2278,6 +2593,7 @@ void AppUi::showLaunching(const GameTile& game, const std::string& status) {
     if (screen_ != Screen::Launching) {
         launchingStartMs_ = 0;
         launchingSeed_ = 0;
+        launchingAvatarReady_ = false;
     }
     screen_ = Screen::Launching;
     launching_ = game;
@@ -2665,7 +2981,8 @@ void AppUi::deduplicatedPlaytimeStats(const std::map<std::string, uint64_t>& tit
 void AppUi::fillCompanionJson(json::Value& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     static const char* const kScreens[] = {"splash", "sign-in", "home", "game page", "launching",
-                                           "streaming", "error", "settings", "updating", "loft"};
+                                           "streaming", "error", "settings", "updating", "loft",
+                                           "onboarding", "account-center"};
     size_t si = static_cast<size_t>(screen_);
     out.set("screen", si < std::size(kScreens) ? kScreens[si] : "home");
     const char* tabName = tab_ == Tab::Library ? "library"
@@ -2674,6 +2991,10 @@ void AppUi::fillCompanionJson(json::Value& out) const {
     out.set("tab", tabName);
     out.set("gamertag", gamertag_);
     out.set("subscription", subscription_);
+    out.set("psboxDisplayName", effectiveLoftDisplayNameLocked());
+    out.set("xboxConnected", accountStatus_.xboxConnected);
+    out.set("gfnConnected", accountStatus_.gfnConnected);
+    out.set("gfnTier", accountStatus_.gfnTier);
     out.set("gamePassCount", static_cast<int64_t>(gamePassPool_.size()));
     out.set("ownedCount", static_cast<int64_t>(allOwned_.size()));
     out.set("resultsCount", static_cast<int64_t>(results_.size()));
@@ -2872,7 +3193,7 @@ void AppUi::setCaps(const UiCaps& caps) {
     dirty_ = true;
     // A pad without what a row is for came in (or the one with it left): the
     // focus goes to the row after it, and what the row had open closes.
-    const auto rows = visibleSettingsRows(caps_);
+    const auto rows = visibleSettingsRows(caps_, xboxConnectedForUiLocked());
     auto shown = [&](int row) {
         return std::any_of(rows.begin(), rows.end(), [&](const SettingsRowPos& r) { return r.row == row; });
     };

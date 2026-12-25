@@ -169,7 +169,7 @@ void H264Receiver::sendPli(const rtc::message_callback& send) {
 void H264Receiver::askKeyframe(const rtc::message_callback& send) {
     waitingKeyframe_ = true;
     uint64_t now = platform::nowMs();
-    if (now - lastKeyframeRequestMs_ < 300) return;  // one request per burst
+    if (!keyframeLimiter_.allowRequest(now)) return;
     lastKeyframeRequestMs_ = now;
     ++stats_.keyframeRequests;
     sendPli(send);
@@ -190,6 +190,7 @@ void H264Receiver::noteGap(int64_t from, int64_t to, uint64_t now, const rtc::me
         missing_[s] = Missing{now, now, 1};
         seqs.push_back(s);
     }
+    keyframeLimiter_.observeGap();
     stats_.lost += seqs.size();
     sendNack(seqs, send);
 }
@@ -340,7 +341,11 @@ void H264Receiver::drain(uint64_t now, rtc::message_vector& out, const rtc::mess
             ++stats_.framesDropped;  // would decode against lost references
             continue;
         }
-        if (key) waitingKeyframe_ = false, paramSetsSeen_ = true;
+        if (key) {
+            waitingKeyframe_ = false;
+            paramSetsSeen_ = true;
+            keyframeLimiter_.observeIdr();
+        }
         ++stats_.framesOut;
         if (lastFrameMs_) {
             const int64_t late = static_cast<int64_t>(now - lastFrameMs_) - static_cast<int32_t>(ts - lastFrameTs_) / 90;
@@ -400,7 +405,9 @@ void H264Receiver::accept(const uint8_t* d, size_t n, uint64_t now, const rtc::m
                     kMaxPayload);
         return;
     }
-    if (missing_.erase(seq)) {
+    if (auto mit = missing_.find(seq); mit != missing_.end()) {
+        if (now >= mit->second.sinceMs) recordNackReturn(now - mit->second.sinceMs);
+        missing_.erase(mit);
         ++stats_.recovered;
         if (pause_.active)
             for (const auto& h : pause_.holes)
@@ -458,7 +465,30 @@ void H264Receiver::incoming(rtc::message_vector& messages, const rtc::message_ca
             lastPacketUs_ = callUs;
         }
         lastPacketMs_ = now;
-        accept(reinterpret_cast<const uint8_t*>(message->data()), message->size(), now, send);
+        const auto* pktData = reinterpret_cast<const uint8_t*>(message->data());
+        const size_t pktSize = message->size();
+        if (repair_.enabled()) {
+            std::vector<std::vector<uint8_t>> recovered;
+            if (repair_.isRtxPacket(pktData, pktSize)) {
+                std::vector<uint8_t> unwrapped;
+                if (repair_.unwrapRtx(pktData, pktSize, unwrapped)) {
+                    ++stats_.rtxRecovered;
+                    accept(unwrapped.data(), unwrapped.size(), now, send);
+                    repair_.onMediaPacket(unwrapped.data(), unwrapped.size(), now, recovered);
+                }
+            } else if (repair_.isFecPacket(pktData, pktSize)) {
+                repair_.onFecPacket(pktData, pktSize, now, recovered);
+            } else {
+                accept(pktData, pktSize, now, send);
+                repair_.onMediaPacket(pktData, pktSize, now, recovered);
+            }
+            for (const auto& rec : recovered) {
+                ++stats_.fecRecovered;
+                accept(rec.data(), rec.size(), now, send);
+            }
+        } else {
+            accept(pktData, pktSize, now, send);
+        }
         if (diag && pause_.active && pause_.firstAfter < 0) pause_.firstAfter = lastSeq_;
     }
     resendNacks(now, send);
@@ -526,11 +556,40 @@ uint64_t H264Receiver::firstPacketUs(uint32_t rtpTimestamp) const {
     return 0;
 }
 
+void H264Receiver::recordNackReturn(uint64_t delayMs) {
+    const size_t bin = std::min<size_t>(kNackHistBins - 1, static_cast<size_t>(delayMs));
+    if (nackReturnSamples_ >= 2000) {
+        nackReturnHist_.fill(0);
+        nackReturnSamples_ = 0;
+    }
+    ++nackReturnHist_[bin];
+    ++nackReturnSamples_;
+}
+
+uint64_t H264Receiver::p95NackReturnMs() const {
+    if (nackReturnSamples_ < 4) return 0;
+    const uint32_t target = (nackReturnSamples_ * 95u + 99u) / 100u;
+    uint32_t acc = 0;
+    for (size_t i = 0; i < kNackHistBins; ++i) {
+        acc += nackReturnHist_[i];
+        if (acc >= target) return static_cast<uint64_t>(i + 1);
+    }
+    return static_cast<uint64_t>(kNackHistBins);
+}
+
 uint64_t H264Receiver::lossWaitMs() const {
     const int rtt = rttMs_;
-    if (rtt <= 0) return waitMs_;
-    const uint64_t dynamicMin = (rtt < 30) ? std::max<uint64_t>(40, static_cast<uint64_t>(rtt) * 2 + 15) : waitMs_;
-    return std::clamp<uint64_t>(static_cast<uint64_t>(rtt) * 2 + 30, dynamicMin, 300);
+    const uint64_t p95 = p95NackReturnMs();
+    uint64_t target = waitMs_;
+    uint64_t dynamicMin = waitMs_;
+    if (rtt > 0) {
+        dynamicMin = (rtt < 30) ? std::max<uint64_t>(40, static_cast<uint64_t>(rtt) * 2 + 15) : waitMs_;
+        target = std::clamp<uint64_t>(static_cast<uint64_t>(rtt) * 2 + 30, dynamicMin, 300);
+    }
+    if (p95 > 0) {
+        target = std::clamp<uint64_t>(std::max(target, p95 + 15), std::min<uint64_t>(dynamicMin, 45), 300);
+    }
+    return target;
 }
 
 uint64_t H264Receiver::renackMs() const {

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <atomic>
 
+#include "stream/video_repair.h"
 #include "stream/video_stats.h"
 
 #include <rtc/rtc.hpp>
@@ -51,8 +52,10 @@ public:
     // and a 141 ms one none for the first (the frame dropped, the picture
     // frozen until the next key frame).
     void setRttMs(int rttMs) { rttMs_ = rttMs; }
+    void configureRepair(const RtxFecNegotiation& neg) { repair_.configure(neg); }
     uint64_t lossWaitMs() const;
     uint64_t renackMs() const;
+    uint64_t p95NackReturnMs() const;
 
 private:
     static constexpr size_t kMaxPayload = 1536;  // a larger payload is treated as lost (accept())
@@ -88,6 +91,7 @@ private:
     void sendNack(const std::vector<int64_t>& seqs, const rtc::message_callback& send);
     void sendPli(const rtc::message_callback& send);
     void askKeyframe(const rtc::message_callback& send);
+    void recordNackReturn(uint64_t delayMs);
     // Emits every complete frame from nextSeq_ on; gives up on holes older
     // than the retransmission wait.
     void drain(uint64_t now, rtc::message_vector& out, const rtc::message_callback& send);
@@ -96,6 +100,11 @@ private:
 
     std::function<void()> onKeyframeNeeded_;
     VideoReceiveStats& stats_;
+    VideoRepair repair_;
+    KeyframeLimiter keyframeLimiter_;
+    static constexpr size_t kNackHistBins = 100;
+    std::array<uint32_t, kNackHistBins> nackReturnHist_{};
+    uint32_t nackReturnSamples_ = 0;
     uint64_t waitMs_ = 300;
     std::atomic<int> rttMs_{-1};
     std::unique_ptr<PacketSlot[]> ring_;

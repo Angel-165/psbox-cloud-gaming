@@ -156,7 +156,10 @@ void KartEngine::beginRace(const KartRaceConfig& config) {
     raceElapsedSec_ = 0.0f;
     finishedCount_ = 0;
     nextEntityId_ = 1;
-    prevPlayerUseItem_ = false;
+    prevHumanUseItem_.fill(false);
+    isRoomVersus_ = config.isRoomVersus;
+    projected_ = false;
+    roomFinishGraceSec_ = 0.0f;
     pendingWinGold_ = 0;
     winGoldAwarded_ = false;
     cupPointsFinalized_ = false;
@@ -325,10 +328,19 @@ void KartEngine::spawnGrid(const KartRaceConfig& config, bool preserveCupRoster)
     const uint32_t raceSeed = (config.seed != 0u) ? config.seed : rngState_;
     const auto botNames = shuffledBotNames(raceSeed);
     auto nextName = botNames.begin();
+    const bool anyExplicitHuman = std::any_of(config.humanSlots.begin(), config.humanSlots.end(), [](bool b) { return b; });
     for (int i = 0; i < n; ++i) {
         KartState k;
         k.index = i;
-        k.isPlayer = (i == 0 && !config.allCpu);
+        k.humanPlayerIndex = -1;
+        if (!config.allCpu) {
+            if (isRoomVersus_ || anyExplicitHuman) {
+                if (config.humanSlots[static_cast<size_t>(i)]) k.humanPlayerIndex = i;
+            } else if (i == 0) {
+                k.humanPlayerIndex = 0;
+            }
+        }
+        k.isPlayer = (k.humanPlayerIndex >= 0);
         if (!oldRoster.empty()) {
             k.name = oldRoster[static_cast<size_t>(i)].name;
             k.avatar = oldRoster[static_cast<size_t>(i)].avatar;
@@ -337,24 +349,34 @@ void KartEngine::spawnGrid(const KartRaceConfig& config, bool preserveCupRoster)
             k.matchDriverSuit = oldRoster[static_cast<size_t>(i)].matchDriverSuit;
             k.cupPoints = oldRoster[static_cast<size_t>(i)].cupPoints;
             k.cupRank = oldRoster[static_cast<size_t>(i)].cupRank;
-            if (k.isPlayer) {
+            if (k.humanPlayerIndex == 0) {
                 k.kartColor = config.playerKartStyle.primaryColor;
                 k.kartSecondaryColor = config.playerKartStyle.effectiveSecondary();
                 k.matchDriverSuit = config.playerKartStyle.matchDriverSuit;
             }
         } else {
-            if (k.isPlayer) {
+            if (k.humanPlayerIndex >= 0 && !config.humanNames[static_cast<size_t>(i)].empty()) {
+                k.name = config.humanNames[static_cast<size_t>(i)];
+            } else if (k.humanPlayerIndex == 0) {
                 k.name = config.playerName.empty() ? "Player" : config.playerName;
+            } else if (k.humanPlayerIndex > 0) {
+                k.name = "Player " + std::to_string(i + 1);
             } else {
                 if (*nextName == config.playerName) ++nextName;
                 k.name = *nextName++;
             }
-            k.avatar = k.isPlayer ? config.playerAvatar : makeRandomOpponentAvatar(i, raceSeed);
-            if (k.isPlayer) {
+            if (k.humanPlayerIndex == 0 && !anyExplicitHuman) {
+                k.avatar = config.playerAvatar;
                 k.kartColor = config.playerKartStyle.primaryColor;
                 k.kartSecondaryColor = config.playerKartStyle.effectiveSecondary();
                 k.matchDriverSuit = config.playerKartStyle.matchDriverSuit;
+            } else if (k.humanPlayerIndex >= 0 && anyExplicitHuman) {
+                k.avatar = config.humanAvatars[static_cast<size_t>(i)];
+                k.kartColor = config.humanKartStyles[static_cast<size_t>(i)].primaryColor;
+                k.kartSecondaryColor = config.humanKartStyles[static_cast<size_t>(i)].effectiveSecondary();
+                k.matchDriverSuit = config.humanKartStyles[static_cast<size_t>(i)].matchDriverSuit;
             } else {
+                k.avatar = makeRandomOpponentAvatar(i, raceSeed);
                 k.kartColor = kKartPrimaryPalette[static_cast<size_t>(i)];
                 k.kartSecondaryColor = kKartSecondaryPalette[static_cast<size_t>(i)];
                 k.matchDriverSuit = true;
@@ -412,21 +434,60 @@ int KartEngine::countdownNumber() const {
 }
 
 void KartEngine::step(float dtSeconds, const KartInput& playerInput) {
+    std::array<KartInput, kMaxRacers> inputs{};
+    inputs[0] = playerInput;
+    step(dtSeconds, inputs);
+}
+
+void KartEngine::step(float dtSeconds, const std::array<KartInput, kMaxRacers>& humanInputs) {
+    if (projected_) return;
     const float clampedDt = std::clamp(dtSeconds, 0.0f, 0.50f);
     if (clampedDt <= 0.0f) return;
 
-    const bool useItemEdge = playerInput.useItem && !prevPlayerUseItem_;
-    prevPlayerUseItem_ = playerInput.useItem;
+    std::array<bool, kMaxRacers> useItemEdges{};
+    for (int i = 0; i < kMaxRacers; ++i) {
+        useItemEdges[static_cast<size_t>(i)] =
+            humanInputs[static_cast<size_t>(i)].useItem && !prevHumanUseItem_[static_cast<size_t>(i)];
+        prevHumanUseItem_[static_cast<size_t>(i)] = humanInputs[static_cast<size_t>(i)].useItem;
+    }
 
     const int substeps = std::max(1, static_cast<int>(std::ceil(clampedDt / kMaxSubstepSec)));
     const float subDt = clampedDt / static_cast<float>(substeps);
 
+    std::array<bool, kMaxRacers> noUse{};
     for (int s = 0; s < substeps; ++s) {
-        stepSubstep(subDt, playerInput, (s == 0) && useItemEdge);
+        stepSubstep(subDt, humanInputs, (s == 0) ? useItemEdges : noUse);
     }
 }
 
-void KartEngine::stepSubstep(float dt, const KartInput& playerInput, bool allowPlayerUseItem) {
+int KartEngine::humanCount() const {
+    int count = 0;
+    for (const auto& k : karts_) {
+        if (k.humanPlayerIndex >= 0) ++count;
+    }
+    return count;
+}
+
+void KartEngine::setSlotHuman(int slot, bool human) {
+    if (slot < 0 || slot >= static_cast<int>(karts_.size())) return;
+    auto& k = karts_[static_cast<size_t>(slot)];
+    k.humanPlayerIndex = human ? slot : -1;
+    k.isPlayer = human;
+    if (!human) prevHumanUseItem_[static_cast<size_t>(slot)] = false;
+}
+
+void KartEngine::setSlotIdentity(int slot, const std::string& name, const AvatarConfig& avatar, const KartStyle& style) {
+    if (slot < 0 || slot >= static_cast<int>(karts_.size())) return;
+    auto& k = karts_[static_cast<size_t>(slot)];
+    if (!name.empty()) k.name = name;
+    k.avatar = avatar;
+    k.kartColor = style.primaryColor;
+    k.kartSecondaryColor = style.effectiveSecondary();
+    k.matchDriverSuit = style.matchDriverSuit;
+}
+
+void KartEngine::stepSubstep(float dt, const std::array<KartInput, kMaxRacers>& humanInputs,
+                             const std::array<bool, kMaxRacers>& allowUseItem) {
     for (auto& box : itemBoxes_) {
         box.spinPhase += dt * 3.0f;
     }
@@ -442,10 +503,9 @@ void KartEngine::stepSubstep(float dt, const KartInput& playerInput, bool allowP
     }
 
     if (phase_ == RacePhase::Countdown) {
-        if (!karts_.empty() && karts_[0].isPlayer) {
-            KartState& p = karts_[0];
-            p.accelerating = playerInput.accelerate;
-            if (playerInput.accelerate) {
+        auto updateCountdownRev = [&](KartState& p, const KartInput& in) {
+            p.accelerating = in.accelerate;
+            if (in.accelerate) {
                 p.engineVibPhase += dt * 26.0f;
                 if (countdownTimer_ <= 1.20f) {
                     p.countdownRevSec += dt;
@@ -453,18 +513,28 @@ void KartEngine::stepSubstep(float dt, const KartInput& playerInput, bool allowP
             } else {
                 p.countdownRevSec = 0.0f;
             }
+        };
+        for (auto& k : karts_) {
+            if (k.humanPlayerIndex >= 0 && k.humanPlayerIndex < kMaxRacers) {
+                updateCountdownRev(k, humanInputs[static_cast<size_t>(k.humanPlayerIndex)]);
+            }
         }
         countdownTimer_ -= dt;
         if (countdownTimer_ <= 0.0f) {
             countdownTimer_ = 0.0f;
             phase_ = RacePhase::Racing;
-            if (!karts_.empty() && karts_[0].countdownRevSec >= 0.25f && karts_[0].countdownRevSec <= 1.15f) {
-                karts_[0].boostTimer = 0.65f;
-                karts_[0].boostSpeedBonus = 0.28f;
-                statusBanner_ = "LARGADA TURBO!";
-            } else {
-                statusBanner_ = "GO!";
+            bool anyRocket = false;
+            auto applyRocket = [&](KartState& p) {
+                if (p.countdownRevSec >= 0.25f && p.countdownRevSec <= 1.15f) {
+                    p.boostTimer = 0.65f;
+                    p.boostSpeedBonus = 0.28f;
+                    anyRocket = true;
+                }
+            };
+            for (auto& k : karts_) {
+                if (k.humanPlayerIndex >= 0) applyRocket(k);
             }
+            statusBanner_ = anyRocket ? "LARGADA TURBO!" : "GO!";
         }
         return;
     }
@@ -480,9 +550,10 @@ void KartEngine::stepSubstep(float dt, const KartInput& playerInput, bool allowP
         auto& kart = karts_[static_cast<size_t>(i)];
         if (!track_.tunnels.empty() && recoverFromGap(kart, dt)) continue;
         KartInput in{};
-        if (kart.isPlayer) {
-            in = playerInput;
-            in.useItem = allowPlayerUseItem;
+        if (kart.humanPlayerIndex >= 0 && kart.humanPlayerIndex < kMaxRacers) {
+            const size_t slot = static_cast<size_t>(kart.humanPlayerIndex);
+            in = humanInputs[slot];
+            in.useItem = allowUseItem[slot];
         } else {
             in = computeBotInput(i, dt);
         }
@@ -522,6 +593,36 @@ void KartEngine::stepSubstep(float dt, const KartInput& playerInput, bool allowP
         if (finishedCount_ == numRacers()) {
             phase_ = RacePhase::Finished;
             finalizeRaceCupPoints();
+        }
+        return;
+    }
+    if (isRoomVersus_ || humanCount() > 1) {
+        int humans = 0;
+        int humansFinished = 0;
+        for (const auto& k : karts_) {
+            if (k.humanPlayerIndex >= 0) {
+                ++humans;
+                if (k.finished) ++humansFinished;
+            }
+        }
+        if (humans == 0) {
+            if (finishedCount_ == numRacers()) {
+                phase_ = RacePhase::Finished;
+                finalizeRaceCupPoints();
+                statusBanner_ = karts_.empty() ? "Fim!" : ("1º: " + karts_[0].name);
+            }
+            return;
+        }
+        if (humansFinished > 0) roomFinishGraceSec_ += dt;
+        if (humansFinished >= humans || roomFinishGraceSec_ >= 20.0f) {
+            phase_ = RacePhase::Finished;
+            finalizeRaceCupPoints();
+            for (const auto& k : karts_) {
+                if (k.place == 1) {
+                    statusBanner_ = k.name + " Venceu!";
+                    break;
+                }
+            }
         }
         return;
     }
@@ -1470,6 +1571,7 @@ void KartEngine::finalizeRaceCupPoints() {
 }
 
 int KartEngine::championshipGold() const {
+    if (isRoomVersus_ || humanCount() > 1) return 0;
     if (!isCupComplete() || completedCupRaces_ != kCupTrackCount || !playerKart().isPlayer) return 0;
     return cupPodiumGold(difficulty_, playerKart().cupRank);
 }

@@ -3,6 +3,7 @@
 #include "test_harness.h"
 
 #include "app/auto_deband.h"
+#include "app/catalog_composer.h"
 #include "app/crash_guard.h"
 #include "app/gyro_calibration.h"
 #include "app/library.h"
@@ -15,12 +16,14 @@
 #include "app/update_check.h"
 #include "app/updater.h"
 #include "app/web_server.h"
+#include "app/worker_internal.h"
 #include "auth/account_seal.h"
 #include "auth/auth_manager.h"
 #include "auth/msa.h"
 #include "auth/xbox_live.h"
 #include "display/display.h"
 #include "display/gpu.h"
+#include "gfn/gfn_client.h"
 #include "input/controller.h"
 #include "input/gyro.h"
 #include "input/kbm.h"
@@ -66,6 +69,7 @@
 #include "xcloud/catalog.h"
 #include "xcloud/gssv.h"
 #include "xcloud/prices.h"
+#include "xcloud/provider.h"
 #include "xcloud/purchase.h"
 #include "xcloud/regions.h"
 #include "xcloud/titlehub.h"
@@ -2298,6 +2302,447 @@ static void testIssue820CaseMismatchAndOwnedGamePassTitle() {
     xc::fs::removeTree(testDir);
 }
 
+static void testGfnClientCatalogAndTile() {
+    using namespace xc::gfn;
+    using namespace xc::provider;
+
+    CHECK(app::gfnMaxBitrateBps(-1) == 75000000u);
+    CHECK(app::gfnMaxBitrateBps(100) == 75000000u);
+    CHECK(app::gfnMaxBitrateBps(0) == 40000000u);
+    CHECK(app::gfnMaxBitrateBps(0, 13000000u) == 13000000u);
+    CHECK(app::gfnMaxBitrateBps(0, 60000000u) == 40000000u);
+    CHECK(app::gfnMaxBitrateBps(25) == 25000000u);
+    CHECK(app::gfnMaxBitrateBps(80) == 75000000u);
+
+    // 1. Canonical ID helpers & isolation
+    CHECK(canonicalProductId("101234567") == "gfn:101234567");
+    CHECK(canonicalProductId("gfn:101234567") == "gfn:101234567");
+    CHECK(canonicalProductId("").empty());
+    CHECK(stripProductIdPrefix("gfn:101234567") == "101234567");
+    CHECK(stripProductIdPrefix("9NBLGGH4R315") == "9NBLGGH4R315");
+    CHECK(isGfnProductId("gfn:101234567"));
+    CHECK(!isGfnProductId("9NBLGGH4R315"));
+
+    // 2. parseCatalogPage: error paths and multi-format payload parsing
+    {
+        std::vector<GfnGame> games;
+        bool hasNext = false;
+        std::string cursor, err;
+        CHECK(!GfnClient::parseCatalogPage("not-json", games, hasNext, cursor, err));
+        CHECK(!GfnClient::parseCatalogPage(R"({"errors":[{"message":"bad query"}]})", games, hasNext, cursor, err));
+        CHECK(err.find("bad query") != std::string::npos);
+
+        const std::string pageJson = R"({
+            "data": {
+                "apps": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "cur_1"},
+                    "items": [
+                        {
+                            "id": "1001",
+                            "title": "Fortnite",
+                            "sortName": "Fortnite",
+                            "publisherName": "Epic Games",
+                            "description": "Battle Royale",
+                            "genres": ["Action", "Shooter"],
+                            "images": {"GAME_BOX_ART": "//img.test/fn_box.jpg", "HERO_IMAGE": "https://img.test/fn_hero.jpg"},
+                            "gfn": {"playType": "FREE_TO_PLAY", "catalogType": "F2P", "library": {"status": "NONE", "selected": false}},
+                            "variants": [
+                                {"id": "5001", "appStore": "EPIC", "osType": "WINDOWS", "supportedControls": ["GAMEPAD", "KEYBOARD_MOUSE"]}
+                            ]
+                        },
+                        {
+                            "id": "1002",
+                            "title": "Cyberpunk 2077",
+                            "publisherName": "CD PROJEKT RED",
+                            "genres": ["RPG"],
+                            "images": [{"imageType": "KEY_ART", "url": "https://img.test/cp_key.jpg"}],
+                            "gfn": {"playType": "PURCHASE", "library": {"status": "NONE", "selected": false}},
+                            "variants": [
+                                {"id": "6001", "appStore": "STEAM", "supportedControls": ["GAMEPAD"], "gfn": {"library": {"status": "OWNED", "selected": true}}},
+                                {"id": "6002", "appStore": "EPIC", "supportedControls": ["KEYBOARD_MOUSE"], "gfn": {"library": {"status": "NONE", "selected": false}}}
+                            ]
+                        },
+                        {
+                            "id": "1003",
+                            "title": "Alan Wake 2",
+                            "genres": ["Horror"],
+                            "gfn": {"playType": "PURCHASE", "library": {"status": "NONE", "selected": false}},
+                            "variants": [
+                                {"id": "7001", "appStore": "EPIC", "supportedControls": ["GAMEPAD"]}
+                            ]
+                        }
+                    ]
+                }
+            }
+        })";
+        CHECK(GfnClient::parseCatalogPage(pageJson, games, hasNext, cursor, err));
+        CHECK(hasNext && cursor == "cur_1");
+        CHECK(games.size() == 3);
+        CHECK(games[0].cmsId == "1001" && games[0].freeToPlay && !games[0].owned);
+        CHECK(games[0].boxArtUrl == "https://img.test/fn_box.jpg");
+        CHECK(games[0].mouseKeyboard);
+        CHECK(games[1].cmsId == "1002" && games[1].owned && !games[1].freeToPlay);
+        CHECK(games[2].cmsId == "1003" && !games[2].owned && !games[2].freeToPlay);
+
+        // storeFilter matching and toGameTile mapping across tiers
+        CHECK(matchesStoreFilter(games[1], ""));
+        CHECK(matchesStoreFilter(games[1], "all"));
+        CHECK(matchesStoreFilter(games[1], "steam"));
+        CHECK(matchesStoreFilter(games[1], "epic"));
+        CHECK(!matchesStoreFilter(games[1], "ubisoft"));
+
+        const ui::GameTile f2pFree = toGameTile(games[0], policyForTier(GfnTier::Free));
+        CHECK(f2pFree.productId == "gfn:1001");
+        CHECK(f2pFree.provider == ProviderKind::GeForceNow);
+        CHECK(f2pFree.providerGameId == "1001");
+        CHECK(f2pFree.titleId == "5001");
+        CHECK(f2pFree.freeToPlay && f2pFree.freeInStore && f2pFree.playable && !f2pFree.purchasable);
+        CHECK(f2pFree.sessionLimitSeconds == 3600);
+
+        const ui::GameTile ownedPriority = toGameTile(games[1], policyForTier(GfnTier::Priority), "epic");
+        CHECK(ownedPriority.titleId == "6002");  // Epic variant selected by storeFilter
+        CHECK(ownedPriority.storePlatform == "EPIC");
+        // P1: non-F2P unsynced PC-store variants remain launchable on GFN while flagged purchasable
+        CHECK(ownedPriority.playable && ownedPriority.purchasable);
+        const ui::GameTile ownedSteam = toGameTile(games[1], policyForTier(GfnTier::Priority), "steam");
+        CHECK(ownedSteam.playable && !ownedSteam.purchasable);
+        CHECK(app::gfnAccountLinked(ownedSteam));
+        CHECK(!app::gfnAccountLinked(ownedPriority));
+        CHECK(!app::gfnAccountLinked(f2pFree));
+        auto switched = ownedSteam;
+        switched.titleId = ownedPriority.titleId;
+        CHECK(!app::gfnAccountLinked(switched));
+        auto withoutVariants = ownedSteam;
+        withoutVariants.storeVariants.clear();
+        CHECK(app::gfnAccountLinked(withoutVariants));
+        withoutVariants.freeToPlay = true;
+        CHECK(!app::gfnAccountLinked(withoutVariants));
+        CHECK(ownedPriority.sessionLimitSeconds == 21600);
+
+        const ui::GameTile catOnlyUlt = toGameTile(games[2], policyForTier(GfnTier::Ultimate));
+        CHECK(catOnlyUlt.playable && catOnlyUlt.purchasable);
+        CHECK(catOnlyUlt.sessionLimitSeconds == 28800);
+
+        GfnGame unlaunchable;
+        unlaunchable.title = "No ID";
+        CHECK(!toGameTile(unlaunchable, policyForTier(GfnTier::Free)).playable);
+    }
+
+    // 3. GfnClient::fetchCatalog paginated GraphQL + GFNJWT header + cancel
+    {
+        struct TransportGuard {
+            ~TransportGuard() { net::setTestTransport({}); }
+        } guard;
+
+        auth::GfnEndpoints ep;
+        ep.catalogGraphql = "https://gfn.test/graphql";
+        GfnClient client(ep);
+
+        int infoCalls = 0;
+        int pageCalls = 0;
+        std::vector<std::string> seenAfter;
+        std::string seenBearer;
+        std::string seenVpc;
+        std::string seenLang;
+
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.url == ep.cloudMatchBase + "/v2/serverInfo") {
+                ++infoCalls;
+                r.status = 200;
+                r.body = R"({"requestStatus":{"serverId":"NP-SAO-01","statusCode":1},
+                    "metaData":[{"key":"gfn-regions","value":"LATAM South, LATAM North"}]})";
+                return r;
+            }
+            if (req.url != ep.catalogGraphql || req.method != "POST") {
+                r.status = 404;
+                return r;
+            }
+            for (const auto& h : req.headers) {
+                if (h.first == "Authorization") seenBearer = h.second;
+            }
+            auto body = json::parse(req.body);
+            const auto& vars = (*body)["variables"];
+            seenVpc = vars["vpcId"].str();
+            seenLang = vars["language"].str();
+            seenAfter.push_back(vars["after"].str());
+
+            ++pageCalls;
+            r.status = 200;
+            if (pageCalls == 1) {
+                r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":true,"endCursor":"cursor-p2"},"items":[
+                    {"id":"1001","title":"Fortnite","gfn":{"playType":"READY_TO_PLAY"},"variants":[{"id":"5001","appStore":"EPIC","paymentModels":[{"__typename":"FreeToPlayPaymentModel"}]}]},
+                    {"id":"1002","title":"Owned Game","gfn":{"library":{"status":"OWNED"}},"variants":[{"id":"6001","appStore":"STEAM"}]}
+                ]}}})";
+            } else {
+                r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[
+                    {"id":"1002","title":"Duplicate Should Dedupe","gfn":{"library":{"status":"OWNED"}},"variants":[{"id":"6001","appStore":"STEAM"}]},
+                    {"id":"1003","title":"Purchasable Game","gfn":{"playType":"PURCHASE"},"variants":[{"id":"7001","appStore":"EPIC"}]}
+                ]}}})";
+            }
+            return r;
+        });
+
+        std::vector<GfnGame> out;
+        std::string err;
+        CHECK(client.fetchCatalog("gfn-tok-123", "", "en-US", out, err, nullptr, 50));
+        CHECK(infoCalls == 1);
+        CHECK(pageCalls == 2);
+        CHECK(seenBearer == "GFNJWT gfn-tok-123");
+        CHECK(seenVpc == "NP-SAO-01");
+        std::vector<std::string> regions;
+        std::string server;
+        CHECK(client.resolveRegion("gfn-tok-123", server, err, &regions));
+        CHECK(server == "NP-SAO-01");
+        CHECK((regions == std::vector<std::string>{"LATAM South", "LATAM North"}));
+        CHECK(seenLang == "en_US");
+        CHECK(seenAfter == (std::vector<std::string>{"", "cursor-p2"}));
+        CHECK(out.size() == 3);
+        CHECK(out[0].cmsId == "1001" && out[1].cmsId == "1002" && out[2].cmsId == "1003");
+        CHECK(out[0].freeToPlay && toGameTile(out[0], policyForTier(GfnTier::Free)).playable);
+
+        std::atomic<bool> cancel{true};
+        CHECK(!client.fetchCatalog("gfn-tok-123", "NP-SAO-01", "en-US", out, err, &cancel));
+    }
+}
+
+static void testGfnCatalogAndCache() {
+    using namespace xc::gfn;
+    using namespace xc::provider;
+
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    const std::string dir = "/tmp/xcloud-gfn-catalog-test-" + std::to_string(platform::currentProcessId());
+    struct DirGuard {
+        std::string path;
+        ~DirGuard() { xc::fs::removeTree(path); }
+    } dirGuard{dir};
+    xc::fs::removeTree(dir);
+    xc::fs::makeDirs(dir);
+
+    auth::GfnEndpoints ep;
+    ep.catalogGraphql = "https://gfn.test/graphql";
+    GfnClient client(ep);
+
+    net::setTestTransport([&](const net::Request&) {
+        net::Response r;
+        r.status = 200;
+        r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[
+            {"id":"101","title":"Apex Legends","genres":["Action","Shooter"],"gfn":{"playType":"FREE_TO_PLAY"},"variants":[{"id":"1101","appStore":"STEAM"}]},
+            {"id":"102","title":"Witcher 3","genres":["RPG"],"gfn":{"library":{"status":"OWNED"}},"variants":[{"id":"1102","appStore":"STEAM"}]},
+            {"id":"103","title":"Alan Wake 2","genres":["Horror"],"gfn":{"playType":"PURCHASE"},"variants":[{"id":"1103","appStore":"EPIC"}]}
+        ]}}})";
+        return r;
+    });
+
+    const std::string cacheFile = dir + "/gfn_library.json";
+    {
+        GfnCatalog cat;
+        cat.setCachePath(cacheFile);
+        cat.setTier(GfnTier::Free);
+        cat.setFavorites({"gfn:102"});
+        std::string err;
+        CHECK(cat.load(client, "tok", "NP-US-1", "en-US", err));
+        CHECK(cat.loaded() && cat.size() == 3);
+        CHECK(fs::exists(cacheFile));
+
+        cat.recordRecent("gfn:101");
+        CHECK(cat.recent() == (std::vector<std::string>{"gfn:101"}));
+
+        const auto rows = cat.rows();
+        auto hasRow = [&](const std::string& title) {
+            return std::any_of(rows.begin(), rows.end(), [&](const ui::GameRow& r) { return r.title == title; });
+        };
+        CHECK(hasRow("Favorites"));
+        CHECK(hasRow("Recently Played"));
+        CHECK(hasRow("GeForce NOW • Free to Play"));
+        CHECK(hasRow("GeForce NOW • Popular"));
+        CHECK(hasRow("Action"));
+
+        const auto owned = cat.owned();
+        CHECK(owned.size() == 1 && owned[0].productId == "gfn:102" && owned[0].playable);
+        const auto purch = cat.purchasable();
+        CHECK(purch.size() == 1 && purch[0].productId == "gfn:103" && purch[0].playable && purch[0].purchasable);
+        const auto pool = cat.searchPool();
+        CHECK(pool.size() == 3);
+        CHECK(cat.tile("gfn:101").sessionLimitSeconds == 3600);
+
+        cat.setTier(GfnTier::Ultimate);
+        CHECK(cat.tile("gfn:101").sessionLimitSeconds == 28800);
+        cat.setTier(GfnTier::Free);
+
+        cat.setStoreFilter("steam");
+        CHECK(cat.searchPool().size() == 2);
+        CHECK(cat.purchasable().empty());  // Alan Wake 2 is Epic-only
+        cat.setStoreFilter("");
+        CHECK(cat.saveCache());
+    }
+
+    // Isolated offline loadCache() into fresh GfnCatalog
+    {
+        net::setTestTransport([](const net::Request&) {
+            net::Response r;
+            r.status = 500;
+            return r;
+        });
+        GfnCatalog restored;
+        restored.setCachePath(cacheFile);
+        CHECK(restored.loadCache());
+        CHECK(restored.loaded() && restored.size() == 3);
+        CHECK(restored.recent() == (std::vector<std::string>{"gfn:101"}));
+        CHECK(restored.tierPolicy().tier == GfnTier::Free);
+        CHECK(restored.tierPolicy().maxSessionSeconds == 3600);
+        CHECK(restored.owned().size() == 1 && restored.owned()[0].productId == "gfn:102");
+    }
+}
+
+static void testCatalogComposer() {
+    using namespace xc::app;
+    using namespace xc::gfn;
+    using namespace xc::provider;
+
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    const std::string dir = "/tmp/xcloud-composer-test-" + std::to_string(platform::currentProcessId());
+    struct DirGuard {
+        std::string path;
+        ~DirGuard() { xc::fs::removeTree(path); }
+    } dirGuard{dir};
+    xc::fs::removeTree(dir);
+    xc::fs::makeDirs(dir);
+
+    // Build an Xbox Library offline via mocked GSSV + catalog + displaycatalog
+    net::setTestTransport([](const net::Request& req) {
+        net::Response r;
+        r.status = 200;
+        if (req.url.find("/v2/titles") != std::string::npos) {
+            r.body = R"({"results":[{"titleId":"XBOX_T1","details":{"productId":"XBOX_P1","hasEntitlement":true}}]})";
+        } else if (req.url.find("/sigls/") != std::string::npos) {
+            std::string id = req.url.substr(req.url.find("id=") + 3);
+            id = id.substr(0, id.find('&'));
+            r.body = R"([{"siglId":")" + id + R"(","title":"Xbox Shelf"},{"id":"XBOX_P1"}])";
+        } else if (req.url.find("/v3/products") != std::string::npos) {
+            r.body = R"({"Products":{"XBOX_P1":{"XCloudTitleId":"XBOX_T1","ProductTitle":"Halo Infinite"}}})";
+        } else {
+            r.status = 404;
+        }
+        return r;
+    });
+
+    Library xbox;
+    xbox.setCachePath(dir + "/library.json");
+    xbox.setFavorites({"XBOX_P1"});
+    xcloud::GssvClient gssv;
+    std::string err;
+    CHECK(xbox.load(gssv, "en-US", [] {}, err));
+    xbox.markAsOwned("XBOX_P1", "XBOX_T1", "Halo Infinite");
+
+    // Build a GfnCatalog offline
+    GfnCatalog gfn;
+    gfn.setTier(GfnTier::Free);
+    gfn.setFavorites({"gfn:2001"});
+    GfnGame f2p;
+    f2p.cmsId = "2001";
+    f2p.appId = "9001";
+    f2p.title = "Fortnite";
+    f2p.freeToPlay = true;
+    f2p.playType = "FREE_TO_PLAY";
+    f2p.genres = {"Action"};
+    GfnGame ownedGfn;
+    ownedGfn.cmsId = "2002";
+    ownedGfn.appId = "9002";
+    ownedGfn.title = "Cyberpunk 2077";
+    ownedGfn.owned = true;
+    ownedGfn.storePlatform = "STEAM";
+    ownedGfn.genres = {"RPG"};
+    GfnGame purchGfn;
+    purchGfn.cmsId = "2003";
+    purchGfn.appId = "9003";
+    purchGfn.title = "Starfield GFN";
+    purchGfn.storePlatform = "STEAM";
+    gfn.setGames({f2p, ownedGfn, purchGfn});
+
+    // 1. Neither connected
+    {
+        CatalogComposer comp(&xbox, &gfn, false, false);
+        CHECK(!comp.hasXbox() && !comp.hasGfn());
+        CHECK(comp.rows().empty());
+        CHECK(comp.owned().empty());
+        CHECK(comp.purchasable().empty());
+        CHECK(comp.gamePassSearchPool().empty());
+        CHECK(comp.librarySearchPool().empty());
+        CHECK(!comp.ownedKnown() && !comp.gamePassMember() && !comp.incomplete());
+    }
+
+    // 2. Xbox-only matches Library identically
+    {
+        CatalogComposer comp(&xbox, &gfn, true, false);
+        CHECK(comp.hasXbox() && !comp.hasGfn());
+        CHECK(comp.rows().size() == xbox.rows().size());
+        CHECK(comp.owned().size() == xbox.owned().size());
+        CHECK(comp.gamePassSearchPool().size() == xbox.gamePassSearchPool().size());
+        CHECK(comp.tile("XBOX_P1").name == "Halo Infinite");
+        CHECK(!comp.tile("gfn:2001").playable);
+    }
+
+    // 3. GFN-only matches GfnCatalog identically
+    {
+        CatalogComposer comp(&xbox, &gfn, false, true);
+        CHECK(!comp.hasXbox() && comp.hasGfn());
+        CHECK(comp.rows().size() == gfn.rows().size());
+        CHECK(comp.owned().size() == 1 && comp.owned()[0].productId == "gfn:2002");
+        CHECK(comp.purchasable().size() == 1 && comp.purchasable()[0].productId == "gfn:2003");
+        CHECK(comp.gamePassSearchPool().size() == 3);
+        CHECK(comp.librarySearchPool().size() == 3);
+        CHECK(comp.ownedKnown());
+        CHECK(!comp.gamePassMember());
+        CHECK(comp.tile("gfn:2001").playable && comp.tile("gfn:2001").sessionLimitSeconds == 3600);
+    }
+
+    // 4. Both connected: merged rows, deduped pools, and providerFilter switching
+    {
+        ui::setLanguage(ui::Language::English);
+        CatalogComposer comp(&xbox, &gfn, true, true, "all");
+        CHECK(comp.hasXbox() && comp.hasGfn());
+        const auto rows = comp.rows();
+        const auto favIt = std::find_if(rows.begin(), rows.end(), [](const ui::GameRow& r) {
+            return r.title == "Favorites" || r.title == ui::tr(ui::Str::Favorites);
+        });
+        CHECK(favIt != rows.end());
+        if (favIt != rows.end()) {
+            bool hasXboxFav = false, hasGfnFav = false;
+            for (const auto& t : favIt->tiles) {
+                if (t.productId == "XBOX_P1" && t.provider == ProviderKind::XboxCloud) hasXboxFav = true;
+                if (t.productId == "gfn:2001" && t.provider == ProviderKind::GeForceNow) hasGfnFav = true;
+            }
+            CHECK(hasXboxFav && hasGfnFav);
+        }
+
+        const auto owned = comp.owned();
+        bool hasXboxOwned = false, hasGfnOwned = false;
+        for (const auto& t : owned) {
+            if (t.productId == "XBOX_P1" && t.provider == ProviderKind::XboxCloud) hasXboxOwned = true;
+            if (t.productId == "gfn:2002" && t.provider == ProviderKind::GeForceNow) hasGfnOwned = true;
+        }
+        CHECK(hasXboxOwned && hasGfnOwned);
+        CHECK(comp.gamePassSearchPool().size() == xbox.gamePassSearchPool().size() + gfn.searchPool().size());
+        CHECK(comp.tile("gfn:2001").provider == ProviderKind::GeForceNow);
+        CHECK(comp.tile("XBOX_P1").provider == ProviderKind::XboxCloud);
+
+        comp.setProviderFilter("gfn");
+        CHECK(!comp.hasXbox() && comp.hasGfn());
+        CHECK(comp.owned().size() == 1 && comp.owned()[0].productId == "gfn:2002");
+
+        comp.setProviderFilter("xcloud");
+        CHECK(comp.hasXbox() && !comp.hasGfn());
+        CHECK(comp.owned().size() == xbox.owned().size());
+    }
+}
+
 void runXcloudTests() {
     testRegions();
     testPrices();
@@ -2319,4 +2764,7 @@ void runXcloudTests() {
     testLoadCacheRejectsTrailingCommaInProducts();
     testFetchFullPs4DirtyPublishFlushesOnPass2Failure();
     testIssue820CaseMismatchAndOwnedGamePassTitle();
+    testGfnClientCatalogAndTile();
+    testGfnCatalogAndCache();
+    testCatalogComposer();
 }

@@ -6,6 +6,8 @@
 // Public endpoints: no authentication.
 #pragma once
 
+#include "xcloud/provider.h"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -40,6 +42,10 @@ struct Product {
     std::string ratingSystem;
     std::vector<std::string> ratingDescriptors;
     std::map<std::string, uint8_t> languages;
+    provider::ProviderKind provider = provider::ProviderKind::XboxCloud;
+    std::string providerGameId;     // GFN cmsId / appId
+    std::string storePlatform;      // "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "F2P", ...
+    bool freeToPlay = false;        // F2P playable on GFN Free tier
 };
 
 constexpr uint32_t kModeSingle = 1, kModeOnlineMulti = 2, kModeOnlineCoop = 4, kModeLocal = 8;

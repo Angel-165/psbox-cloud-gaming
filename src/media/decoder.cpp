@@ -589,8 +589,10 @@ bool VideoDecoder::init(int threads, bool preferHw) {
     installLogCallback();
     preferHw_ = preferHw;
     isHw_ = false;
+    threads_ = std::max(1, threads);
     hwPixFmt_ = -1;
     consecutiveHwErrors_ = 0;
+    consecutiveFfmpegHwErrors_ = 0;
     consecutivePending_ = 0;
     lastQp_ = -1;
     qpSampleCounter_ = 0;
@@ -705,6 +707,43 @@ bool VideoDecoder::init(int threads, bool preferHw) {
         XC_LOGE("avcodec_open2(h264): %s", averr(rc).c_str());
         if (!hw_.ready()) return false;
     }
+    return true;
+}
+
+bool VideoDecoder::fallbackFfmpegHwToSoftware() {
+    if (hw_.ready()) return false;
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!codec) return false;
+    isHw_ = false;
+    hwPixFmt_ = -1;
+    if (swFrame_) {
+        av_frame_free(&swFrame_);
+        swFrame_ = nullptr;
+    }
+    if (hwDeviceCtx_) {
+        auto* ref = reinterpret_cast<AVBufferRef*>(hwDeviceCtx_);
+        av_buffer_unref(&ref);
+        hwDeviceCtx_ = nullptr;
+    }
+    avcodec_free_context(&ctx_);
+    ctx_ = avcodec_alloc_context3(codec);
+    if (!ctx_) return false;
+    ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
+    ctx_->thread_count = std::max(1, threads_);
+    if (threads_ > 1) {
+        ctx_->thread_type = FF_THREAD_FRAME;
+    } else {
+        ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        ctx_->thread_type = FF_THREAD_SLICE;
+    }
+    ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+    const int rc = avcodec_open2(ctx_, codec, nullptr);
+    if (rc < 0) {
+        XC_LOGE("h264 decoder: software fallback avcodec_open2 failed (%s)", averr(rc).c_str());
+        avcodec_free_context(&ctx_);
+        return false;
+    }
+    needsKeyframe_ = true;
     return true;
 }
 
@@ -882,21 +921,39 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
 
     AVFrame* targetFrame = frame_;
     if (hwDeviceCtx_ && frame_->format == hwPixFmt_ && swFrame_) {
+        // Unref before transfer so dynamic mid-stream resolution/format changes
+        // (e.g. GFN adaptive bitrate 1080p -> 720p) do not fail with EINVAL.
+        av_frame_unref(swFrame_);
         int trans = av_hwframe_transfer_data(swFrame_, frame_, 0);
         if (trans < 0) {
             needsKeyframe_ = true;
-            XC_LOGW("ffmpeg: av_hwframe_transfer_data failed: %s", averr(trans).c_str());
+            ++consecutiveFfmpegHwErrors_;
+            if (consecutiveFfmpegHwErrors_ <= 10 || consecutiveFfmpegHwErrors_ % 60 == 0) {
+                XC_LOGW("ffmpeg: av_hwframe_transfer_data failed (%s, consecutive: %d)",
+                        averr(trans).c_str(), consecutiveFfmpegHwErrors_);
+            }
+            if (consecutiveFfmpegHwErrors_ >= 30) {
+                XC_LOGE("h264 decoder: %d FFmpeg hw transfer errors in a row, falling back to CPU software decoder",
+                        consecutiveFfmpegHwErrors_);
+                consecutiveFfmpegHwErrors_ = 0;
+                fallbackFfmpegHwToSoftware();
+            }
             return false;
         }
+        consecutiveFfmpegHwErrors_ = 0;
         targetFrame = swFrame_;
         targetFrame->pts = frame_->pts;
     }
 
+    double encQp = -1.0;
     if (AVFrameSideData* sd = av_frame_get_side_data(frame_, AV_FRAME_DATA_VIDEO_ENC_PARAMS)) {
         auto* par = reinterpret_cast<AVVideoEncParams*>(sd->data);
         double sum = 0;
         for (unsigned i = 0; i < par->nb_blocks; ++i) sum += par->qp + av_video_enc_params_block(par, i)->delta_qp;
-        lastQp_ = par->nb_blocks ? sum / par->nb_blocks : par->qp;
+        encQp = par->nb_blocks ? sum / par->nb_blocks : par->qp;
+    }
+    if (encQp > 0.0) {
+        lastQp_ = encQp;
     } else {
         double parsedQp = h264Parser_.parseAccessUnitQp(data, len);
         if (parsedQp >= 0) {

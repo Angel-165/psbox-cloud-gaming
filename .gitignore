@@ -3,6 +3,9 @@
 /symbols/
 # Never commit: sign-in tokens, logs, autotest captures and stream dumps
 account.json
+gfn_account*.json
+gfn_account*.json.device
+gfn_library*.json
 *.log
 *.ppm
 *.aus

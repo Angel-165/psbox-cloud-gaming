@@ -440,6 +440,12 @@ bool addTrustedCa(const std::string& pemPath) {
 
 namespace {
 
+struct VerifyChainCtx {
+    mbedtls_x509_crt* ca = nullptr;
+    const char* host = nullptr;
+    uint32_t deferredFlags = 0;
+};
+
 // A TLS connection, kept open between requests to the same host.
 struct PooledConn {
     std::string host;
@@ -448,6 +454,7 @@ struct PooledConn {
     bool tls = false;  // ssl and conf initialised
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
+    VerifyChainCtx verifyCtx;
     uint64_t lastUsedMs = 0;
 
     mbedtls_x509_crt privateCa;
@@ -558,12 +565,6 @@ void shutdownTls() {
 }
 
 namespace {
-
-struct VerifyChainCtx {
-    mbedtls_x509_crt* ca = nullptr;
-    const char* host = nullptr;
-    uint32_t deferredFlags = 0;
-};
 
 // Some regional Azure load balancers (e.g. CIA.core.gssv-play-prod.xboxlive.com
 // in Central India) deliver intermediate certificates out of RFC 5246 order
@@ -691,8 +692,8 @@ Response exchange(const Request& req, const Url& url, bool reuse, bool& stale) {
             ca = &conn->privateCa;
         }
         mbedtls_ssl_conf_ca_chain(&conn->conf, ca, nullptr);
-        VerifyChainCtx verifyCtx{ca, url.host.c_str(), 0};
-        mbedtls_ssl_conf_verify(&conn->conf, verifyPeerChainCallback, &verifyCtx);
+        conn->verifyCtx = {ca, conn->host.c_str(), 0};
+        mbedtls_ssl_conf_verify(&conn->conf, verifyPeerChainCallback, &conn->verifyCtx);
         mbedtls_ssl_conf_rng(&conn->conf, mbedtls_ctr_drbg_random, &g.drbg);
         if ((rc = mbedtls_ssl_setup(&conn->ssl, &conn->conf))) return finish("ssl_setup: " + tlsError(rc));
         if ((rc = mbedtls_ssl_set_hostname(&conn->ssl, url.host.c_str()))) return finish("set_hostname: " + tlsError(rc));

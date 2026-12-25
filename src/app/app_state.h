@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,6 +43,8 @@ std::string settingsPath();
 std::string userFilePath(const char* base, const char* legacyName);
 inline std::string accountPath() { return userFilePath("account", "account.json"); }
 inline std::string libraryCachePath() { return userFilePath("library_cache", "library_cache.json"); }
+inline std::string gfnAccountPath() { return userFilePath("gfn_account", "gfn_account.json"); }
+inline std::string gfnLibraryCachePath() { return userFilePath("gfn_library", "gfn_library.json"); }
 // Caller holds g_settingsMutex. 1440p is offered once a stream delivered it.
 bool allow1440Locked();
 // Settings' screen takes g_settings again (ui::choiceFromSettings) after
@@ -52,7 +55,49 @@ bool allow1440Locked();
 void refreshSettingsUiLocked();
 
 // --- Worker commands (worker.cpp) ----------------------------------------------
-enum Command { kNone, kSignIn, kPlay, kSignOut, kReloadLibrary, kConsoles, kUpdate, kClaimFree, kCheckSignIn, kEnablePreview, kNetworkTest, kSyncTrophies, kRemoveTrophies };
+enum Command {
+    kNone,
+    kSignIn,
+    kPlay,
+    kSignOut,
+    kReloadLibrary,
+    kConsoles,
+    kUpdate,
+    kClaimFree,
+    kCheckSignIn,
+    kEnablePreview,
+    kNetworkTest,
+    kSyncTrophies,
+    kRemoveTrophies,
+    kSignInXbox,
+    kSignOutXbox,
+    kSignInGfn,
+    kSignOutGfn,
+    kReloadGfnLibrary
+};
+
+struct AccountStatusSnapshot {
+    bool xboxConnected = false;
+    bool xboxNeedsReauth = false;
+    std::string xboxGamertag;
+    std::string xboxXuid;
+    std::string xboxSubscription;
+
+    bool gfnConnected = false;
+    bool gfnNeedsReauth = false;
+    std::string gfnDisplayName;
+    std::string gfnUserId;
+    std::string gfnTier;              // "Free", "Priority", "Ultimate", or ""
+    int gfnMaxSessionSeconds = 3600;
+
+    std::string psboxDisplayName;
+    std::string psboxUserId;
+};
+
+AccountStatusSnapshot accountStatusSnapshot();
+void setAccountStatusSnapshot(const AccountStatusSnapshot& snapshot);
+void updateAccountStatus(const std::function<void(AccountStatusSnapshot&)>& fn);
+
 extern std::atomic<int> g_command;
 // A library refresh that came back incomplete: when (platform::nowMs) the next try is due, 0 none.
 extern std::atomic<uint64_t> g_libraryRetryAt;
@@ -77,6 +122,11 @@ void skipOfferedUpdate();
 void updateLibraryFavorites(const std::vector<std::string>& favorites);
 // Updates the running library's wishlist and refreshes UI rows.
 void updateLibraryWishlist(const std::vector<std::string>& wishlist);
+// Updates the GFN catalog's local store filter copy-on-write and republishes UI rows.
+void updateGfnStoreFilter(const std::string& storeFilter);
+// Updates GFN catalog recents + playtime copy-on-write and persists the cache once.
+void recordGfnSessionPlayed(const std::string& productOrTitleId,
+                            const std::map<std::string, uint64_t>& playtime);
 // Sets the initial library loaded from offline cache before worker thread runs.
 void setInitialLibrary(std::shared_ptr<Library> lib);
 std::shared_ptr<Library> currentLibrary();

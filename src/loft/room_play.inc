@@ -51,6 +51,8 @@ bool LoftScreen::watchAvailable() const {
 
 void LoftScreen::resetRoomPlay() {
     resetUnoSession();
+    resetKartRoomSession();
+    resetTcgRoomSession();
     if (pokerObjects_.focused()) setMode(Mode::Explore);
     pokerObjects_.resetRoom();
     roomPeers_ = {};
@@ -82,6 +84,8 @@ std::string LoftScreen::roomMessage(int role) const {
     appendRoomState(msg,role);
     msg.set("un", unoRoomMessage(role));
     msg.set("poker",pokerObjects_.message(role));
+    msg.set("kt", kartRoomMessage(role));
+    msg.set("tcg", tcgRoomMessage(role));
     if (role == 0 && !pendingGuestPlace_.isNull()) {
         msg.set("guestPlace", pendingGuestPlace_);
     } else if (role > 0 && guestPlaceAck_[role] > 0) {
@@ -111,6 +115,8 @@ void LoftScreen::receiveRoomMessage(const json::Value& msg, int role) {
     readRoomState(msg,role);
     receiveUnoRoomMessage(msg["un"],role);
     pokerObjects_.receive(*this,msg["poker"],role,msg["seq"].asInt());
+    if (msg["kt"].isObject()) receiveKartRoomMessage(msg["kt"], role);
+    if (msg["tcg"].isObject()) receiveTcgRoomMessage(msg["tcg"], role);
     if (role > 0 && msg["guestPlace"].isObject()) {
         const auto& gp = msg["guestPlace"];
         const int64_t gseq = gp["seq"].asInt(0);

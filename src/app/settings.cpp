@@ -7,6 +7,7 @@
 #include "input/gyro.h"
 
 #include "platform/platform.h"
+#include "util/fs.h"
 #include "util/json.h"
 #include "util/log.h"
 
@@ -63,6 +64,17 @@ int parseSafeArea(const json::Value& v, int fallback) {
     return std::clamp(fallback, 0, 2);
 }
 
+std::string normalizeGfnStore(const std::string& raw) {
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+    std::string out = raw.substr(start, end - start);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (out == "all") out.clear();
+    return out;
+}
+
 std::string Settings::storeMarket(const std::string& sessionMarket) const {
     std::string market = normalizeStoreCountry(storeCountry);
     if (market.empty()) market = sessionMarket.empty() ? "US" : sessionMarket;
@@ -91,6 +103,8 @@ namespace {
 int resolutionToInt(const std::string& res) {
     if (res == "720p") return 1;
     if (res == "1440p" || res == "best") return 2;
+    if (res == "1080p-8m") return 3;
+    if (res == "1080p-hq") return 4;
     return 0;
 }
 
@@ -110,6 +124,10 @@ input::TouchpadShortcuts readTouchpadShortcutsOr(const json::Value& v, const inp
     return ts;
 }
 
+bool isGfnPrefixedId(const std::string& id) {
+    return id.rfind("gfn:", 0) == 0;
+}
+
 }  // namespace
 
 bool Settings::load(const std::string& path) {
@@ -127,7 +145,10 @@ bool Settings::load(const std::string& path) {
     region = (*j)["region"].str(region);
     loginCountry = (*j)["loginCountry"].str(loginCountry);
     storeCountry = normalizeStoreCountry((*j)["storeCountry"].str(storeCountry));
-    if (resolution != "720p" && resolution != "1440p" && resolution != "best") resolution = "1080p";
+    if (resolution != "720p" && resolution != "1080p-8m" && resolution != "1080p-hq" &&
+        resolution != "1440p" && resolution != "best") {
+        resolution = "1080p";
+    }
     hidden.clear();
     for (const auto& id : (*j)["hidden"].items())
         if (!id.str().empty()) hidden.push_back(id.str());
@@ -224,6 +245,19 @@ bool Settings::load(const std::string& path) {
     frameInterpolation = (*j)["frameInterpolation"].asBool(frameInterpolation);
     webServerEnabled = (*j)["webServerEnabled"].asBool(webServerEnabled);
     queueReadyAlert = (*j)["queueReadyAlert"].asBool(queueReadyAlert);
+    psboxDisplayName = (*j)["psboxDisplayName"].str(psboxDisplayName);
+    psboxUserId = (*j)["psboxUserId"].str(psboxUserId);
+    if (psboxUserId.empty()) ensurePsboxUserId();
+    if (j->has("onboardingCompleted")) {
+        onboardingCompleted = (*j)["onboardingCompleted"].asBool(onboardingCompleted);
+    } else {
+        std::string dir = fs::parentPath(path);
+        if (dir.empty()) dir = platform::dataDir();
+        const bool hasAccount = fs::exists(dir + "/account.json") || fs::exists(dir + "/gfn_account.json");
+        migrateOnboardingIfAccountExists(hasAccount);
+    }
+    gfnRegion = (*j)["gfnRegion"].str(gfnRegion);
+    gfnPreferredStore = normalizeGfnStore((*j)["gfnPreferredStore"].str(gfnPreferredStore));
     auto readSessionPrefs = [](const json::Value& object) {
         auto readChoices = [](const json::Value& choices, SessionChoices values, int minimum) {
             for (size_t i = 0; i < values.size() && i < choices.items().size(); ++i)
@@ -290,7 +324,7 @@ bool Settings::load(const std::string& path) {
         int pFps = static_cast<int>(obj["fpsLimit"].asInt(fpsLimit));
         p.fpsLimit = (pFps == 30 || pFps == 60 || pFps == 120) ? pFps : 0;
         int resDef = resolutionToInt(resolution);
-        p.resolution = static_cast<int>(std::clamp<int64_t>(obj["resolution"].asInt(resDef), 0, 2));
+        p.resolution = static_cast<int>(std::clamp<int64_t>(obj["resolution"].asInt(resDef), 0, 4));
         p.deadzoneLeft = static_cast<int>(std::clamp<int64_t>(obj["deadzoneLeft"].asInt(deadzoneLeft), 0, 50));
         p.deadzoneRight = static_cast<int>(std::clamp<int64_t>(obj["deadzoneRight"].asInt(deadzoneRight), 0, 50));
         p.triggerStrength = static_cast<int>(std::clamp<int64_t>(obj["triggerStrength"].asInt(triggerStrength), 0, 4));
@@ -402,6 +436,34 @@ GameProfile Settings::profileForGame(const std::string& productId, const std::st
     return defaultProfile();
 }
 
+bool Settings::ensurePsboxUserId() {
+    if (!psboxUserId.empty()) return false;
+    uint8_t bytes[6]{};
+    if (!platform::randomBytes(bytes, sizeof(bytes))) {
+        uint64_t mix = platform::nowUs() ^ (static_cast<uint64_t>(platform::currentProcessId()) << 32) ^
+                       reinterpret_cast<uintptr_t>(this);
+        for (size_t i = 0; i < sizeof(bytes); ++i) {
+            mix ^= mix >> 12;
+            mix ^= mix << 25;
+            mix ^= mix >> 27;
+            bytes[i] = static_cast<uint8_t>((mix * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "psbox-%02x%02x%02x%02x%02x%02x",
+                  bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+    psboxUserId = buf;
+    return true;
+}
+
+bool Settings::migrateOnboardingIfAccountExists(bool hasExistingAccount) {
+    if (!onboardingCompleted && hasExistingAccount) {
+        onboardingCompleted = true;
+        return true;
+    }
+    return false;
+}
+
 Settings::ListsSwitch Settings::useListsOf(const std::string& xuid) {
     if (xuid.empty() || xuid == listsAccount) return ListsSwitch::Same;
     sessionClock = {};
@@ -410,17 +472,61 @@ Settings::ListsSwitch Settings::useListsOf(const std::string& xuid) {
         accountLists.erase(xuid);
         return ListsSwitch::Adopted;
     }
-    accountLists[listsAccount] = AccountLists{std::move(hidden), std::move(favorites), std::move(titlePlaytime),
-                                              std::move(sessionPrefs)};
+    // Preserve any "gfn:"-prefixed entries across account switches (psboxUserId <-> Xbox xuid)
+    // so GeForce NOW favorites, hidden titles, playtime, and per-game session prefs survive.
+    std::vector<std::string> gfnHidden, acctHidden;
+    for (auto& id : hidden) {
+        if (isGfnPrefixedId(id)) gfnHidden.push_back(std::move(id));
+        else acctHidden.push_back(std::move(id));
+    }
+    std::vector<std::string> gfnFavorites, acctFavorites;
+    for (auto& id : favorites) {
+        if (isGfnPrefixedId(id)) gfnFavorites.push_back(std::move(id));
+        else acctFavorites.push_back(std::move(id));
+    }
+    std::map<std::string, uint64_t> gfnPlaytime, acctPlaytime;
+    for (auto& [id, sec] : titlePlaytime) {
+        if (isGfnPrefixedId(id)) gfnPlaytime[id] = sec;
+        else acctPlaytime[id] = sec;
+    }
+    SessionPreferences acctPrefs = std::move(sessionPrefs);
+    std::map<std::string, SessionChoices> gfnGamePrefs;
+    for (auto it = acctPrefs.games.begin(); it != acctPrefs.games.end();) {
+        if (isGfnPrefixedId(it->first)) {
+            gfnGamePrefs[it->first] = it->second;
+            it = acctPrefs.games.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    accountLists[listsAccount] = AccountLists{std::move(acctHidden), std::move(acctFavorites),
+                                              std::move(acctPlaytime), std::move(acctPrefs)};
     AccountLists mine;
     if (auto it = accountLists.find(xuid); it != accountLists.end()) {
         mine = std::move(it->second);
         accountLists.erase(it);
     }
     hidden = std::move(mine.hidden);
+    for (auto& id : gfnHidden) {
+        if (std::find(hidden.begin(), hidden.end(), id) == hidden.end()) {
+            hidden.push_back(std::move(id));
+        }
+    }
     favorites = std::move(mine.favorites);
+    for (auto& id : gfnFavorites) {
+        if (std::find(favorites.begin(), favorites.end(), id) == favorites.end()) {
+            favorites.push_back(std::move(id));
+        }
+    }
     titlePlaytime = std::move(mine.titlePlaytime);
+    for (const auto& [id, sec] : gfnPlaytime) {
+        titlePlaytime[id] = std::max(titlePlaytime[id], sec);
+    }
     sessionPrefs = std::move(mine.sessionPrefs);
+    for (const auto& [id, ch] : gfnGamePrefs) {
+        sessionPrefs.games[id] = ch;
+    }
     listsAccount = xuid;
     return ListsSwitch::Changed;
 }
@@ -502,6 +608,11 @@ bool Settings::save(const std::string& path) const {
     v.set("frameInterpolation", frameInterpolation);
     v.set("webServerEnabled", webServerEnabled);
     v.set("queueReadyAlert", queueReadyAlert);
+    v.set("psboxDisplayName", psboxDisplayName);
+    v.set("psboxUserId", psboxUserId);
+    v.set("onboardingCompleted", onboardingCompleted);
+    v.set("gfnRegion", gfnRegion);
+    v.set("gfnPreferredStore", normalizeGfnStore(gfnPreferredStore));
     const auto writeSessionPrefs = [](json::Value& object, const SessionPreferences& prefs) {
         auto writeChoices = [](const SessionChoices& values) {
             auto list = json::Value::array();

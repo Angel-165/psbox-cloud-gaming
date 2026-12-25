@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include "auth/xbox_live.h"
+#include "stream/stream_transport.h"
 
 #include <string>
 #include <vector>
@@ -75,12 +76,6 @@ struct SessionStatus {
     std::string errorMessage;
 };
 
-struct IceCandidate {
-    std::string candidate;
-    std::string sdpMid;
-    int sdpMLineIndex = 0;
-};
-
 // Stream resolution the service is asked for. It decides from the device the
 // client claims to be: a Windows desktop gets 1080p, other devices 720p.
 // P1080HQ: 1080p as a Samsung TV (Tizen) asks for it, which the service
@@ -106,7 +101,7 @@ const char* loginCountryAddress(const std::string& country);
 // never the rest of its body (it may echo ids, addresses, SDP).
 std::string errorFields(const std::string& body);
 
-class GssvClient {
+class GssvClient : public stream::IStreamSignaling {
 public:
     // `offering` is "xgpuweb" (Game Pass cloud) or "xhome" (own console).
     explicit GssvClient(std::string offering = "xgpuweb") : offering_(std::move(offering)) {}
@@ -128,7 +123,10 @@ public:
     bool previewFeatures() const { return previewFeatures_; }
     Resolution resolution() const { return resolution_; }
     const Region& region() const { return region_; }
-    bool isHome() const { return offering_ == "xhome"; }
+    provider::ProviderKind provider() const override {
+        return isHome() ? provider::ProviderKind::XboxHome : provider::ProviderKind::XboxCloud;
+    }
+    bool isHome() const override { return offering_ == "xhome"; }
 
     bool checkPreviewRequest();
 
@@ -146,21 +144,24 @@ public:
     // `status`: the answer's HTTP status (0: none), e.g. 401 for a token refused.
     bool startSession(const std::string& titleId, const std::string& locale, std::string& err, int* status = nullptr);
     const std::string& activeSessionPath() const { return sessionPath_; }
+    const std::string& activeSessionId() const override { return sessionPath_; }
+    stream::StreamTransportConfig transportConfig() const override;
     bool hasSession() const { return !sessionPath_.empty(); }
     bool sessionState(SessionStatus& out, std::string& err);
+    bool pollSessionAlive(bool& shouldWait, std::string& err) override;
     // Before a session: the estimated wait to start `titleId` (xCloud title
     // id), in seconds; -1 unknown.
     int titleWaitSeconds(const std::string& titleId);
     // Required in ReadyToConnect for cloud sessions: an MSA token for the
     // console-transfer purpose (see AuthManager::consoleTransferToken).
     bool connect(const std::string& msaTransferToken, std::string& err);
-    bool sendSdpOffer(const std::string& sdp, std::string& err);
+    bool sendSdpOffer(const std::string& sdp, std::string& err) override;
     // Returns true with an empty `answer` while the service has not replied.
-    bool pollSdpAnswer(std::string& answer, std::string& err);
-    bool sendIceCandidates(const std::vector<IceCandidate>& candidates, std::string& err);
-    bool pollIceCandidates(std::vector<IceCandidate>& out, std::string& err);
-    bool keepalive(std::string& err);
-    void stopSession();
+    bool pollSdpAnswer(std::string& answer, std::string& err) override;
+    bool sendIceCandidates(const std::vector<IceCandidate>& candidates, std::string& err) override;
+    bool pollIceCandidates(std::vector<IceCandidate>& out, std::string& err) override;
+    bool keepalive(std::string& err) override;
+    void stopSession() override;
 
 private:
     std::string url(const std::string& path) const;

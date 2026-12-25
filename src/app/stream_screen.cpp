@@ -335,6 +335,8 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
             tile = g_playTile;
         }
         gameKey_ = gameProfileKey(tile.productId, tile.titleId);
+        isGfnStream_ = (tile.provider == provider::ProviderKind::GeForceNow);
+        menu_.setGfnStream(isGfnStream_);
         mouseKeyboard_ = tile.mouseKeyboard && !tile.homeConsole;
         touchMouse_ = {};
 
@@ -540,8 +542,14 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
             case ui::MenuAction::GyroCalibrate: startGyroCalibration_(); break;
             case ui::MenuAction::Leave: g_cancel = true; break;
             case ui::MenuAction::ReloadStream:
-                XC_LOGI("menu: user requested stream reload / reconnect");
-                g_player->requestReconnect();
+                if (isGfnStream_) {
+                    XC_LOGI("menu: GFN stream keyframe refresh requested");
+                    g_player->requestKeyframe();
+                    platform::notify("Keyframe requested", "gfn keyframe refresh");
+                } else {
+                    XC_LOGI("menu: user requested stream reload / reconnect");
+                    g_player->requestReconnect();
+                }
                 menu_.close();
                 break;
             case ui::MenuAction::XboxButton: {
@@ -600,6 +608,22 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
             case ui::MenuAction::Close: g_player->requestKeyframe(); break;  // a clean picture back in the game
             case ui::MenuAction::Resolution: {
                 streamResolution_ = menu_.resolution();
+                if (isGfnStream_) {
+                    Settings snapshot;
+                    {
+                        std::lock_guard<std::mutex> settingsLock(g_settingsMutex);
+                        if (hasCustomProfile_) g_settings.perGame[gameKey_].resolution = streamResolution_;
+                        else g_settings.resolution = streamResolution_;
+                        g_settings.save(settingsPath());
+                        refreshSettingsUiLocked();
+                        if (g_ui) g_ui->setPerGameSettings(g_settings.perGame);
+                        snapshot = g_settings;
+                    }
+                    app::SettingsManager::instance().syncFrom(snapshot);
+                    const char* resLbl = streamResolution_ == 1 ? "720p" : streamResolution_ == 2 ? "1440p" : "1080p";
+                    platform::notify(std::string("GeForce NOW: ") + resLbl + " (next session)", "gfn resolution saved");
+                    break;
+                }
                 g_tierPicked = true;
                 // The user's own Xbox: 1080p is its top tier ("1440").
                 g_player->requestResolution(streamResolution_ == 1 ? "720HQ"

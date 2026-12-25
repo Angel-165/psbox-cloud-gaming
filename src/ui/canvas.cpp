@@ -255,13 +255,13 @@ void Canvas::strokeRect(Rect r, Color c, int t, int radius) {
         // Fast exact 4-bar path for unrounded borders (zero cornerCoverage / div255)
         const int bxEnd = b.x + b.w;
         const int byEnd = b.y + b.h;
-        const int topEnd = std::min(byEnd, r.y + t);
-        const int botStart = std::max(topEnd, std::max(b.y, r.y + r.h - t));
+        const int topEnd = std::clamp(r.y + t, b.y, byEnd);
+        const int botStart = std::clamp(r.y + r.h - t, topEnd, byEnd);
         for (int y = b.y; y < topEnd; ++y) {
             blendSpanConstAlpha(&px_[static_cast<size_t>(y) * bufW_ + b.x], b.w, c, a);
         }
-        const int leftEnd = std::min(bxEnd, r.x + t);
-        const int rightStart = std::max(leftEnd, std::max(b.x, r.x + r.w - t));
+        const int leftEnd = std::clamp(r.x + t, b.x, bxEnd);
+        const int rightStart = std::clamp(r.x + r.w - t, leftEnd, bxEnd);
         for (int y = topEnd; y < botStart; ++y) {
             uint32_t* row = &px_[static_cast<size_t>(y) * bufW_];
             if (leftEnd > b.x) blendSpanConstAlpha(&row[b.x], leftEnd - b.x, c, a);
@@ -831,6 +831,168 @@ void Canvas::drawMask(const uint8_t* mask, int mw, int mh, int stride, int x, in
             }
             uint32_t cov = cnt ? (sum + cnt / 2) / cnt : 0;
             if (cov) blend(row[xx], c, div255(a * cov));
+        }
+    }
+}
+
+void Canvas::drawDiagonalSplit(const Image& leftColor, const Image& leftGray,
+                               const Image& rightColor, const Image& rightGray,
+                               float splitTopX, float splitBotX,
+                               float leftSat, float rightSat,
+                               float leftZoom, float rightZoom,
+                               uint8_t leftDimAlpha, uint8_t rightDimAlpha,
+                               Color dividerGlow, Color dividerCore) {
+    if (bufW_ <= 0 || bufH_ <= 0) return;
+    if (leftColor.w <= 0 || leftColor.h <= 0 || rightColor.w <= 0 || rightColor.h <= 0) return;
+    const bool hasLeftGray = (leftGray.w == leftColor.w && leftGray.h == leftColor.h && leftGray.px.size() == leftColor.px.size());
+    const bool hasRightGray = (rightGray.w == rightColor.w && rightGray.h == rightColor.h && rightGray.px.size() == rightColor.px.size());
+
+    const float invScale = 1.0f / static_cast<float>(scaleDiv_);
+    const float topX = splitTopX * invScale;
+    const float botX = splitBotX * invScale;
+    const float invBufH = bufH_ > 1 ? 1.0f / static_cast<float>(bufH_ - 1) : 0.0f;
+
+    const int lSat = std::clamp(static_cast<int>(leftSat * 256.0f + 0.5f), 0, 256);
+    const int rSat = std::clamp(static_cast<int>(rightSat * 256.0f + 0.5f), 0, 256);
+    const uint32_t lKeep = 255u - leftDimAlpha;
+    const uint32_t rKeep = 255u - rightDimAlpha;
+
+    const float lZoom = std::max(1.0f, leftZoom);
+    const float rZoom = std::max(1.0f, rightZoom);
+    const float lStepX = (static_cast<float>(leftColor.w) / static_cast<float>(bufW_)) / lZoom;
+    const float lStepY = (static_cast<float>(leftColor.h) / static_cast<float>(bufH_)) / lZoom;
+    const float rStepX = (static_cast<float>(rightColor.w) / static_cast<float>(bufW_)) / rZoom;
+    const float rStepY = (static_cast<float>(rightColor.h) / static_cast<float>(bufH_)) / rZoom;
+
+    const float lAnchorX = static_cast<float>(leftColor.w) * 0.3380f;
+    const float lAnchorY = static_cast<float>(leftColor.h) * 0.5050f;
+    const float rAnchorX = static_cast<float>(rightColor.w) * 0.6418f;
+    const float rAnchorY = static_cast<float>(rightColor.h) * 0.5050f;
+
+    const float lStartX = lAnchorX - static_cast<float>(bufW_) * 0.3380f * lStepX;
+    const float lStartY = lAnchorY - static_cast<float>(bufH_) * 0.5050f * lStepY;
+    const float rStartX = rAnchorX - static_cast<float>(bufW_) * 0.6418f * rStepX;
+    const float rStartY = rAnchorY - static_cast<float>(bufH_) * 0.5050f * rStepY;
+
+    // Divider geometry in buffer pixels
+    const float glowRadius = std::max(6.0f, 22.0f * invScale);
+    const float coreRadius = std::max(1.0f, 2.2f * invScale);
+    const float invGlow = 1.0f / glowRadius;
+    const uint32_t glowA = alphaOf(dividerGlow);
+    const uint32_t glowR = dividerGlow & 0xFFu;
+    const uint32_t glowG = (dividerGlow >> 8) & 0xFFu;
+    const uint32_t glowB = (dividerGlow >> 16) & 0xFFu;
+    const uint32_t coreA = alphaOf(dividerCore);
+    const uint32_t coreR = dividerCore & 0xFFu;
+    const uint32_t coreG = (dividerCore >> 8) & 0xFFu;
+    const uint32_t coreB = (dividerCore >> 16) & 0xFFu;
+
+    const int lMaxX = leftColor.w - 1;
+    const int lMaxY = leftColor.h - 1;
+    const int rMaxX = rightColor.w - 1;
+    const int rMaxY = rightColor.h - 1;
+
+    // Dark floor color rgba(10, 12, 14) for dimAlpha blending
+    constexpr uint32_t kDimR = 10u, kDimG = 12u, kDimB = 14u;
+
+    auto sampleSide = [](const Image& col, const Image& gray, bool hasGray, int sx, int sy, int sat, uint32_t dimKeep, uint32_t dimA) -> uint32_t {
+        const size_t idx = static_cast<size_t>(sy) * static_cast<size_t>(col.w) + static_cast<size_t>(sx);
+        const uint32_t c = col.px[idx];
+        uint32_t r = c & 0xFFu;
+        uint32_t g = (c >> 8) & 0xFFu;
+        uint32_t b = (c >> 16) & 0xFFu;
+        if (sat < 256) {
+            uint32_t luma;
+            if (hasGray) {
+                luma = gray.px[idx] & 0xFFu;
+            } else {
+                luma = (54u * r + 183u * g + 19u * b) >> 8;
+            }
+            const int inv = 256 - sat;
+            r = (r * static_cast<uint32_t>(sat) + luma * static_cast<uint32_t>(inv)) >> 8;
+            g = (g * static_cast<uint32_t>(sat) + luma * static_cast<uint32_t>(inv)) >> 8;
+            b = (b * static_cast<uint32_t>(sat) + luma * static_cast<uint32_t>(inv)) >> 8;
+        }
+        if (dimA > 0) {
+            r = div255(r * dimKeep + kDimR * dimA);
+            g = div255(g * dimKeep + kDimG * dimA);
+            b = div255(b * dimKeep + kDimB * dimA);
+        }
+        return 0xFF000000u | (b << 16) | (g << 8) | r;
+    };
+
+    // Precompute x-sample lookup tables (stack-allocated for <= 2048 width, zero per-frame heap alloc)
+    int lStack[2048];
+    int rStack[2048];
+    std::vector<int> lHeap, rHeap;
+    int* lMapX = bufW_ <= 2048 ? lStack : (lHeap.resize(static_cast<size_t>(bufW_)), lHeap.data());
+    int* rMapX = bufW_ <= 2048 ? rStack : (rHeap.resize(static_cast<size_t>(bufW_)), rHeap.data());
+    for (int x = 0; x < bufW_; ++x) {
+        lMapX[x] = std::clamp(static_cast<int>(lStartX + static_cast<float>(x) * lStepX), 0, lMaxX);
+        rMapX[x] = std::clamp(static_cast<int>(rStartX + static_cast<float>(x) * rStepX), 0, rMaxX);
+    }
+
+    for (int y = 0; y < bufH_; ++y) {
+        uint32_t* __restrict__ row = &px_[static_cast<size_t>(y) * static_cast<size_t>(bufW_)];
+        const float tY = static_cast<float>(y) * invBufH;
+        const float splitX = topX + (botX - topX) * tY;
+        const int lsy = std::clamp(static_cast<int>(lStartY + static_cast<float>(y) * lStepY), 0, lMaxY);
+        const int rsy = std::clamp(static_cast<int>(rStartY + static_cast<float>(y) * rStepY), 0, rMaxY);
+
+        const int pureLeftEnd = std::clamp(static_cast<int>(std::floor(splitX - glowRadius)), 0, bufW_);
+        const int pureRightStart = std::clamp(static_cast<int>(std::ceil(splitX + glowRadius)), pureLeftEnd, bufW_);
+
+        // Fast pure left span
+        for (int x = 0; x < pureLeftEnd; ++x) {
+            row[x] = sampleSide(leftColor, leftGray, hasLeftGray, lMapX[x], lsy, lSat, lKeep, leftDimAlpha);
+        }
+
+        // Diagonal seam & glow band
+        for (int x = pureLeftEnd; x < pureRightStart; ++x) {
+            const float dx = static_cast<float>(x) + 0.5f - splitX;
+            uint32_t p;
+            if (dx <= -1.0f) {
+                p = sampleSide(leftColor, leftGray, hasLeftGray, lMapX[x], lsy, lSat, lKeep, leftDimAlpha);
+            } else if (dx >= 1.0f) {
+                p = sampleSide(rightColor, rightGray, hasRightGray, rMapX[x], rsy, rSat, rKeep, rightDimAlpha);
+            } else {
+                const uint32_t lp = sampleSide(leftColor, leftGray, hasLeftGray, lMapX[x], lsy, lSat, lKeep, leftDimAlpha);
+                const uint32_t rp = sampleSide(rightColor, rightGray, hasRightGray, rMapX[x], rsy, rSat, rKeep, rightDimAlpha);
+                const uint32_t wt = static_cast<uint32_t>(std::clamp((dx + 1.0f) * 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
+                const uint32_t rr = lerp8(lp & 0xFFu, rp & 0xFFu, wt);
+                const uint32_t rg = lerp8((lp >> 8) & 0xFFu, (rp >> 8) & 0xFFu, wt);
+                const uint32_t rb = lerp8((lp >> 16) & 0xFFu, (rp >> 16) & 0xFFu, wt);
+                p = 0xFF000000u | (rb << 16) | (rg << 8) | rr;
+            }
+            const float adx = std::fabs(dx);
+            if (adx < glowRadius) {
+                uint32_t pr = p & 0xFFu;
+                uint32_t pg = (p >> 8) & 0xFFu;
+                uint32_t pb = (p >> 16) & 0xFFu;
+                // Soft quadratic falloff outer glow (additive feel)
+                const float gNorm = 1.0f - adx * invGlow;
+                const uint32_t ga = div255(glowA * static_cast<uint32_t>(gNorm * gNorm * 255.0f));
+                if (ga > 0) {
+                    pr = std::min(255u, pr + div255(glowR * ga));
+                    pg = std::min(255u, pg + div255(glowG * ga));
+                    pb = std::min(255u, pb + div255(glowB * ga));
+                }
+                if (adx < coreRadius) {
+                    const float cNorm = 1.0f - adx / coreRadius;
+                    const uint32_t ca = div255(coreA * static_cast<uint32_t>(std::clamp(cNorm * 1.4f, 0.0f, 1.0f) * 255.0f));
+                    const uint32_t cinv = 255u - ca;
+                    pr = div255(coreR * ca + pr * cinv);
+                    pg = div255(coreG * ca + pg * cinv);
+                    pb = div255(coreB * ca + pb * cinv);
+                }
+                p = 0xFF000000u | (pb << 16) | (pg << 8) | pr;
+            }
+            row[x] = p;
+        }
+
+        // Fast pure right span
+        for (int x = pureRightStart; x < bufW_; ++x) {
+            row[x] = sampleSide(rightColor, rightGray, hasRightGray, rMapX[x], rsy, rSat, rKeep, rightDimAlpha);
         }
     }
 }

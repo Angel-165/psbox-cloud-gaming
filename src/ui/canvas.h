@@ -75,6 +75,15 @@ public:
     // 1:1 copy (no scaling) with opacity and optional rounded corners;
     // radius < 0 clips to a circle (avatars).
     void drawImage(const Image& img, int x, int y, uint8_t opacity = 255, int radius = 0);
+    // Full-screen diagonal split between two (color, grayscale) image pairs with
+    // smooth per-side saturation, zoom, dimming, anti-aliased seam, and glowing divider.
+    void drawDiagonalSplit(const Image& leftColor, const Image& leftGray,
+                           const Image& rightColor, const Image& rightGray,
+                           float splitTopX, float splitBotX,
+                           float leftSat, float rightSat,
+                           float leftZoom, float rightZoom,
+                           uint8_t leftDimAlpha, uint8_t rightDimAlpha,
+                           Color dividerGlow, Color dividerCore);
     // Blends a single colour through an 8-bit coverage mask (text, QR).
     void drawMask(const uint8_t* mask, int mw, int mh, int stride, int x, int y, Color c);
 

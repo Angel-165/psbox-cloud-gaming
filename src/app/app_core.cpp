@@ -18,6 +18,7 @@
 #include "app/loft_presence.h"
 #endif
 #include "app/autoplay.h"
+#include "app/catalog_composer.h"
 #include "app/crash_guard.h"
 #include "app/library.h"
 #include "app/report.h"
@@ -28,6 +29,8 @@
 #include "app/stream_screen.h"
 #include "app/web_server.h"
 #include "app/worker_internal.h"
+#include "auth/gfn_auth.h"
+#include "gfn/gfn_client.h"
 #include "display/display.h"
 #include "input/controller.h"
 #include "input/input_ext.h"
@@ -80,6 +83,16 @@
 namespace xc::app {
 
 namespace {
+
+// Onboarding completes only after a successful sign-in or an explicit skip.
+void beginProviderSignIn(provider::ProviderKind provider) {
+    if (g_ui) {
+        g_ui->setPendingAuthProvider(provider);
+        g_ui->showSplash(ui::tr(ui::Str::SigningIn));
+    }
+    g_cancel = true;
+    g_command.store(provider == provider::ProviderKind::GeForceNow ? kSignInGfn : kSignInXbox);
+}
 
 std::unique_ptr<ui::ImageCache> g_images;
 crash::Previous g_lastCrash;
@@ -393,6 +406,17 @@ bool coreStartup() {
         XC_LOGW("settings: %s could not be read; defaults used, the file kept as %s", settingsPath().c_str(), bad.c_str());
     }
     settingsManager.adoptUser(settingsPath(), g_settings);  // this console user's file and settings from here on
+    g_settings.ensurePsboxUserId();
+    const bool hasXboxAccount = fs::exists(accountPath());
+    const bool hasGfnAccount = fs::exists(gfnAccountPath());
+    g_settings.migrateOnboardingIfAccountExists(hasXboxAccount || hasGfnAccount);
+    if (!hasXboxAccount && g_settings.listsAccount != g_settings.psboxUserId) {
+        g_settings.useListsOf(g_settings.psboxUserId);
+    }
+    updateAccountStatus([&](AccountStatusSnapshot& s) {
+        s.psboxDisplayName = g_settings.psboxDisplayName;
+        s.psboxUserId = g_settings.psboxUserId;
+    });
     // The handheld profile (the Steam Deck), once: 720p, which its 1280x800
     // screen shows nearly 1:1 (1080p is 2.25 times the pixels to decode, only
     // to be shrunk), and FSR without Anime4K Restore (its passes run at the
@@ -463,7 +487,13 @@ bool coreStartup() {
         },
         imageBudget, platform::dataDir() + "/imgcache");
     g_ui = std::make_unique<ui::AppUi>(fonts, *g_images);
-    g_ui->showSplash(ui::tr(ui::Str::SigningIn));
+    const bool showOnboardingNow = !g_settings.onboardingCompleted && !hasXboxAccount &&
+                                   !hasGfnAccount && g_autoplay.title.empty();
+    if (showOnboardingNow) {
+        g_ui->showOnboarding();
+    } else {
+        g_ui->showSplash(ui::tr(ui::Str::SigningIn));
+    }
     startPriceLoop();
     // The trophies are the console user's who opened the app: their own records, their own home.
     trophy::setTrophyUserProvider([]() -> uint32_t {
@@ -635,6 +665,8 @@ bool coreStartup() {
                 }
             }
             root.set("region", g_settings.region);
+            root.set("gfnRegion", g_settings.gfnRegion);
+            root.set("gfnPreferredStore", g_settings.gfnPreferredStore);
             root.set("micEnabled", g_settings.micEnabled);
             root.set("streamStats", g_settings.streamStats);
             root.set("videoDecoder", g_settings.videoDecoder);
@@ -998,10 +1030,10 @@ bool coreStartup() {
             ui::Tab targetTab = g_ui->tab();
             const ui::Tab* tabPtr = nullptr;
             if (tab) {
-                if (*tab == "gamepass" || *tab == "0") {
+                if (*tab == "gamepass" || *tab == "cloud" || *tab == "0") {
                     targetTab = ui::Tab::GamePass;
                     tabPtr = &targetTab;
-                } else if (*tab == "library" || *tab == "meus_jogos" || *tab == "1") {
+                } else if (*tab == "library" || *tab == "own" || *tab == "meus_jogos" || *tab == "1") {
                     targetTab = ui::Tab::Library;
                     tabPtr = &targetTab;
                 }
@@ -1266,6 +1298,126 @@ bool coreStartup() {
         },
         /*getAchievementIconUrl=*/[](const std::string& xboxTitleId, const std::string& achId) -> std::string {
             return g_ui ? g_ui->achievementIconRemoteUrl(xboxTitleId, achId) : std::string();
+        },
+        /*getAccounts=*/[](json::Value& out) {
+            const AccountStatusSnapshot snap = accountStatusSnapshot();
+            json::Value xb = json::Value::object();
+            xb.set("connected", snap.xboxConnected);
+            xb.set("needsReauth", snap.xboxNeedsReauth);
+            xb.set("gamertag", snap.xboxGamertag);
+            xb.set("xuid", snap.xboxXuid);
+            xb.set("subscription", snap.xboxSubscription);
+            out.set("xbox", std::move(xb));
+
+            json::Value gfn = json::Value::object();
+            gfn.set("connected", snap.gfnConnected);
+            gfn.set("needsReauth", snap.gfnNeedsReauth);
+            gfn.set("displayName", snap.gfnDisplayName);
+            gfn.set("userId", snap.gfnUserId);
+            gfn.set("tier", snap.gfnTier);
+            gfn.set("maxSessionSeconds", snap.gfnMaxSessionSeconds);
+            {
+                std::lock_guard<std::mutex> lock(g_settingsMutex);
+                gfn.set("region", g_settings.gfnRegion);
+                gfn.set("preferredStore", g_settings.gfnPreferredStore);
+            }
+            {
+                json::Value zones = json::Value::array();
+                if (g_ui) {
+                    for (const auto& z : g_ui->gfnRegions()) {
+                        zones.push(json::Value(z));
+                    }
+                } else {
+                    zones.push(json::Value(std::string("")));
+                }
+                gfn.set("zones", std::move(zones));
+            }
+            out.set("gfn", std::move(gfn));
+
+            json::Value psbox = json::Value::object();
+            psbox.set("displayName", g_ui ? g_ui->effectiveLoftDisplayName() : snap.psboxDisplayName);
+            psbox.set("customDisplayName", snap.psboxDisplayName);
+            psbox.set("userId", snap.psboxUserId);
+            out.set("psbox", std::move(psbox));
+        },
+        /*accountAction=*/[](const std::string& action, const json::Value& body, std::string& err) -> bool {
+            // Remote account changes share the worker with streaming. Never
+            // let a browser click cancel a session or replace its launch.
+            if (action != "psbox_profile") {
+                const auto screen = g_ui ? g_ui->screen() : ui::Screen::Splash;
+                std::lock_guard<std::mutex> lock(g_playerMutex);
+                if (screen == ui::Screen::Launching || screen == ui::Screen::Streaming ||
+                    screen == ui::Screen::Updating || screen == ui::Screen::Splash ||
+                    screen == ui::Screen::SignIn || g_playPending.load() || (g_player && g_player->running())) {
+                    err = "busy";
+                    return false;
+                }
+            }
+            if (action == "xbox_signin") {
+                beginProviderSignIn(provider::ProviderKind::XboxCloud);
+                return true;
+            }
+            if (action == "xbox_signout") {
+                g_command.store(kSignOutXbox);
+                return true;
+            }
+            if (action == "gfn_signin") {
+                beginProviderSignIn(provider::ProviderKind::GeForceNow);
+                return true;
+            }
+            if (action == "gfn_signout") {
+                g_command.store(kSignOutGfn);
+                return true;
+            }
+            if (action == "gfn_settings") {
+                std::string reg, store;
+                bool storeChanged = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_settingsMutex);
+                    if (body.has("region") && body["region"].isString()) g_settings.gfnRegion = body["region"].str();
+                    if (body.has("preferredStore") && body["preferredStore"].isString()) {
+                        const std::string norm = normalizeGfnStore(body["preferredStore"].str());
+                        if (norm != g_settings.gfnPreferredStore) {
+                            g_settings.gfnPreferredStore = norm;
+                            storeChanged = true;
+                        }
+                    }
+                    g_settings.save(settingsPath());
+                    g_settingsVersion.fetch_add(1);
+                    reg = g_settings.gfnRegion;
+                    store = g_settings.gfnPreferredStore;
+                }
+                if (g_ui) g_ui->setGfnSettings(reg, store);
+                if (storeChanged) updateGfnStoreFilter(store);
+                return true;
+            }
+            if (action == "psbox_profile") {
+                if (g_ui && !g_ui->gamertag().empty()) {
+                    err = "Xbox gamertag is active";
+                    return false;
+                }
+                std::string name = body["displayName"].str();
+                if (name.size() > 64 || name.find_first_of("\r\n") != std::string::npos) {
+                    err = "invalid display name";
+                    return false;
+                }
+                std::string uid;
+                {
+                    std::lock_guard<std::mutex> lock(g_settingsMutex);
+                    g_settings.psboxDisplayName = name;
+                    g_settings.ensurePsboxUserId();
+                    uid = g_settings.psboxUserId;
+                    g_settings.save(settingsPath());
+                }
+                updateAccountStatus([&](AccountStatusSnapshot& s) {
+                    s.psboxDisplayName = name;
+                    s.psboxUserId = uid;
+                });
+                if (g_ui) g_ui->setPsboxDisplayName(name);
+                return true;
+            }
+            err = "unknown action";
+            return false;
         }
     });
     if (g_settings.webServerEnabled) {
@@ -1286,28 +1438,58 @@ bool coreStartup() {
                                           : g_settings.librarySort == "console" ? ui::LibrarySort::Console
                                                                                 : ui::LibrarySort::Recent,
                        g_settings.favorites, g_settings.wishlist);
+        g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore);
+        {
+            const AccountStatusSnapshot snap = accountStatusSnapshot();
+            ui::AccountUiStatus st;
+            st.xboxConnected = snap.xboxConnected;
+            st.xboxNeedsReauth = snap.xboxNeedsReauth;
+            st.xboxGamertag = snap.xboxGamertag;
+            st.xboxXuid = snap.xboxXuid;
+            st.xboxSubscription = snap.xboxSubscription;
+            st.gfnConnected = snap.gfnConnected;
+            st.gfnNeedsReauth = snap.gfnNeedsReauth;
+            st.gfnDisplayName = snap.gfnDisplayName;
+            st.gfnUserId = snap.gfnUserId;
+            st.gfnTier = snap.gfnTier;
+            st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
+            st.psboxDisplayName = snap.psboxDisplayName;
+            st.psboxUserId = snap.psboxUserId;
+            g_ui->setAccountStatus(st);
+        }
 
-        // Offline Cache / Instant-Resume: immediately load cached library before network
-        // This console user's own cache (the one from before per-user files went to the first to open the app).
+        // Offline Cache / Instant-Resume: immediately load cached libraries before network
         std::string cacheFile = libraryCachePath();
         auto initialLib = std::make_shared<Library>();
         initialLib->setCachePath(cacheFile);
         initialLib->setPlaytime(g_settings.titlePlaytime);
         initialLib->setFavorites(g_settings.favorites);
         initialLib->setWishlist(g_settings.wishlist);
-        if (initialLib->loadCache(true)) {
-            setInitialLibrary(initialLib);
-            if (!initialLib->subscription().empty()) g_ui->setSubscription(initialLib->subscription());
-            auto rows = initialLib->rows();
-            auto owned = initialLib->owned();
+
+        gfn::GfnCatalog initialGfn;
+        initialGfn.setCachePath(gfnLibraryCachePath());
+        initialGfn.setStoreFilter(g_settings.gfnPreferredStore);
+        initialGfn.setFavorites(g_settings.favorites);
+        initialGfn.setPlaytime(g_settings.titlePlaytime);
+        const auto comp = CatalogComposer::restoreCached(*initialLib, initialGfn, hasXboxAccount, hasGfnAccount);
+        const bool xboxCacheOk = comp.hasXbox();
+        const bool gfnCacheOk = comp.hasGfn();
+
+        if (xboxCacheOk || gfnCacheOk) {
+            if (xboxCacheOk) {
+                setInitialLibrary(initialLib);
+                if (!initialLib->subscription().empty()) g_ui->setSubscription(initialLib->subscription());
+                g_ui->setFreeTierSession(initialLib->freeTierSessionSeconds());
+            }
+            auto rows = comp.rows();
+            auto owned = comp.owned();
             const auto rowCount = rows.size();
             const auto ownedCount = owned.size();
-            g_ui->setCatalogState(std::move(rows), std::move(owned), initialLib->purchasable(),
-                                  initialLib->ownedKnown(), initialLib->gamePassMember(),
-                                  initialLib->gamePassSearchPool(), initialLib->librarySearchPool());
-            g_ui->setFreeTierSession(initialLib->freeTierSessionSeconds());
-            XC_LOGI("instant-resume: loaded offline cache (%zu rows, %zu owned) in 0.01s",
-                    rowCount, ownedCount);
+            g_ui->setCatalogState(std::move(rows), std::move(owned), comp.purchasable(),
+                                  comp.ownedKnown(), comp.gamePassMember(),
+                                  comp.gamePassSearchPool(), comp.librarySearchPool());
+            XC_LOGI("instant-resume: loaded offline cache (%zu rows, %zu owned, gfn=%d)",
+                    rowCount, ownedCount, gfnCacheOk ? 1 : 0);
         }
     }
     g_ui->setCaps(uiCaps());
@@ -1601,15 +1783,37 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
         case ui::Action::ResetSettings: {
             XC_LOGI("settings: restoring factory default settings");
             bool langChanged = false;
+            std::string resetPsboxId, resetPsboxName;
             {
                 std::lock_guard<std::mutex> lock(g_settingsMutex);
                 std::string prevLang = g_settings.language;
+                std::string keptPsboxId = g_settings.psboxUserId;
+                std::string keptPsboxName = g_settings.psboxDisplayName;
+                bool keptOnboarded = g_settings.onboardingCompleted;
+                std::string keptListsAcct = g_settings.listsAccount;
+                auto keptAccountLists = std::move(g_settings.accountLists);
                 g_settings = app::Settings{};
+                g_settings.psboxUserId = std::move(keptPsboxId);
+                g_settings.psboxDisplayName = std::move(keptPsboxName);
+                g_settings.onboardingCompleted = keptOnboarded;
+                g_settings.listsAccount = std::move(keptListsAcct);
+                g_settings.accountLists = std::move(keptAccountLists);
+                g_settings.ensurePsboxUserId();
+                resetPsboxId = g_settings.psboxUserId;
+                resetPsboxName = g_settings.psboxDisplayName;
                 g_settings.save(settingsPath());
                 langChanged = g_settings.language != prevLang;
                 refreshSettingsUiLocked();
-                if (g_ui) g_ui->setPerGameSettings(g_settings.perGame);
+                if (g_ui) {
+                    g_ui->setPerGameSettings(g_settings.perGame);
+                    g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore);
+                    g_ui->setPsboxDisplayName(g_settings.psboxDisplayName);
+                }
             }
+            updateAccountStatus([&](AccountStatusSnapshot& s) {
+                s.psboxUserId = resetPsboxId;
+                s.psboxDisplayName = resetPsboxName;
+            });
             ui::setLanguage(ui::languageFromCode(g_settings.language));
             applyControllerSettings();
             media::setPadSpeakerVolume(g_settings.padSpeakerVolume);
@@ -1618,8 +1822,83 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             }
             updateLibraryFavorites(g_settings.favorites);
             updateLibraryWishlist(g_settings.wishlist);
+            updateGfnStoreFilter(g_settings.gfnPreferredStore);
             platform::notify(ui::tr(ui::Str::SettingsResetNotice));
             if (langChanged) g_command = kReloadLibrary;
+            break;
+        }
+        case ui::Action::SkipOnboarding: {
+            {
+                std::lock_guard<std::mutex> lock(g_settingsMutex);
+                g_settings.onboardingCompleted = true;
+                g_settings.ensurePsboxUserId();
+                if (g_settings.listsAccount.empty()) g_settings.useListsOf(g_settings.psboxUserId);
+                g_settings.save(settingsPath());
+            }
+            if (g_ui) g_ui->showHome();
+            break;
+        }
+        case ui::Action::OpenAccountCenter: {
+            if (g_ui) g_ui->showAccountCenter();
+            break;
+        }
+        case ui::Action::SignInXbox: {
+            beginProviderSignIn(provider::ProviderKind::XboxCloud);
+            break;
+        }
+        case ui::Action::SignOutXbox: {
+            g_command.store(kSignOutXbox);
+            break;
+        }
+        case ui::Action::SignInGfn: {
+            beginProviderSignIn(provider::ProviderKind::GeForceNow);
+            break;
+        }
+        case ui::Action::SignOutGfn: {
+            g_command.store(kSignOutGfn);
+            break;
+        }
+        case ui::Action::SaveGfnSettings: {
+            std::string store;
+            bool storeChanged = false;
+            {
+                std::lock_guard<std::mutex> lock(g_settingsMutex);
+                g_settings.gfnRegion = ev.gfnRegion;
+                const std::string normStore = normalizeGfnStore(ev.gfnPreferredStore);
+                if (normStore != g_settings.gfnPreferredStore) {
+                    g_settings.gfnPreferredStore = normStore;
+                    storeChanged = true;
+                }
+                store = g_settings.gfnPreferredStore;
+                g_settings.save(settingsPath());
+                g_settingsVersion.fetch_add(1);
+            }
+            if (storeChanged) updateGfnStoreFilter(store);
+            break;
+        }
+        case ui::Action::SavePsboxDisplayName: {
+            std::string uid;
+            {
+                std::lock_guard<std::mutex> lock(g_settingsMutex);
+                g_settings.psboxDisplayName = ev.textInput;
+                g_settings.ensurePsboxUserId();
+                uid = g_settings.psboxUserId;
+                g_settings.save(settingsPath());
+            }
+            updateAccountStatus([&](AccountStatusSnapshot& s) {
+                s.psboxDisplayName = ev.textInput;
+                s.psboxUserId = uid;
+            });
+            break;
+        }
+        case ui::Action::RefreshGfnLibrary: {
+            if (g_ui) g_ui->setLoading(true, 0, 0);
+            g_command.store(kReloadGfnLibrary);
+            break;
+        }
+        case ui::Action::CancelSignIn: {
+            XC_LOGI("auth: sign-in cancelled from UI");
+            g_cancel = true;
             break;
         }
         case ui::Action::None: break;
@@ -1659,7 +1938,8 @@ bool Core::frame() {
         const auto previousScreen = stageScreen;
         stageScreen = sc;
         static const char* const kNames[] = {"splash", "sign-in", "home", "game page", "launching",
-                                             "streaming", "error", "settings", "updating", "loft"};
+                                             "streaming", "error", "settings", "updating", "loft",
+                                             "onboarding", "account-center"};
         size_t i = static_cast<size_t>(sc);
         if (sc != ui::Screen::Streaming && sc != ui::Screen::Launching && i < std::size(kNames)) crash::setStage(kNames[i]);
         if (sc == ui::Screen::Error && g_autoplay.title.empty() && automaticReportsEnabled()) {
@@ -1938,9 +2218,39 @@ bool Core::frame() {
     // Backspace...) then doesn't move through the screens, until let go.
     // Arrows, Esc, Tab and Page Up / Down still do. The PS5 has no text
     // input: its keyboard moves through the screens as before.
-    const bool typing = shell::setTextInput(!inGame && !capturing && g_ui->wantsTextInput());
+    const bool modalTyping = g_ui->wantsModalTextInput();
+    const bool typing = shell::setTextInput(!inGame && !capturing && (modalTyping || g_ui->wantsTextInput()));
     if (typing) shell::setTextInputArea(100, 150, 800, 60);
-    if (std::string typed = shell::takeTextInput(); !typed.empty()) g_ui->typeText(typed);
+    bool modalConfirmedByText = false;
+    if (std::string typed = shell::takeTextInput(); !typed.empty()) {
+        if (modalTyping) {
+            ui::UiEvent modalEv = g_ui->typeModalText(typed);
+            if (modalEv.action != ui::Action::None) {
+                g_core->dispatchUiAction(modalEv);
+            }
+            modalConfirmedByText = !g_ui->wantsModalTextInput();
+        } else {
+            g_ui->typeText(typed);
+        }
+    }
+    static bool modalEnterBefore = false;
+    if (modalTyping && g_ui->wantsModalTextInput()) {
+        const bool enterDown = std::find(kbm.held.begin(), kbm.held.end(), uint8_t{0x0D}) != kbm.held.end();
+        if (enterDown && !modalEnterBefore) {
+            ui::UiEvent modalEv = g_ui->typeModalText("\n");
+            if (modalEv.action != ui::Action::None) {
+                g_core->dispatchUiAction(modalEv);
+            }
+            modalConfirmedByText = true;
+        }
+        modalEnterBefore = enterDown;
+    } else {
+        modalEnterBefore = std::find(kbm.held.begin(), kbm.held.end(), uint8_t{0x0D}) != kbm.held.end();
+    }
+    if (modalConfirmedByText &&
+        std::find(swallowedKeys.begin(), swallowedKeys.end(), uint8_t{0x0D}) == swallowedKeys.end()) {
+        swallowedKeys.push_back(uint8_t{0x0D});
+    }
     if (typing) {
         static constexpr uint8_t kStillNavigate[] = {0x09, 0x1B, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28};
         for (uint8_t vk : kbm.held)
@@ -1963,7 +2273,13 @@ bool Core::frame() {
         for (uint8_t vk : kbm.held)
             if (std::find(swallowedKeys.begin(), swallowedKeys.end(), vk) == swallowedKeys.end()) navKeys.push_back(vk);
         if (shell::caps().window && typing && g_ui->screen() != ui::Screen::Loft) {
-            navKeys.clear();
+            if (modalTyping && !modalConfirmedByText) {
+                navKeys.erase(std::remove_if(navKeys.begin(), navKeys.end(),
+                                             [](uint8_t vk) { return vk != uint8_t{0x1B}; }),
+                              navKeys.end());
+            } else {
+                navKeys.clear();
+            }
         } else if (shell::caps().window &&
                    (inGame || (g_ui->screen() != ui::Screen::Home && g_ui->screen() != ui::Screen::Error))) {
             navKeys.erase(std::remove(navKeys.begin(), navKeys.end(), uint8_t{0x2E}), navKeys.end());

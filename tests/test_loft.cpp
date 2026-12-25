@@ -17,9 +17,11 @@
 #include "loft/minigames/cards/poker_ui.h"
 #include "loft/minigames/cards/uno_engine.h"
 #include "loft/minigames/cards/uno_room.h"
+#include "loft/minigames/kart/kart_room.h"
 #include "loft/minigames/tcg/tcg_card_renderer.h"
 #include "loft/minigames/tcg/tcg_catalog.h"
 #include "loft/minigames/tcg/tcg_engine.h"
+#include "loft/minigames/tcg/tcg_room.h"
 #include "loft/minigames/tcg/tcg_ui.h"
 #include "ui/app_ui.h"
 #include "ui/canvas.h"
@@ -1528,7 +1530,9 @@ void testLoftAppUiAndRendering() {
     CHECK(app.screen() == ui::Screen::Home);
     CHECK(!app.loftScreen()->isOpened());
 
-    // 2. R1 navigation: GamePass -> Library -> Consoles -> Loft
+    // 2. Two-level Home navigation:
+    //    L1/R1 cycle Xbox sub-tabs: GamePass -> Library -> Consoles -> GamePass
+    //    L2/R2 cycle Master Tabs: Xbox -> GeForce NOW -> Loft
     ui::NavInput r1;
     r1.r1 = true;
     r1.nowMs = 1200;
@@ -1537,38 +1541,49 @@ void testLoftAppUiAndRendering() {
     app.handle(r1);
     CHECK(app.screen() == ui::Screen::Home && app.tab() == ui::Tab::Consoles);
     app.handle(r1);
+    CHECK(app.screen() == ui::Screen::Home && app.tab() == ui::Tab::GamePass);
+
+    ui::NavInput r2;
+    r2.r2 = true;
+    r2.nowMs = 1250;
+    app.handle(r2);
+    CHECK(app.screen() == ui::Screen::Home && app.masterTab() == ui::MasterTab::GeForceNow);
+    app.handle(r2);
     CHECK(app.screen() == ui::Screen::Loft);
 
-    // Exit back to Home, then test L1 from GamePass -> Loft
+    // Exit back to Home (masterTab_ remains GeForceNow), return to Xbox, then test L2 from Xbox -> Loft
     exitThroughMenu();
     CHECK(app.screen() == ui::Screen::Home);
+    ui::NavInput l2;
+    l2.l2 = true;
+    l2.nowMs = 1300;
+    app.handle(l2);
+    CHECK(app.screen() == ui::Screen::Home && app.masterTab() == ui::MasterTab::Xbox);
     app.showTab(ui::Tab::GamePass);
-    ui::NavInput l1;
-    l1.l1 = true;
-    l1.nowMs = 1300;
-    app.handle(l1);
+    l2.nowMs = 1320;
+    app.handle(l2);
     CHECK(app.screen() == ui::Screen::Loft);
     exitThroughMenu();
     CHECK(app.screen() == ui::Screen::Home);
 
-    // 3. Top-bar 4th tab ("Loft") mouse click opens Loft
+    // 3. Top-bar 3rd Master Tab ("Loft") mouse click opens Loft
     {
-        const char* labels[4] = {
-            ui::tr(ui::Str::TabGamePass),
-            ui::tr(ui::Str::YourGames),
-            ui::tr(ui::Str::TabConsoles),
+        app.render(canvas, 1400);
+        const char* labels[3] = {
+            "Xbox",
+            ui::tr(ui::Str::GeForceNowName),
             "Loft",
         };
-        constexpr int kPx = 22, kPad = 26, kGap = 12;
-        int widths[4], total = 0;
-        for (int i = 0; i < 4; ++i) {
-            widths[i] = fonts.semibold.measure(labels[i], kPx) + 2 * kPad;
+        constexpr int kPx = 20, kPad = 22, kGap = 10;
+        int widths[3]{}, total = 0;
+        for (int i = 0; i < 3; ++i) {
+            widths[i] = 16 + fonts.bold.measure(labels[i], kPx) + 2 * kPad;
             total += widths[i] + (i ? kGap : 0);
         }
         int tabX = (1920 - total) / 2;
-        for (int i = 0; i < 3; ++i) tabX += widths[i] + kGap;
-        const float loftCenterX = static_cast<float>(tabX + widths[3] / 2);
-        app.onMouseDown(loftCenterX, 72.0f, 1);
+        for (int i = 0; i < 2; ++i) tabX += widths[i] + kGap;
+        const float loftCenterX = static_cast<float>(tabX + widths[2] / 2);
+        app.onMouseDown(loftCenterX, 49.0f, 1);
         CHECK(app.screen() == ui::Screen::Loft);
     }
 
@@ -3309,6 +3324,8 @@ void testLoftShopGridCategoriesAndNavigation() {
         CHECK(counts[static_cast<size_t>(t)] > 0);
     }
 
+    const ui::Language prevLang = ui::language();
+    ui::setLanguage(ui::Language::PortugueseBR);
     ui::Fonts fonts;
     fonts.load("assets/fonts");
     loft::LoftScreen screen(fonts);
@@ -3343,14 +3360,18 @@ void testLoftShopGridCategoriesAndNavigation() {
     back.back = true;
     screen.handleInput(back);
     CHECK(screen.mode() == loft::LoftScreen::Mode::Shop);
-    // Click tab 1 ("Cadeiras") around x=365, y=204 (box={240,130,1440,820}, tab 0 starts x=268 y=188)
-    CHECK(screen.handlePointer(365, 204, true, 0));
+    // Click tab 1 ("Cadeiras") using computeShopTabRects geometry (box={280,130,1360,820}, startX=308, cy=188, h=32, gap=8)
+    const int tab0W = fonts.semibold.measure(loft::shopCategoryLabel(loft::ShopCategory::All), 14) + 22;
+    const int tab1W = fonts.semibold.measure(loft::shopCategoryLabel(loft::ShopCategory::Chairs), 14) + 22;
+    const int tab1CenterX = 280 + 28 + tab0W + 8 + tab1W / 2;
+    CHECK(screen.handlePointer(tab1CenterX, 204, true, 0));
     CHECK(screen.shopTab() == 1);
     screen.render(canvas, 1000);
     // Click 2nd card in first row of Cadeiras (col 1 -> x ~ 800, y ~ 320)
     CHECK(screen.handlePointer(800, 320, true, 0));
     CHECK(screen.mode() == loft::LoftScreen::Mode::ShopPreview);
 
+    ui::setLanguage(prevLang);
     std::remove(path.c_str());
 }
 
@@ -4553,7 +4574,7 @@ void testLoftPokerIntegrationAndMiniConsoleMenu() {
 void stageKartFinish(loft::kart::KartEngine& engine, int playerPlace) {
     using namespace loft::kart;
     engine.skipIntro();
-    while (engine.isCountdown()) engine.step(0.5f, {});
+    while (engine.isCountdown()) engine.step(0.5f, KartInput{});
     for (int i = 0; i < engine.numRacers(); ++i) {
         auto& kart = const_cast<KartState&>(engine.kart(i));
         const int place = i == 0 ? playerPlace : (i < playerPlace ? i : i + 1);
@@ -4570,7 +4591,7 @@ void stageKartFinish(loft::kart::KartEngine& engine, int playerPlace) {
         // Space the finishers apart so their colliders do not affect the line crossing.
         engine.track().worldPosAt(0.01f + 0.01f * place, 0, kart.x, kart.y, kart.heading);
         kart.prevNormT = 0.99f;
-        if (index != 0) engine.step(1.0f / 60.0f, {});
+        if (index != 0) engine.step(1.0f / 60.0f, KartInput{});
     }
 }
 
@@ -4588,7 +4609,7 @@ void testKartChampionshipGold() {
                 stageKartFinish(engine, last ? lastPlace : place);
                 CHECK(!engine.hasPendingWinGold());
                 CHECK(engine.consumePendingWinGold() == 0);
-                engine.step(1.0f / 60.0f, {});
+                engine.step(1.0f / 60.0f, KartInput{});
                 CHECK(engine.isFinished());
                 CHECK(engine.playerKart().place == (last ? lastPlace : place));
                 if (!last) {
@@ -4601,7 +4622,7 @@ void testKartChampionshipGold() {
             CHECK(engine.playerKart().cupRank == place);
             CHECK(engine.hasPendingWinGold() == (gold > 0));
             CHECK(engine.consumePendingWinGold() == gold);
-            engine.step(0.5f, {});
+            engine.step(0.5f, KartInput{});
             CHECK(engine.consumePendingWinGold() == 0);
             CHECK(engine.championshipGold() == gold);
         }
@@ -4612,7 +4633,7 @@ void testKartChampionshipGold() {
     demo.totalLaps = 1;
     demo.countdownSeconds = 0;
     engine.startNewRace(demo);
-    for (int i = 0; i < 240 && !engine.isFinished(); ++i) engine.step(0.5f, {});
+    for (int i = 0; i < 240 && !engine.isFinished(); ++i) engine.step(0.5f, KartInput{});
     CHECK(engine.isFinished());
     CHECK(engine.consumePendingWinGold() == 0);
 }
@@ -4858,7 +4879,7 @@ void testLoftKartEngineAndIntegration() {
         CHECK(lenTrack1 >= 5000.0f);
         CHECK(cupEng.numRacers() == 8);
         stageKartFinish(cupEng, 1);
-        cupEng.step(1.0f / 60.0f, {});
+        cupEng.step(1.0f / 60.0f, KartInput{});
         CHECK(cupEng.advanceToNextCupRace());
         CHECK(cupEng.cupRaceIndex() == 1);
         CHECK(cupEng.trackId() == TrackId::PraiaDoSol);
@@ -4866,13 +4887,13 @@ void testLoftKartEngineAndIntegration() {
                             [](const TrackObstacle& obstacle) { return obstacle.kind != ObstacleKind::Palm; }) == 6);
         CHECK(cupEng.track().ramps.size() == 2);
         stageKartFinish(cupEng, 1);
-        cupEng.step(1.0f / 60.0f, {});
+        cupEng.step(1.0f / 60.0f, KartInput{});
         CHECK(cupEng.advanceToNextCupRace());
         CHECK(cupEng.cupRaceIndex() == 2);
         CHECK(cupEng.trackId() == TrackId::ValeDoPorDoSol);
         CHECK(cupEng.track().totalLength >= 6500.0f); // Technical Big-Curves Canyon!
         stageKartFinish(cupEng, 1);
-        cupEng.step(1.0f / 60.0f, {});
+        cupEng.step(1.0f / 60.0f, KartInput{});
         CHECK(cupEng.advanceToNextCupRace());
         CHECK(cupEng.cupRaceIndex() == 3);
         CHECK(cupEng.trackId() == TrackId::CircuitoNeon);
@@ -6434,18 +6455,16 @@ void testTcgM3LobbyBoosterShopDeckBuilderAndAlbum() {
     tui.handleInput(back);
     CHECK(tui.screen() == TcgScreen::MainMenu);
 
-    // 2. Local Duel & Online Duel unavailable states (no crash, acknowledges p2pRoomCode, closes cleanly)
+    // 2. Local Duel opens LocalRoomLobby directly (closes cleanly to MainMenu), Online Duel opens lobby
     tui.handleInput(ui::NavInput{.down = true}); // Leaves carousel back to Card 0 (Duelo IA)
     CHECK(!tui.isLobbyCarouselFocused());
     tui.handleInput(ui::NavInput{.right = true}); // Card 1 = Duelo Local
     tui.handleInput(accept);
-    CHECK(tui.screen() == TcgScreen::MainMenu);
-    CHECK(tui.unavailableModalKind() == 1);
-    CHECK(tui.activeNotice().find("indispon") != std::string::npos);
+    CHECK(tui.screen() == TcgScreen::LocalRoomLobby);
     tui.render(canvas, fonts, 1.0f);
     CHECK(canvasVaried(canvas));
     tui.handleInput(back);
-    CHECK(tui.unavailableModalKind() == 0);
+    CHECK(tui.screen() == TcgScreen::MainMenu);
 
     tui.handleInput(ui::NavInput{.right = true}); // Card 2 = Duelo Online (Casual Ativo!)
     tui.handleInput(accept);
@@ -6855,6 +6874,45 @@ void testTcgM4DuelArenaAnimationsAndAutoPass() {
             CHECK(!g.canAttackTarget(0, 0, 0)); // Blocked by Guard!
             CHECK(g.canAttackTarget(0, 0, 1));  // Must hit Guard!
         }
+    }
+}
+
+void testTcgPlayFlightConsecutiveDuels() {
+    using namespace loft::tcg;
+    ui::Fonts fonts;
+    CHECK(fonts.load("assets/fonts"));
+    ui::Canvas canvas(1920, 1080);
+    TcgProfile prof;
+    TcgCatalog::shared().ensureStarterDeckGranted(prof);
+    TcgUi tui;
+    tui.openMainMenu(prof, 500, "PlayFlight", 0xBEEF44u);
+
+    // Keep the same UI and cache, but force a fresh card face on the second flight.
+    for (const char* cardId : {"s01_051", "s01_054"}) {
+        CHECK(tui.startDuelNow(TcgAiTier::Apprentice, 0xDEAD44u));
+        if (tui.isMulliganPromptOpen()) tui.handleInput(ui::NavInput{.back = true});
+        auto& eng = tui.engine();
+        CHECK(eng.endTurn(0));
+        tui.fastForwardDuelAnimations();
+        eng.playerMut(1).hand.clear();
+        CHECK(eng.injectCardToHandForTest(1, cardId));
+
+        // The AI plays its only creature at the end of update. Render before
+        // advancing again to cover the initial 48x68 opponent hand rectangle.
+        tui.update(0.56f);
+        CHECK(eng.player(1).creatures[0].has_value());
+        CHECK(tui.activeDuelAnimationCount() == 1);
+        tui.render(canvas, fonts, 0.56f);
+        for (int frame = 1; frame <= 4; ++frame) {
+            tui.update(0.10f);
+            CHECK(tui.activeDuelAnimationCount() == 1);
+            tui.render(canvas, fonts, 0.56f + frame * 0.10f);
+        }
+        tui.update(0.03f);
+        CHECK(tui.activeDuelAnimationCount() == 0);
+        CHECK(tui.takeAudioEvents().place);
+        eng.concede(1);
+        tui.update(0.01f);
     }
 }
 
@@ -10119,12 +10177,12 @@ void testLoftPresenceNudgeReentrancy() {
     CHECK(app.isWaitingInLoft());
     CHECK(app.activeUsageGold() == 555);
 
-    // 4. Home L1 wrap-around shortcut -> openLoftLocked via handleHome
+    // 4. Home L2 Master Tab shortcut (Xbox -> Loft) -> openLoftLocked via handleHome
     app.closeLoft();
     app.showHome();
     app.showTab(ui::Tab::GamePass);
     app.setOnlineLoftSnapshot({});
-    CHECK(app.handle(ui::NavInput{.l1 = true}).action == ui::Action::None);
+    CHECK(app.handle(ui::NavInput{.l2 = true}).action == ui::Action::None);
     CHECK(nudgeCalls == 4);
     CHECK(!sawWaitingInLoft);
     CHECK(app.screen() == ui::Screen::Loft);
@@ -11986,7 +12044,7 @@ void testKartWave5ResumeBalanceSpritesAndUx() {
                     }
                 }
                 if (allDone) break;
-                eng.step(dt, {});
+                eng.step(dt, KartInput{});
                 ++steps;
             }
             double sumFinish = 0.0;
@@ -12397,6 +12455,376 @@ void testKartWave5ResumeBalanceSpritesAndUx() {
     }
 }
 
+static void testLoftWithoutXboxAndCustomDisplayName() {
+    const std::string dir = platform::dataDir();
+    const std::string profilePath = dir + "/loft_profile.json";
+    fs::removeFile(profilePath);
+
+    ui::Fonts fonts;
+    CHECK(fonts.load(platform::assetDir() + "/fonts"));
+    ui::ImageCache images([] {}, 2u << 20);
+    ui::AppUi app(fonts, images);
+
+    // 1. Offline Loft without Xbox account: uses psboxDisplayName and saves to loft_profile.json
+    ui::AccountUiStatus st;
+    st.xboxConnected = false;
+    st.gfnConnected = true;
+    st.gfnDisplayName = "GfnFallbackName";
+    st.psboxUserId = "psbox-loft-1";
+    st.psboxDisplayName = "CustomLoftAce";
+    app.setOnlineLoftEnabled(false);
+    app.setAccountStatus(st);
+
+    CHECK(app.effectiveLoftDisplayName() == "CustomLoftAce");
+    app.openLoft("");
+    CHECK(app.loftScreen() != nullptr);
+    CHECK(app.loftScreen()->isOpened());
+    CHECK(app.loftProfilePath() == profilePath);
+    CHECK(app.loftScreen()->map().wallet().gamertag == "CustomLoftAce");
+    CHECK(app.loftScreen()->saveProfile());
+    CHECK(fs::exists(profilePath));
+
+    // 2. Reload with fallback "Player" (no Xbox, cleared psbox/GFN names) must NOT clobber saved custom gamertag
+    {
+        ui::AppUi app2(fonts, images);
+        ui::AccountUiStatus emptySt;
+        emptySt.xboxConnected = false;
+        emptySt.gfnConnected = false;
+        emptySt.psboxUserId = "psbox-loft-1";
+        app2.setOnlineLoftEnabled(false);
+        app2.setAccountStatus(emptySt);
+        CHECK(app2.effectiveLoftDisplayName() == "Player");
+        app2.openLoft("");
+        CHECK(app2.loftScreen() != nullptr);
+        CHECK(app2.loftScreen()->map().wallet().gamertag == "CustomLoftAce");
+        app2.setAccountStatus(emptySt);
+        CHECK(app2.loftScreen()->map().wallet().gamertag == "CustomLoftAce");
+    }
+
+    // 3. Direct LoftScreen::open(..., false) also preserves saved custom gamertag against "Player" fallback
+    {
+        loft::LoftScreen direct(fonts);
+        direct.open(profilePath, "Player", false);
+        CHECK(direct.map().wallet().gamertag == "CustomLoftAce");
+    }
+
+    // 4. Online Xbox Loft path remains intact (per-XUID profile + Xbox gamertag)
+    {
+        const std::string xuid = "2533274799991111";
+        const std::string onlinePath = dir + "/loft_profiles/" + xuid + ".json";
+        fs::removeFile(onlinePath);
+        ui::AppUi appOnline(fonts, images);
+        ui::AccountUiStatus xboxSt;
+        xboxSt.xboxConnected = true;
+        xboxSt.xboxGamertag = "XboxOnlineHero";
+        xboxSt.xboxXuid = xuid;
+        xboxSt.psboxDisplayName = "CustomLoftAce";
+        appOnline.setOnlineLoftEnabled(true);
+        appOnline.setProfile("XboxOnlineHero", "", "", xuid);
+        appOnline.setAccountStatus(xboxSt);
+        CHECK(appOnline.loftProfilePath() == onlinePath);
+        appOnline.openLoft("");
+        CHECK(appOnline.loftScreen() != nullptr);
+        CHECK(appOnline.loftScreen()->map().wallet().gamertag == "XboxOnlineHero");
+    }
+
+    // 5. Same numeric subject as an Xbox account, but a separate verified
+    // NVIDIA profile. Ignore delayed responses across account changes.
+    {
+        const std::string id = "gfn-a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
+        const std::string origin = "https://psboxcloudgaming.duckdns.org:10443";
+        CHECK(xc::app::trustedLoftGfnOrigin(origin, "", ""));
+        CHECK(!xc::app::trustedLoftGfnOrigin("http://psboxcloudgaming.duckdns.org:10443", "", ""));
+        CHECK(!xc::app::trustedLoftGfnOrigin("https://other.example", "", ""));
+        CHECK(!xc::app::trustedLoftGfnOrigin(origin, "custom.pem", ""));
+        CHECK(!xc::app::trustedLoftGfnOrigin(origin, "", "192.0.2.1"));
+        CHECK(xc::app::loftGfnAccountId("123") == id);
+        CHECK(xc::app::loftGfnAccountId("").empty());
+        CHECK(xc::app::loftGfnAccountId("bad\nsubject").empty());
+        xc::app::LoftPresenceMeta meta;
+        CHECK(!xc::app::buildLoftPresencePayload(meta).has("psboxDisplayName"));
+        meta.psboxDisplayName = st.psboxDisplayName;
+        CHECK(xc::app::buildLoftPresencePayload(meta)["psboxDisplayName"].str() == "CustomLoftAce");
+        st.gfnUserId = "123";
+        ui::AppUi gfn(fonts, images);
+        gfn.setAccountStatus(st);
+        auto snap = *json::parse(R"({"xuid":"123","revision":1,"gold":302,
+            "placements":[],"inventory":{},"collection":{},"decks":[]})");
+        gfn.setOnlineLoftSnapshot(snap);
+        CHECK(gfn.loftProfilePath() == profilePath);
+        snap.set("xuid", id);
+        snap.set("token", "loft-session");
+        auto reply = xc::app::parseLoftPresenceReply(id, "", 200, snap.dump(), "", "", "", "");
+        CHECK(reply.token == "loft-session");
+        CHECK(reply.snapshot["token"].isNull());
+        CHECK(xc::app::parseLoftPresenceReply("123", "", 200, snap.dump(), "", "", "", "").token.empty());
+        gfn.setOnlineLoftSnapshot(reply.snapshot);
+        CHECK(gfn.loftProfilePath() == dir + "/loft_profiles/" + id + ".json");
+        gfn.openLoft("");
+        CHECK(gfn.loftScreen()->map().wallet().gold == 302);
+        CHECK(gfn.loftScreen()->map().wallet().gamertag == "CustomLoftAce");
+        st.psboxDisplayName = "NewLoftName";
+        gfn.setAccountStatus(st);
+        CHECK(gfn.loftScreen()->isOpened());
+        CHECK(gfn.loftScreen()->map().wallet().gamertag == "NewLoftName");
+        st.gfnUserId = "456";
+        gfn.setAccountStatus(st);
+        CHECK(!gfn.loftScreen()->isOpened());
+        gfn.setOnlineLoftSnapshot(reply.snapshot);
+        CHECK(gfn.loftProfilePath() == profilePath);
+    }
+}
+
+static void testLoftAndroidTouchScroll() {
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    loft::LoftScreen screen(fonts);
+    screen.open("", "TouchScrollTester", false);
+    screen.setDualScreen(false);
+    ui::Canvas mainCanvas(1920, 1080);
+
+    auto touch = [](app::shell::TouchEvent::Kind kind, uint64_t id, float x, float y) {
+        app::shell::TouchEvent ev{};
+        ev.kind = kind;
+        ev.fingerId = id;
+        ev.x = x;
+        ev.y = y;
+        return ev;
+    };
+
+    // 1. Single-screen Avatar Editor touch drag scroll
+    screen.setMode(loft::LoftScreen::Mode::AvatarEditor);
+    screen.render(mainCanvas, 1000);
+    CHECK(screen.avatarScrollOffset() == 0);
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Down, 1, 1300, 700)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Motion, 1, 1300, 660)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Motion, 1, 1300, 480)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Up, 1, 1300, 480)));
+    CHECK(screen.mode() == loft::LoftScreen::Mode::AvatarEditor);
+    CHECK(screen.avatarScrollOffset() > 0);
+
+    // 2. Single-screen Shop touch drag scroll (does not exit modal or trigger purchase tap)
+    screen.setMode(loft::LoftScreen::Mode::Shop);
+    screen.render(mainCanvas, 1100);
+    CHECK(screen.shopScrollOffset() == 0);
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Down, 2, 1000, 700)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Motion, 2, 1000, 650)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Motion, 2, 1000, 500)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Up, 2, 1000, 500)));
+    CHECK(screen.mode() == loft::LoftScreen::Mode::Shop);
+    CHECK(screen.shopScrollOffset() > 0);
+
+    // 3. Single-screen & dual-screen FAQ touch drag scroll
+    screen.setMode(loft::LoftScreen::Mode::Faq);
+    screen.render(mainCanvas, 1200);
+    CHECK(screen.faqAnswerScroll() == 0);
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Down, 3, 1300, 700)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Motion, 3, 1300, 650)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Motion, 3, 1300, 520)));
+    CHECK(screen.handleTouch(touch(app::shell::TouchEvent::Kind::Up, 3, 1300, 520)));
+    CHECK(screen.mode() == loft::LoftScreen::Mode::Faq);
+    CHECK(screen.faqAnswerScroll() >= 0);
+
+    // Dual-screen FAQ handler ordering check (must reach FAQ branch instead of generic sDragging)
+    screen.setDualScreen(true);
+    ui::Canvas secCanvas(1280, 960);
+    screen.renderSecondary(secCanvas, 1300);
+    CHECK(screen.handleSecondaryTouch(touch(app::shell::TouchEvent::Kind::Down, 4, 900, 600)));
+    CHECK(screen.handleSecondaryTouch(touch(app::shell::TouchEvent::Kind::Motion, 4, 900, 480)));
+    CHECK(screen.handleSecondaryTouch(touch(app::shell::TouchEvent::Kind::Up, 4, 900, 480)));
+    CHECK(screen.mode() == loft::LoftScreen::Mode::Faq);
+}
+
+static void testKartLoftRoomEightPlayersAndSpectators() {
+    // 1. KartEngine supports 8 independent human racers simultaneously (NO Co-op mode!)
+    {
+        loft::kart::KartEngine eng(0x4B415254u);
+        loft::kart::KartRaceConfig cfg;
+        cfg.numRacers = loft::kart::kMaxRacers;
+        cfg.totalLaps = 1;
+        cfg.countdownSeconds = 0.0f;
+        cfg.introSeconds = 0.0f;
+        cfg.isRoomVersus = true;
+        for (int s = 0; s < loft::kart::kMaxRacers; ++s) {
+            cfg.humanSlots[static_cast<size_t>(s)] = true;
+            cfg.humanNames[static_cast<size_t>(s)] = "P" + std::to_string(s + 1);
+        }
+        eng.startNewRace(cfg);
+        CHECK(eng.humanCount() == 8);
+        CHECK(eng.championshipGold() == 0);
+
+        std::array<std::pair<float, float>, loft::kart::kMaxRacers> starts{};
+        std::array<loft::kart::KartInput, loft::kart::kMaxRacers> inputs{};
+        for (int s = 0; s < loft::kart::kMaxRacers; ++s) {
+            starts[static_cast<size_t>(s)] = {eng.karts()[static_cast<size_t>(s)].x,
+                                              eng.karts()[static_cast<size_t>(s)].y};
+            inputs[static_cast<size_t>(s)].accelerate = true;
+            inputs[static_cast<size_t>(s)].steer = (s % 2 == 0) ? -0.25f : 0.25f;
+        }
+        for (int i = 0; i < 60; ++i) eng.step(1.0f / 60.0f, inputs);
+        for (int s = 0; s < loft::kart::kMaxRacers; ++s) {
+            const float dx = eng.karts()[static_cast<size_t>(s)].x - starts[static_cast<size_t>(s)].first;
+            const float dy = eng.karts()[static_cast<size_t>(s)].y - starts[static_cast<size_t>(s)].second;
+            CHECK(std::hypot(dx, dy) > 20.0f);
+        }
+
+        // KartRoom compact snapshot round-trip for racer (seat 2) and spectator (seat -1)
+        const json::Value racerSnap = loft::kart::KartRoom::project(eng, 7, 2);
+        const json::Value specSnap = loft::kart::KartRoom::project(eng, 7, -1);
+        CHECK(racerSnap["viewer"].asInt() == 2);
+        CHECK(specSnap["viewer"].asInt() == -1);
+        loft::kart::KartEngine client(1u);
+        CHECK(loft::kart::KartRoom::receive(client, specSnap));
+        CHECK(client.isProjected());
+        CHECK(client.karts().size() == loft::kart::kMaxRacers);
+
+        // Mid-race disconnect turns slot 3 back into AI while keeping the other 7 humans active
+        eng.setSlotHuman(3, false);
+        CHECK(eng.humanCount() == 7);
+    }
+
+    // 2. Single KartUi viewport for RoomLobby, OnlineLobby, and Spectator mode (no split-screen)
+    {
+        loft::kart::KartUi kui;
+        kui.openMainMenu(loft::AvatarConfig{}, "P1", 0x1234u);
+        kui.openRoomLobby();
+        CHECK(kui.screen() == loft::kart::KartScreen::RoomLobby);
+        kui.openOnlineLobby();
+        CHECK(kui.screen() == loft::kart::KartScreen::OnlineLobby);
+
+        loft::kart::KartEngine host(0x5678u);
+        loft::kart::KartRaceConfig cfg;
+        cfg.numRacers = loft::kart::kMaxRacers;
+        cfg.isRoomVersus = true;
+        cfg.humanSlots[0] = true;
+        cfg.humanNames[0] = "SoloRacer";
+        host.startNewRace(cfg);
+        kui.enterRoomRace(-1, cfg);
+        kui.applyProjectedRoomRace(loft::kart::KartRoom::project(host, 1, -1), -1);
+        CHECK(kui.isSpectating());
+        ui::Canvas c(1920, 1080);
+        ui::Fonts f;
+        kui.render(c, f, 1.0f);
+    }
+}
+
+static void testTcgLoftRoomVersusAndSpectators() {
+    const auto& cat = loft::tcg::TcgCatalog::shared();
+    if (!cat.isLoaded()) return;
+
+    loft::tcg::TcgDeck d0 = cat.buildAiDeck(loft::tcg::TcgAiTier::Apprentice, 111u);
+    loft::tcg::TcgDeck d1 = cat.buildAiDeck(loft::tcg::TcgAiTier::Knight, 222u);
+
+    // 1. Real deck packing/unpacking for LocalRoomLobby wire sync
+    {
+        json::Value packed = loft::tcg::TcgRoom::packDeck(d0);
+        loft::tcg::TcgDeck unpacked;
+        CHECK(loft::tcg::TcgRoom::unpackDeck(packed, unpacked));
+        CHECK(unpacked.name == d0.name);
+        CHECK(unpacked.cards.size() == d0.cards.size());
+    }
+
+    // 2. Versus Local: strictly 2 humans, Fog-of-War across P0, P1, and up to 8 spectators (-1)
+    {
+        loft::tcg::TcgEngine vs;
+        CHECK(vs.startLocalVersusDuel(cat, d0, d1, "P1", "P2", 333u));
+        CHECK(vs.isLocalVersus());
+        CHECK(vs.isPvpDuel());
+        CHECK(vs.expectedActor() == 0);
+        CHECK(!vs.player(0).hand.empty());
+        CHECK(!vs.player(1).hand.empty());
+
+        auto allHidden = [](const loft::tcg::TcgEngine& e, int seat) {
+            for (const auto& c : e.player(seat).hand) {
+                if (c.cardId != loft::tcg::kHiddenCardId) return false;
+            }
+            return !e.player(seat).hand.empty();
+        };
+        auto noneHidden = [](const loft::tcg::TcgEngine& e, int seat) {
+            for (const auto& c : e.player(seat).hand) {
+                if (c.cardId == loft::tcg::kHiddenCardId) return false;
+            }
+            return !e.player(seat).hand.empty();
+        };
+
+        const json::Value proj0 = loft::tcg::TcgRoom::project(vs, 1, 0);
+        const json::Value proj1 = loft::tcg::TcgRoom::project(vs, 1, 1);
+        const json::Value projSpec = loft::tcg::TcgRoom::project(vs, 1, -1);
+
+        loft::tcg::TcgEngine v0, v1, vSpec;
+        CHECK(loft::tcg::TcgRoom::receive(v0, cat, proj0));
+        CHECK(loft::tcg::TcgRoom::receive(v1, cat, proj1));
+        CHECK(loft::tcg::TcgRoom::receive(vSpec, cat, projSpec));
+        CHECK(v0.isProjected() && v1.isProjected() && vSpec.isProjected());
+        CHECK(noneHidden(v0, 0) && allHidden(v0, 1));
+        CHECK(allHidden(v1, 0) && noneHidden(v1, 1));
+        CHECK(allHidden(vSpec, 0) && allHidden(vSpec, 1));
+
+        loft::tcg::TcgUi specUi;
+        specUi.applyProjectedRoomDuel(projSpec, -1);
+        CHECK(specUi.isSpectatingRoom());
+
+        // Turn progression via network action
+        loft::tcg::TcgNetAction adv{};
+        adv.actor = 0;
+        adv.kind = "advance_stage";
+        CHECK(vs.applyNetAction(adv));
+        loft::tcg::TcgNetAction end0{};
+        end0.actor = 0;
+        end0.kind = "end_turn";
+        CHECK(vs.applyNetAction(end0));
+        CHECK(vs.expectedActor() == 1);
+
+        // Disconnect / concede = instant win for remaining opponent
+        vs.concede(1);
+        CHECK(vs.isGameOver());
+        CHECK(vs.winner() == 0);
+    }
+
+    // 3. Solo vs AI + 9 Spectators (all 9 see masked hands, player sees own hand)
+    {
+        loft::tcg::TcgEngine solo;
+        CHECK(solo.startDuel(cat, d0, d1, "Solo", loft::tcg::TcgAiTier::Apprentice, 555u, "IA"));
+        const json::Value projSpec = loft::tcg::TcgRoom::project(solo, 10, -1);
+        for (int i = 0; i < 9; ++i) {
+            loft::tcg::TcgEngine sv;
+            CHECK(loft::tcg::TcgRoom::receive(sv, cat, projSpec));
+            CHECK(sv.player(0).hand.front().cardId == loft::tcg::kHiddenCardId);
+            CHECK(sv.player(1).hand.front().cardId == loft::tcg::kHiddenCardId);
+        }
+    }
+
+    // 4. LocalRoomLobby UI screen opens and stores info cleanly
+    {
+        loft::tcg::TcgUi ui;
+        loft::tcg::TcgRoomLobbyInfo info;
+        info.inLoftRoom = true;
+        info.localSeat = 0;
+        info.seatOccupied = {true, true};
+        info.seatNames = {"Alice", "Bob"};
+        info.seatDeckNames = {d0.name, d1.name};
+        info.seatReady = {true, false};
+        ui.setLocalRoomLobbyInfo(info);
+        ui.openLocalRoomLobby();
+        CHECK(ui.screen() == loft::tcg::TcgScreen::LocalRoomLobby);
+        CHECK(ui.localRoomLobbyInfo().seatNames[1] == "Bob");
+    }
+
+    // 5. Kart OnlineLobby 30s fill countdown + Gold settle display + MainMenu first on room interaction
+    {
+        loft::kart::KartUi kui;
+        kui.openMainMenu(loft::AvatarConfig{}, "HostRacer", 0x1234u, loft::KartStyle{});
+        CHECK(kui.screen() == loft::kart::KartScreen::MainMenu);
+        kui.openOnlineLobby();
+        CHECK(kui.screen() == loft::kart::KartScreen::OnlineLobby);
+        kui.setOnlineFillStateForTest(true, 28.5f, 3, true);
+        CHECK(kui.isOnlineFilling());
+        CHECK(kui.onlineFillRemainingSec() > 28.0f);
+        kui.setOnlineSettleStateForTest(true, 15, "");
+        CHECK(kui.onlineRewardGold() == 15);
+    }
+}
+
 void runLoftTests() {
     testCardGameLocalization();
     testPokerEconomyStakesAndDualScreen();
@@ -12451,6 +12879,7 @@ void runLoftTests() {
     testTcgRegressionsAndAiSimulations();
     testTcgM3LobbyBoosterShopDeckBuilderAndAlbum();
     testTcgM4DuelArenaAnimationsAndAutoPass();
+    testTcgPlayFlightConsecutiveDuels();
     testTcgCardZoomAndArtworkShowcase();
     testTcgDynamicOpponentsAndUiGallery();
     testTcgWeeklyShowcaseAndParity();
@@ -12477,4 +12906,8 @@ void runLoftTests() {
     testLoftFaqStoreAndUnifiedModal();
     testKartUnconfirmedReplayRetryAndFlush();
     testKartWave5ResumeBalanceSpritesAndUx();
+    testLoftWithoutXboxAndCustomDisplayName();
+    testLoftAndroidTouchScroll();
+    testKartLoftRoomEightPlayersAndSpectators();
+    testTcgLoftRoomVersusAndSpectators();
 }

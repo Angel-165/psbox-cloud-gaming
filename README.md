@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">PSBox Cloud Gaming</h1>
-<p align="center"><em>Xbox Cloud Gaming, running natively on PlayStation 5, PlayStation 4, Windows, Linux, Android, macOS, iOS, and LG webOS.</em></p>
+<p align="center"><em>Xbox Cloud Gaming, Xbox Remote Play and optional GeForce NOW support.</em></p>
 
 <p align="center">
   <a href="https://github.com/RafaelNGP/psbox-cloud-gaming/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/RafaelNGP/psbox-cloud-gaming?color=brightgreen"></a>
@@ -13,7 +13,7 @@
   <a href="https://github.com/RafaelNGP/psbox-cloud-gaming/issues/new?template=bug_report.yml"><img alt="issues: report a problem" src="https://img.shields.io/badge/issues-report%20a%20problem-ff0000"></a>
 </p>
 
-A native Xbox Cloud Gaming client running natively across:
+PSBox is a native cloud gaming client for
 **PlayStation 5** *(primary)*,
 **PlayStation 4**,
 **Windows** (including Windows handheld PCs),
@@ -28,7 +28,7 @@ DualShock 4, Xbox controller, 8BitDo controller, guitar controller or even use a
 smartphone as a controller via SmartGlass (QR-paired per-session). Your device, your rules.
 
 - **Sign in on your phone** with a code shown on the TV; no password on the console.
-- **Game Pass and Your games** tabs, search, and free-to-play games.
+- **Cloud Gaming** and **Own Games** tabs, search, and free-to-play games.
 - **My consoles**: play your own Xbox (Remote Play), its screen, games and apps.
 - **Sharp picture**: upscaled to 4K on the GPU (AMD FSR 1 or Anime4K), with
   compression blocks smoothed.
@@ -36,10 +36,28 @@ smartphone as a controller via SmartGlass (QR-paired per-session). Your device, 
   colour, up to four controllers.
 - **In-game menu** (OPTIONS + TOUCHPAD): statistics, picture options, stream
   resolution; the PS5 keyboard for games' text fields.
-- **Reconnects** by itself after a short network drop.
+- **Xbox streams reconnect** automatically after a short network drop.
 - Six languages.
 
-**You need** a Microsoft account with a Game Pass plan that includes cloud
+## Accounts in v2.0.0
+
+Choose **Xbox** or **GeForce NOW** on first launch. Use the QR code or
+enter the on-screen code on the provider's sign-in page. Open **Settings >
+Account Center** to add the other account later, reconnect or sign out.
+The library reflects the connected accounts.
+
+**GeForce NOW** is experimental. You can use it without a Microsoft account.
+PSBox selects ABYA in Brazil and uses NVIDIA's regional recommendations
+elsewhere. Check the store shown for each game. A free membership can
+involve a queue and does not grant ownership of paid games. Sessions that
+require ad playback to resume the queue are currently unsupported. Paid
+memberships still need validation.
+
+**PSBox Loft** uses your Xbox identity when connected. With GeForce NOW
+alone, set your PSBox display name in Account Center. Online presence also
+requires a Loft server that supports NVIDIA sign-in.
+
+**Xbox Cloud Gaming** uses a Microsoft account with a Game Pass plan that includes cloud
 gaming (Essential, Premium or Ultimate). Since November 2026, Xbox limits cloud
 play each month: 15 h with Ultimate, 10 h with Premium and 5 h with Essential.
 
@@ -63,8 +81,8 @@ Install it in one of three ways:
 Updates). Or by hand: close the app and copy the new folder over the old one.
 
 **Your data** (sign-in, settings, caches, log) lives in `/data/psbox`, outside
-the app's folder, so updating or reinstalling keeps it. The sign-in is
-`/data/psbox/account.json`: **never share that file**. To remove everything, delete
+the app's folder, so updating or reinstalling keeps it. **Never share**
+`account.json`, `gfn_account.json` or their device files. To remove everything, delete
 `/data/psbox` too.
 
 ### PS4
@@ -171,8 +189,8 @@ font, Mozilla's CA bundle); `THIRD_PARTY_NOTICES.md` lists each one with its
 version and license.
 
 This is an unofficial project, not affiliated with, endorsed or sponsored by
-Microsoft or Sony. Xbox, Xbox Cloud Gaming and Game Pass are trademarks of the
+Microsoft, NVIDIA or Sony. Xbox, Xbox Cloud Gaming and Game Pass are trademarks of the
 Microsoft group of companies; PlayStation, PS4 and PS5 are trademarks of Sony
-Interactive Entertainment. Game names and artwork are loaded from Microsoft's
-public catalog at runtime and are not distributed with this project.
-Microsoft may change or block the services this client relies on at any time.
+Interactive Entertainment. Game names and artwork are loaded from the providers'
+catalogs at runtime and are not distributed with this project.
+Providers may change or block the services this client relies on at any time.

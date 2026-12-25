@@ -27,6 +27,19 @@ std::atomic<bool> replyReady{false};
 bool discardPending = false;
 LoftPresenceReply pendingReply;
 
+struct LoftLogin {
+    std::string accountId;
+    std::string authorization;
+};
+
+LoftLogin gfnLogin; // guarded by g_argMutex alongside the Xbox session
+
+LoftLogin activeLoftLogin() {
+    std::lock_guard<std::mutex> lock(g_argMutex);
+    if (!g_xuid.empty()) return {g_xuid, g_xblAuth};
+    return gfnLogin;
+}
+
 std::string owner;
 std::string token;
 LoftPresenceSyncCache syncCache;
@@ -150,14 +163,14 @@ void configureTransport(net::Request& request) {
     request.connectAddress = PSBOX_LOFT_CONNECT_ADDRESS;
 }
 
-std::string refreshSessionToken(const std::string& expectedXuid, const std::string& xblAuth,
+std::string refreshSessionToken(const std::string& expectedXuid, const std::string& providerAuth,
                                 const LoftPresenceMeta& meta) {
-    if (expectedXuid.empty() || xblAuth.empty()) return {};
+    if (expectedXuid.empty() || providerAuth.empty()) return {};
     net::Request request;
     request.method = "POST";
     request.url = std::string(PSBOX_LOFT_ECONOMY_ORIGIN) + "/v1/session";
     const std::string plat = effectiveLoftPlatformHeader(meta);
-    request.headers = {{"Authorization", xblAuth},
+    request.headers = {{"Authorization", providerAuth},
                        {"Content-Type", "application/json"},
                        {"Accept-Encoding", "gzip"},
                        {"User-Agent", loftUserAgent(plat)},
@@ -181,13 +194,8 @@ std::string refreshSessionToken(const std::string& expectedXuid, const std::stri
 }
 
 json::Value sendEdit(json::Value edit) {
-    std::string xuid, xblAuth;
-    {
-        std::lock_guard<std::mutex> lock(g_argMutex);
-        xuid = g_xuid;
-        xblAuth = g_xblAuth;
-    }
-    if (xuid.empty() || xblAuth.empty()) return {};
+    auto [xuid, providerAuth] = activeLoftLogin();
+    if (xuid.empty() || providerAuth.empty()) return {};
 
     // UI callbacks can already hold AppUi::mutex_. Use the presence snapshot
     // for token refresh instead of reading the screen again inside an edit.
@@ -201,7 +209,7 @@ json::Value sendEdit(json::Value edit) {
     }
     if (currentOwner != xuid) return {};
     if (bearer.empty()) {
-        bearer = refreshSessionToken(currentOwner, xblAuth, meta);
+        bearer = refreshSessionToken(currentOwner, providerAuth, meta);
         if (bearer.empty()) return {};
     }
 
@@ -339,12 +347,13 @@ json::Value sendEdit(json::Value edit) {
     const bool pokerStakes = edit.has("pokerStakes");
     const bool giftClaim = edit.has("giftClaim");
     const bool kart = edit.has("kart");
+    const bool kartOnline = edit.has("kartOnline");
     const bool tcg = edit.has("tcg");
     const bool tcgOnline = edit.has("tcgOnline");
     const bool tcgTutorialClaim = edit.has("tcgTutorialClaim");
     if (refreshMe) {
         edit = json::Value{};
-    } else if (stripeOrder || giftConsumable || uno || poker || pokerWallet || pokerStakes || giftClaim || kart || tcg || tcgOnline || tcgTutorialClaim) {
+    } else if (stripeOrder || giftConsumable || uno || poker || pokerWallet || pokerStakes || giftClaim || kart || kartOnline || tcg || tcgOnline || tcgTutorialClaim) {
         edit = json::Value(edit[stripeOrder       ? "stripeOrder"
                                 : giftConsumable  ? "giftConsumable"
                                 : uno             ? "uno"
@@ -353,6 +362,7 @@ json::Value sendEdit(json::Value edit) {
                                 : pokerStakes     ? "pokerStakes"
                                 : giftClaim       ? "giftClaim"
                                 : kart            ? "kart"
+                                : kartOnline      ? "kartOnline"
                                 : tcg             ? "tcg"
                                 : tcgTutorialClaim ? "tcgTutorialClaim"
                                                   : "tcgOnline"]);
@@ -378,6 +388,7 @@ json::Value sendEdit(json::Value edit) {
                    : pokerStakes   ? "/v1/poker/stakes"
                    : giftClaim     ? "/v1/gifts/claim"
                    : kart          ? "/v1/kart"
+                   : kartOnline    ? "/v1/kart/online"
                    : tcg           ? "/v1/tcg"
                    : tcgTutorialClaim ? "/v1/tcg/tutorial/claim"
                    : tcgOnline     ? "/v1/tcg/online"
@@ -398,7 +409,7 @@ json::Value sendEdit(json::Value edit) {
     auto reply = net::perform(request);
     // Starting a cup replaces the account's unfinished cup. Repeating a
     // settlement or tutorial claim is safe because the server credits once.
-    if ((!kart && !tcgOnline && !reply.status) ||
+    if ((!kart && !kartOnline && !tcgOnline && !reply.status) ||
         ((kartFinish || tcgFinish || tcgOnlineSettle || tcgTutorialClaim) &&
          (!reply.status || reply.status == 502 || reply.status == 503 || reply.status == 504))) {
         reply = net::perform(request);
@@ -409,11 +420,11 @@ json::Value sendEdit(json::Value edit) {
             if (owner == currentOwner && token == bearer) token.clear();
         }
         {
-            std::lock_guard<std::mutex> lock(g_argMutex);
-            if (g_xuid != currentOwner || g_xblAuth.empty()) return {};
-            xblAuth = g_xblAuth;
+            auto login = activeLoftLogin();
+            if (login.accountId != currentOwner || login.authorization.empty()) return {};
+            providerAuth = std::move(login.authorization);
         }
-        bearer = refreshSessionToken(currentOwner, xblAuth, meta);
+        bearer = refreshSessionToken(currentOwner, providerAuth, meta);
         if (!bearer.empty()) {
             request.headers = {{"Authorization", "Bearer " + bearer},
                                {"Content-Type", "application/json"},
@@ -436,7 +447,7 @@ json::Value sendEdit(json::Value edit) {
     bool ownerStillMatches = false;
     {
         std::lock_guard<std::mutex> lock(g_presenceMutex);
-        if (!tcgOnline || edit["op"].str() == "settle") {
+        if ((!tcgOnline && !kartOnline) || edit["op"].str() == "settle") {
             nextPoll = 0;
             lastMetaCheckMs = 0;
             if (reply.ok() && owner == currentOwner) syncCache.reset();
@@ -446,7 +457,7 @@ json::Value sendEdit(json::Value edit) {
     }
     if (!ownerStillMatches) return {};
     if (!reply.ok()) {
-        if ((tcgOnline || pokerWallet || pokerStakes || giftClaim || kart) && reply.status > 0) {
+        if ((tcgOnline || kartOnline || pokerWallet || pokerStakes || giftClaim || kart) && reply.status > 0) {
             auto errObj = json::Value::object();
             errObj.set("xuid", currentOwner);
             errObj.set("httpStatus", reply.status);
@@ -465,14 +476,14 @@ json::Value sendEdit(json::Value edit) {
     return *state;
 }
 
-LoftPresenceReply fetchPresence(const std::string& xuid, const std::string& bearer, const std::string& xbox,
+LoftPresenceReply fetchPresence(const std::string& xuid, const std::string& bearer, const std::string& providerAuth,
                                 const LoftPresenceMeta& meta, const std::string& knownEtag,
                                 const std::string& knownStaticEtag, uint64_t generation) {
     net::Request request;
     request.method = "POST";
     request.url = std::string(PSBOX_LOFT_ECONOMY_ORIGIN) + (bearer.empty() ? "/v1/session" : "/v1/presence");
     const std::string plat = effectiveLoftPlatformHeader(meta);
-    request.headers = {{"Authorization", bearer.empty() ? xbox : "Bearer " + bearer},
+    request.headers = {{"Authorization", bearer.empty() ? providerAuth : "Bearer " + bearer},
                        {"Content-Type", "application/json"},
                        {"User-Agent", loftUserAgent(plat)},
                        {"X-PSBox-Platform", plat}};
@@ -497,19 +508,36 @@ LoftPresenceReply fetchPresence(const std::string& xuid, const std::string& bear
 
 }
 
+void setLoftGfnAccount(const std::string& subject, const std::string& accessToken) {
+    LoftLogin next;
+    if (trustedLoftGfnOrigin(PSBOX_LOFT_ECONOMY_ORIGIN, PSBOX_LOFT_CA_FILE, PSBOX_LOFT_CONNECT_ADDRESS) &&
+        !accessToken.empty() && accessToken.size() <= 32761 &&
+        accessToken.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-") ==
+            std::string::npos) {
+        next.accountId = loftGfnAccountId(subject);
+        if (!next.accountId.empty()) next.authorization = "NVIDIA " + accessToken;
+    }
+    std::lock_guard<std::mutex> lock(g_argMutex);
+    gfnLogin = std::move(next);
+}
+
+std::string activeLoftAccountId() {
+    std::lock_guard<std::mutex> lock(g_argMutex);
+    return g_xuid.empty() ? gfnLogin.accountId : g_xuid;
+}
+
 bool loftRtcAccountReady() {
     std::lock_guard<std::mutex> lock(g_presenceMutex);
     return !owner.empty() && !token.empty();
 }
 
 json::Value requestLoftRtc(const json::Value& payload) {
-    std::string xuid, xbox;
-    {
-        std::lock_guard<std::mutex> lock(g_argMutex);
-        xuid = g_xuid;
-        xbox = g_xblAuth;
-    }
-    if (xuid.empty() || xbox.empty() || !*PSBOX_LOFT_ECONOMY_ORIGIN) return {};
+    const auto [xuid, providerAuth] = activeLoftLogin();
+    const auto action = payload["action"].asString();
+    const bool needsXbox = action == "friends" || action == "join_friend" ||
+                           (action == "visit_preference" && payload["allow"].asBool());
+    if (needsXbox && xuid.rfind("gfn-", 0) == 0) return {};
+    if (xuid.empty() || providerAuth.empty() || !*PSBOX_LOFT_ECONOMY_ORIGIN) return {};
 
     std::string bearer;
     LoftPresenceMeta meta;
@@ -532,26 +560,21 @@ json::Value requestLoftRtc(const json::Value& payload) {
                            {"User-Agent", loftUserAgent(effectiveLoftPlatformHeader(meta))},
                            {"X-PSBox-Platform", effectiveLoftPlatformHeader(meta)},
                            {"X-PSBox-RTC-Metrics", "1"}};
-        const auto action = payload["action"].asString();
-        if (action == "friends" || action == "join_friend" ||
-            (action == "visit_preference" && payload["allow"].asBool())) {
-            request.headers.emplace_back("X-PSBox-Xbox-Authorization", xbox);
+        if (needsXbox) {
+            request.headers.emplace_back("X-PSBox-Xbox-Authorization", providerAuth);
         }
         return net::perform(request);
     };
-    if (bearer.empty()) bearer = refreshSessionToken(xuid, xbox, meta);
+    if (bearer.empty()) bearer = refreshSessionToken(xuid, providerAuth, meta);
     if (bearer.empty()) return {};
     auto response = send(bearer);
     if (response.status == 401) {
-        bearer = refreshSessionToken(xuid, xbox, meta);
+        bearer = refreshSessionToken(xuid, providerAuth, meta);
         if (bearer.empty()) return {};
         response = send(bearer);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(g_argMutex);
-        if (g_xuid != xuid) return {};
-    }
+    if (activeLoftAccountId() != xuid) return {};
     auto result = json::parse(response.body);
     if (response.ok() && result && result->isObject()) return std::move(*result);
     auto failure = json::Value::object();
@@ -582,12 +605,32 @@ void pollLoftPresence() {
         lastSentMeta = {};
         return;
     }
-    std::string activeXuid, xbox;
     {
         std::lock_guard<std::mutex> lock(g_argMutex);
         if (!g_autoplay.title.empty() && std::getenv("PSBOX_LOFT_AUTOTEST_ONLINE") == nullptr) return;
-        activeXuid = g_xuid;
-        xbox = g_xblAuth;
+    }
+    auto [activeXuid, providerAuth] = activeLoftLogin();
+    const bool gfn = activeXuid.rfind("gfn-", 0) == 0;
+    if (activeXuid.empty() || providerAuth.empty()) {
+        if (pending.joinable()) discardPending = true;
+        if (pending.joinable() && replyReady.load(std::memory_order_acquire)) {
+            pending.join();
+            pendingReply = {};
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_presenceMutex);
+            owner.clear();
+            token.clear();
+            syncCache.reset();
+            configured = false;
+            nextPoll = 0;
+            lastMetaCheckMs = 0;
+            consecutiveFailures = 0;
+            hasLastMeta = false;
+            lastSentMeta = {};
+        }
+        if (g_ui) g_ui->setOnlineLoftEnabled(false);
+        return;
     }
 
     bool shouldInitUi = false;
@@ -611,7 +654,15 @@ void pollLoftPresence() {
     }
     if (shouldInitUi && g_ui) {
         g_ui->setLoftPresenceNudge(nudgeLoftPresencePoll);
-        g_ui->setOnlineLoftSnapshot({});
+        // Older Loft servers only support Xbox. Keep the local profile usable
+        // until we receive a valid snapshot for the signed-in NVIDIA account.
+        if (!gfn) g_ui->setOnlineLoftSnapshot({});
+    }
+    // A first login may complete while the user is playing offline. Defer
+    // binding the online wallet until they leave that local room.
+    if (gfn && g_ui && (g_ui->screen() == ui::Screen::Loft || g_ui->isLoftTvActive())) {
+        std::lock_guard<std::mutex> lock(g_presenceMutex);
+        if (syncCache.snapshot.isNull() && token.empty()) return;
     }
 
     if (pending.joinable()) {
@@ -637,7 +688,7 @@ void pollLoftPresence() {
                         const uint64_t backoffMs = std::min<uint64_t>(120000ULL, 20000ULL << (consecutiveFailures - 1));
                         nextPoll = platform::nowMs() + backoffMs;
                     }
-                    wipeToWaiting = owner.empty() || xbox.empty();
+                    wipeToWaiting = owner.empty() || providerAuth.empty();
                 } else {
                     if (token.empty() || token == response.sentBearer) {
                         token = std::move(response.token);
@@ -682,9 +733,12 @@ void pollLoftPresence() {
         }
         lastMetaCheckMs = now;
     }
-    const LoftPresenceMeta currentMeta = collectPresenceMeta();
+    LoftPresenceMeta currentMeta = collectPresenceMeta();
+    if (gfn && g_ui) currentMeta.psboxDisplayName = loftTrimCollapsed(g_ui->effectiveLoftDisplayName(), 64);
     std::string launchXuid, launchBearer, launchEtag, launchStaticEtag;
     uint64_t launchGen = 0;
+    LoftPresenceMeta prevSentMeta;
+    bool prevHasLastMeta = false;
     {
         std::lock_guard<std::mutex> lock(g_presenceMutex);
         if (hasLastMeta && currentMeta != lastSentMeta) {
@@ -693,25 +747,32 @@ void pollLoftPresence() {
         if (now < nextPoll) return;
         const uint64_t intervalMs = (currentMeta.screen == "loft") ? 20000ULL : 60000ULL;
         nextPoll = now + intervalMs;
-        if (owner.empty() || (token.empty() && xbox.empty())) return;
+        if (owner.empty() || (token.empty() && providerAuth.empty())) return;
         launchXuid = owner;
         launchBearer = token;
         launchEtag = syncCache.etag;
         launchStaticEtag = syncCache.staticEtag;
         launchGen = syncCache.generation;
+        prevHasLastMeta = hasLastMeta;
+        prevSentMeta = lastSentMeta;
         hasLastMeta = true;
         lastSentMeta = currentMeta;
     }
 
     discardPending = false;
     replyReady.store(false);
-    platform::startThread(pending, [xuid = std::move(launchXuid), bearer = std::move(launchBearer),
-                                    xbox = std::move(xbox), meta = currentMeta,
-                                    etag = std::move(launchEtag), staticEtag = std::move(launchStaticEtag),
-                                    gen = launchGen] {
-        pendingReply = fetchPresence(xuid, bearer, xbox, meta, etag, staticEtag, gen);
-        replyReady.store(true, std::memory_order_release);
-    });
+    if (!platform::startThread(pending, [xuid = std::move(launchXuid), bearer = std::move(launchBearer),
+                                         providerAuth = std::move(providerAuth), meta = currentMeta,
+                                         etag = std::move(launchEtag), staticEtag = std::move(launchStaticEtag),
+                                         gen = launchGen] {
+            pendingReply = fetchPresence(xuid, bearer, providerAuth, meta, etag, staticEtag, gen);
+            replyReady.store(true, std::memory_order_release);
+        }, 512u << 10)) {
+        XC_LOGW("loft presence: failed to start poll thread");
+        std::lock_guard<std::mutex> lock(g_presenceMutex);
+        hasLastMeta = prevHasLastMeta;
+        lastSentMeta = prevSentMeta;
+    }
 }
 
 void nudgeLoftPresencePoll() {

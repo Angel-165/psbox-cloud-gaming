@@ -5,11 +5,16 @@
 
 #include "app/autoplay.h"
 #include "app/crash_guard.h"
+#include "app/loft_presence.h"
 #include "app/shell.h"
 #include "app/stream_player.h"
 #include "app/updater.h"
 #include "app/web_server.h"
+#include "auth/gfn_auth.h"
 #include "display/display.h"
+#include "gfn/gfn_client.h"
+#include "gfn/gfn_session.h"
+#include "stream/stream_transport.h"
 #include "input/controller.h"
 #include "input/gyro.h"
 #include "media/audio_out.h"
@@ -45,6 +50,8 @@
 #include <vector>
 
 namespace xc::app {
+
+void publishCurrentCatalog();
 
 namespace {
 
@@ -116,12 +123,15 @@ struct LowLatencyNetGuard {
 };
 }  // namespace
 
-std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& cloudQuery, bool& restart,
-                       const std::string& account, int limit, bool knownNewSession) {
-    crash::setStage(gssv.isHome() ? "streaming own Xbox" : ("streaming " + g_stageTitle).c_str());
+std::string playStreamCore(stream::IStreamSignaling& signaling, xcloud::GssvClient* gssv,
+                           const auth::CloudTimeQuery& cloudQuery, bool& restart,
+                           const std::string& account, int limit, bool knownNewSession,
+                           const std::string& regionLabel, const std::string& gfnTierLabel) {
+    const bool isGfn = signaling.provider() == provider::ProviderKind::GeForceNow;
+    crash::setStage(signaling.isHome() ? "streaming own Xbox" : ("streaming " + g_stageTitle).c_str());
     g_gameClosedOnServer = false;
     media::LoftMusicStreamGuard loftMusicGuard;
-    app::StreamPlayer player(gssv);
+    app::StreamPlayer player(signaling);
     if (g_autoplay.dump) player.dumpVideo(platform::dataDir() + "/stream.aus", g_autoplay.seconds + 15);
     player.setDecodeThreads(g_autoplay.decodeThreads);
     player.setSimulatedLoss(g_autoplay.videoLoss);
@@ -161,6 +171,22 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
 
         int cap = g_autoplay.bitrateMbps > 0 ? g_autoplay.bitrateMbps : g_settings.maxBitrateMbps;
         player.setMaxBitrate(cap);
+        if (!isGfn) {
+            std::string chosenRes = g_autoplay.resolution;
+            if (chosenRes.empty()) {
+                chosenRes = hasCustom ? (prof.resolution == 1 ? "720p"
+                                       : prof.resolution == 3 ? "1080p-8m"
+                                       : prof.resolution == 4 ? "1080p-hq"
+                                       : prof.resolution == 2 ? "best"
+                                                              : "1080p")
+                                      : g_settings.resolution;
+            }
+            if (chosenRes == "1080p-8m" && cap <= 0) {
+                player.setSdpVideoBitrateKbps(8000);
+            } else {
+                player.setSdpVideoBitrateKbps(0);
+            }
+        }
         media::audioSetVolume(g_settings.gameVolume / 100.0f);
         XC_LOGI("stream: bitrate cap %s, game volume %d%%",
                 (cap == -1 || cap >= 100) ? "unlimited" : cap ? (std::to_string(cap) + " Mbps").c_str() : "automatic",
@@ -177,19 +203,21 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
     int64_t initialElapsed = -1;
     uint64_t clockStarted = platform::nowMs();
     std::string sessionKey;
-    if (!gssv.isHome()) {
-        const auto& path = gssv.activeSessionPath();
-        if (!path.empty() && !account.empty()) {
+    if (!signaling.isHome()) {
+        const std::string path = gssv ? gssv->activeSessionPath() : signaling.activeSessionId();
+        const std::string clockAccount = (isGfn && account.empty()) ? std::string("gfn") : account;
+        if (!path.empty() && !clockAccount.empty()) {
             // Only retain the derived key used to recognize a resumed session.
-            const std::string material = account + '\0' + g_stageTitle + '\0' + path;
+            const std::string material = clockAccount + '\0' + g_stageTitle + '\0' + path;
             sessionKey = sha256Hex(material);
         }
         std::lock_guard<std::mutex> lock(g_settingsMutex);
-        initialElapsed = g_settings.sessionClock.open(sessionKey, limit, auth::unixNow(), knownNewSession && limit <= 0);
+        initialElapsed = g_settings.sessionClock.open(sessionKey, limit, auth::unixNow(),
+                                                       isGfn || (knownNewSession && limit <= 0));
         limit = g_settings.sessionClock.limit;
         g_settings.save(settingsPath());
     }
-    bool waitingForTitle = knownNewSession && limit > 0 && initialElapsed < 0 && !sessionKey.empty();
+    bool waitingForTitle = !isGfn && knownNewSession && limit > 0 && initialElapsed < 0 && !sessionKey.empty();
     std::string err;
     if (!player.start(err)) return "ERROR: " + ui::trf(ui::Str::StreamFailed, err);
     struct StreamingDisplayGuard {
@@ -252,7 +280,7 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
     // 10 minutes from a thread of its own (the loop never waits on it).
     ui::CloudTimeClock cloud;
     const bool cloudTest = g_autoplay.cloudLeft >= 0;
-    if (!gssv.isHome()) cloud.start(cloudTest ? g_autoplay.cloudLeft : s_playtimeRemainingSeconds, started);
+    if (!signaling.isHome() && !isGfn) cloud.start(cloudTest ? g_autoplay.cloudLeft : s_playtimeRemainingSeconds, started);
     if (cloud.limited()) XC_LOGI("cloud time: %s left at the start", ui::formatCloudTime(cloud.left(started)).c_str());
     struct CloudAsk {
         platform::Thread thread;
@@ -285,6 +313,7 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
         }
     };
     bool snapshot1 = false, snapshot2 = false, snapshot3 = false, snapshot4 = false;
+    bool enter1Down = false, enter1Up = false, enter2Down = false, enter2Up = false;
     uint64_t nextPeriodicShot = 150000;
     int periodicShotIdx = 5;
     bool autoplayDone = false;
@@ -315,21 +344,24 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
         std::lock_guard<std::mutex> lock(g_settingsMutex);
         prevPlaytime = g_settings.playtimeForGame(g_stageProduct, g_stageTitle);
     }
-    bool probeDone = !g_probing;
+    bool probeDone = !g_probing || isGfn;
     auto recordProbe = [&] {
         probeDone = true;
-        if (tallest <= 0) return;
+        if (tallest <= 0 || isGfn) return;
         std::lock_guard<std::mutex> lock(g_settingsMutex);
-        (gssv.isHome() ? g_settings.maxHeightHome : g_settings.maxHeightCloud) = tallest;
-        (gssv.isHome() ? g_settings.probedHome : g_settings.probedCloud) = auth::unixNow();
+        (signaling.isHome() ? g_settings.maxHeightHome : g_settings.maxHeightCloud) = tallest;
+        (signaling.isHome() ? g_settings.probedHome : g_settings.probedCloud) = auth::unixNow();
         g_settings.save(settingsPath());
         g_ui->setAllow1440(allow1440Locked());
-        XC_LOGI("resolution probe (%s): %dp at most", gssv.isHome() ? "own Xbox" : "cloud", tallest);
+        XC_LOGI("resolution probe (%s): %dp at most", signaling.isHome() ? "own Xbox" : "cloud", tallest);
     };
+    bool gfnWarned5Min = false, gfnWarned1Min = false;
     app::StreamPlayer::Stats last{};
     std::vector<int> fpsHistoryRing;
     fpsHistoryRing.reserve(60);
     uint64_t nextSnapCheck = 0, nextRequestCheck = 0;
+    const uint64_t diagIntervalMs = !g_autoplay.title.empty() ? 60000u : 300000u;
+    uint64_t nextDiagAt = diagIntervalMs;
     // A watch on this loop (issue #317: a PS4 stream froze for good with no
     // line logged, the "no video" check never firing): past 5 s without a
     // pass, which step it is stuck in goes into the log, once a stall.
@@ -408,6 +440,13 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
             }
         }
         uint64_t elapsed = platform::nowMs() - started;
+        if (elapsed >= nextDiagAt) {
+            nextDiagAt = elapsed + diagIntervalMs;
+            if (std::string res = platform::diagnostics(); !res.empty()) {
+                XC_LOGI("resources during stream (%llu min): %s",
+                        static_cast<unsigned long long>(elapsed / 60000), res.c_str());
+            }
+        }
         if (g_autoplay.abCycleSec > 0 && started + elapsed >= abNext) {
             abIndex = (abIndex + 1) % static_cast<int>(std::size(kAb));
             const AbCondition& c = kAb[abIndex];
@@ -477,6 +516,19 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
                 if (moving && elapsed % 10000 >= 4000 && elapsed % 10000 < 4200) press = true;
             }
             if (press != g_syntheticA.exchange(press)) XC_LOGI("autoplay: A %s", press ? "down" : "up");
+            if (isGfn && !g_autoplay.idle) {
+                auto sendReturn = [&](bool down, const char* tag) {
+                    input::KbmInput k;
+                    k.keyboard = true;
+                    k.keys.push_back({0x0D, down});
+                    player.sendKbm(k);
+                    XC_LOGI("autoplay: gfn Return %s (%s)", down ? "down" : "up", tag);
+                };
+                if (!enter1Down && elapsed >= 16000) { enter1Down = true; sendReturn(true, "1"); }
+                else if (!enter1Up && elapsed >= 16150) { enter1Up = true; sendReturn(false, "1"); }
+                if (!enter2Down && elapsed >= 32000) { enter2Down = true; sendReturn(true, "2"); }
+                else if (!enter2Up && elapsed >= 32150) { enter2Up = true; sendReturn(false, "2"); }
+            }
             if (g_autoplay.bench) {
                 // The same slow camera turn in every measured window (the
                 // right stick only: the player stays put), so the picture
@@ -660,7 +712,7 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
             }
             {
                 ui::StreamInfo info;
-                info.region = ui::prettyRegion(gssv.region().name);
+                info.region = gssv ? ui::prettyRegion(gssv->region().name) : ui::prettyRegion(regionLabel);
                 info.rttMs = st.rttMs;
                 info.fps = dt > 0.05
                                ? std::max(0.0, static_cast<double>(st.decodedFrames - last.decodedFrames -
@@ -778,6 +830,20 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
                 g_streamTelemetry = tel;
                 ++g_infoSeq;
             }
+            if (isGfn && limit > 0) {
+                int64_t leftSec = -1;
+                {
+                    std::lock_guard<std::mutex> lock(g_infoMutex);
+                    leftSec = g_streamInfo.sessionLeft;
+                }
+                if (!gfnWarned5Min && leftSec > 60 && leftSec <= 300) {
+                    gfnWarned5Min = true;
+                    platform::notify(ui::trf(ui::Str::GfnSessionLimitWarning, gfnTierLabel, ui::formatCloudTime(leftSec)));
+                } else if (!gfnWarned1Min && leftSec > 0 && leftSec <= 60) {
+                    gfnWarned1Min = true;
+                    platform::notify(ui::trf(ui::Str::GfnSessionLimitWarning, gfnTierLabel, ui::formatCloudTime(leftSec)));
+                }
+            }
             last = st;
         }
         beat("sleep");
@@ -805,39 +871,46 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
         media::setAudioHapticsLevel(g_settings.audioHaptics);
     }
     if (session.seconds >= 5 && (!g_stageTitle.empty() || !g_stageProduct.empty())) {
-        std::lock_guard<std::mutex> lock(g_settingsMutex);
-        uint64_t newTotal = prevPlaytime + session.seconds;
-        if (!g_stageTitle.empty()) g_settings.titlePlaytime[g_stageTitle] = newTotal;
-        if (!g_stageProduct.empty()) g_settings.titlePlaytime[g_stageProduct] = newTotal;
-        g_settings.save(settingsPath());
-        if (g_ui) g_ui->setSettings(ui::choiceFromSettings(g_settings));
-        XC_LOGI("playtime: updated for %s (%s) to %llu seconds (%s)", g_stageTitle.c_str(),
-                g_stageProduct.c_str(), static_cast<unsigned long long>(newTotal),
-                ui::formatPlaytime(newTotal).c_str());
-
-        std::shared_ptr<app::Library> lib;
+        std::map<std::string, uint64_t> playtimeSnapshot;
         {
-            std::lock_guard<std::mutex> lockLib(s_libraryMutex);
-            lib = s_library;
+            std::lock_guard<std::mutex> lock(g_settingsMutex);
+            uint64_t newTotal = prevPlaytime + session.seconds;
+            if (!isGfn && !g_stageTitle.empty()) g_settings.titlePlaytime[g_stageTitle] = newTotal;
+            if (!g_stageProduct.empty()) g_settings.titlePlaytime[g_stageProduct] = newTotal;
+            g_settings.save(settingsPath());
+            if (g_ui) g_ui->setSettings(ui::choiceFromSettings(g_settings));
+            playtimeSnapshot = g_settings.titlePlaytime;
+            XC_LOGI("playtime: updated for %s (%s) to %llu seconds (%s)", g_stageTitle.c_str(),
+                    g_stageProduct.c_str(), static_cast<unsigned long long>(newTotal),
+                    ui::formatPlaytime(newTotal).c_str());
         }
-        if (lib) {
-            if (!g_stageProduct.empty()) lib->recordRecent(g_stageProduct);
-            else if (!g_stageTitle.empty()) lib->recordRecent(g_stageTitle);
-            lib->setPlaytime(g_settings.titlePlaytime);
-            g_ui->setRows(lib->rows());
-            g_ui->setOwned(lib->owned(), lib->purchasable(), lib->ownedKnown());
+
+        if (isGfn) {
+            recordGfnSessionPlayed(!g_stageProduct.empty() ? g_stageProduct : g_stageTitle, playtimeSnapshot);
+        } else {
+            std::shared_ptr<app::Library> lib;
+            {
+                std::lock_guard<std::mutex> lockLib(s_libraryMutex);
+                lib = s_library;
+            }
+            if (lib) {
+                if (!g_stageProduct.empty()) lib->recordRecent(g_stageProduct);
+                else if (!g_stageTitle.empty()) lib->recordRecent(g_stageTitle);
+                lib->setPlaytime(playtimeSnapshot);
+                publishCurrentCatalog();
+            }
         }
     }
-    if (bestRtt > 0) {
+    if (bestRtt > 0 && gssv) {
         // Remembered per region: Settings shows it, the region fallback uses it.
         std::map<std::string, int> rtt;
         {
             std::lock_guard<std::mutex> lock(g_settingsMutex);
-            g_settings.regionRtt[gssv.region().name] = bestRtt;
+            g_settings.regionRtt[gssv->region().name] = bestRtt;
             g_settings.save(settingsPath());
             rtt = g_settings.regionRtt;
         }
-        XC_LOGI("region %s: %d ms round trip", gssv.region().name.c_str(), bestRtt);
+        XC_LOGI("region %s: %d ms round trip", gssv->region().name.c_str(), bestRtt);
         g_ui->setRegionLatency(rtt);
     }
     const auto& st = finalStats;
@@ -900,7 +973,7 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
     const auto cause = player.endCause();
     const bool retryableEnd = cause == stream::SessionEndCause::ConnectionLost ||
                               cause == stream::SessionEndCause::StreamingTimeExpired;
-    if (!gssv.isHome() && !g_cancel && !g_quit && !autoplayDone &&
+    if (!signaling.isHome() && !isGfn && !g_cancel && !g_quit && !autoplayDone &&
         canRequeueSession(retryableEnd, st.decodedFrames > 0, s_playtimeRemainingSeconds)) {
         std::lock_guard<std::mutex> lock(g_settingsMutex);
         const auto key = gameProfileKey(g_stageProduct, g_stageTitle);
@@ -917,14 +990,22 @@ std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& clo
         if (quotaKnown) accountTimeExhausted = !quota.unlimited && quota.accountRemaining == 0;
         restart = quotaKnown && (quota.unlimited || quota.accountRemaining > 0);
     }
-    if (endedFreeSession(cause == stream::SessionEndCause::StreamingTimeExpired, !gssv.isHome(),
-                         st.decodedFrames > 0, limit, g_ui->isFreeAccount(), accountTimeExhausted))
+    if (!isGfn && endedFreeSession(cause == stream::SessionEndCause::StreamingTimeExpired, !signaling.isHome(),
+                                   st.decodedFrames > 0, limit, g_ui->isFreeAccount(), accountTimeExhausted))
         return "Free session time limit reached";
+    if (isGfn && cause == stream::SessionEndCause::StreamingTimeExpired && st.decodedFrames > 0)
+        return "GeForce NOW session time limit reached";
     if (!normalEnd) {
         g_gameClosedOnServer = reason.rfind("the game closed on the server", 0) == 0;
         return "ERROR: " + ui::trf(ui::Str::StreamFailed, reason);
     }
     return "Stream ended (" + reason + "), " + std::to_string(st.decodedFrames) + " frames shown";
+}
+
+std::string playStream(xcloud::GssvClient& gssv, const auth::CloudTimeQuery& cloudQuery, bool& restart,
+                       const std::string& account, int limit, bool knownNewSession) {
+    return playStreamCore(gssv, &gssv, cloudQuery, restart, account, limit, knownNewSession,
+                          gssv.region().name, {});
 }
 
 // Queue -> /connect -> Provisioned -> stream. Returns a status line; sets
@@ -957,7 +1038,11 @@ static std::string playOnce(auth::AuthManager& am, xcloud::GssvClient& gssv, con
         if (!g_autoplay.resolution.empty()) {
             res = g_autoplay.resolution;
         } else if (hasCustom) {
-            res = prof.resolution == 1 ? "720p" : prof.resolution == 2 ? "best" : "1080p";
+            res = prof.resolution == 1 ? "720p"
+                : prof.resolution == 3 ? "1080p-8m"
+                : prof.resolution == 4 ? "1080p-hq"
+                : prof.resolution == 2 ? "best"
+                                       : "1080p";
         } else {
             res = g_settings.resolution;
         }
@@ -979,17 +1064,24 @@ static std::string playOnce(auth::AuthManager& am, xcloud::GssvClient& gssv, con
         if (!g_autoplay.resolution.empty())
             tier = res == "720p"       ? xcloud::Resolution::P720
                    : res == "1440p"    ? xcloud::Resolution::P1440
+                   : res == "1080p-8m" ? xcloud::Resolution::P1080
                    : res == "1080p-hq" ? xcloud::Resolution::P1080HQ
                    : isBest            ? (allow1440Locked() ? xcloud::Resolution::P1440 : xcloud::Resolution::P1080HQ)
-                                       : xcloud::Resolution::P1080HQ;
+                                       : xcloud::Resolution::P1080;
         else if (res == "720p")
             tier = xcloud::Resolution::P720;
+        else if (res == "1080p-8m")
+            tier = xcloud::Resolution::P1080;
+        else if (res == "1080p-hq")
+            tier = xcloud::Resolution::P1080HQ;
         else if (home)
             tier = media::HwDecoder::supportsQhd() ? xcloud::Resolution::P1440 : xcloud::Resolution::P1080HQ;
         else if (res == "1440p" || (isBest && allow1440Locked()))
             tier = xcloud::Resolution::P1440;
-        else
+        else if (res == "best")
             tier = xcloud::Resolution::P1080HQ;
+        else
+            tier = xcloud::Resolution::P1080;
         {
             int physW = 0, physH = 0;
             display::physicalSize(physW, physH);
@@ -1206,5 +1298,156 @@ std::string play(auth::AuthManager& am, xcloud::GssvClient& gssv, const ui::Game
 
 // The name of the game being played (the stream screen's dialogs show it).
 std::string stageGameName() { return g_stageGameName; }
+
+std::string playGfn(auth::GfnAuthManager& gfnAm, const ui::GameTile& game, bool& failed) {
+    failed = false;
+    std::string err;
+    g_stageTitle = game.titleId;
+    g_stageGameName = game.name;
+    g_stageProduct = game.productId;
+    g_stageXboxTitleId.clear();
+    g_stageTileUrl = game.tileUrl;
+    crash::setStage(("starting gfn " + game.titleId).c_str());
+
+    if (!gfnAm.ensureFresh(err)) {
+        failed = true;
+        if (gfnAm.lastAuthRejected()) {
+            updateAccountStatus([](AccountStatusSnapshot& s) { s.gfnNeedsReauth = true; });
+            return "ERROR: " + std::string(ui::tr(ui::Str::GfnAuthExpired));
+        }
+        return "ERROR: " + ui::trf(ui::Str::StreamFailed, err);
+    }
+
+    std::string res = "1080p", gfnRegion;
+    int fpsLim = 60, bitrateMbps = 0;
+    bool alertOn = false;
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        bool hasCustom = false;
+        GameProfile prof = g_settings.profileForGame(game.productId, game.titleId, &hasCustom);
+        res = hasCustom ? (prof.resolution == 1 ? "720p" : prof.resolution == 2 ? "1440p" : "1080p")
+                        : g_settings.resolution;
+        if (!g_autoplay.resolution.empty()) res = g_autoplay.resolution;
+        fpsLim = hasCustom ? prof.fpsLimit : g_settings.fpsLimit;
+        bitrateMbps = g_autoplay.bitrateMbps > 0 ? g_autoplay.bitrateMbps : g_settings.maxBitrateMbps;
+        gfnRegion = g_settings.gfnRegion;
+        alertOn = g_settings.queueReadyAlert;
+    }
+
+    const auto policy = provider::policyForTier(gfnAm.profile().tier);
+    int w = 1920, h = 1080;
+    if (res == "720p") {
+        w = 1280;
+        h = 720;
+    } else if (res == "1440p" && policy.maxWidth >= 2560) {
+        w = 2560;
+        h = 1440;
+    }
+    w = std::min(w, policy.maxWidth);
+    h = std::min(h, policy.maxHeight);
+    int fps = (fpsLim > 0) ? std::clamp(fpsLim, 30, policy.maxFps) : std::min(60, policy.maxFps);
+
+    gfn::GfnSessionClient gfnSession(gfnAm.profile(), gfnAm.endpoints(), gfnRegion);
+    gfnSession.setResolution(w, h, fps);
+    gfnSession.setMaxBitrate(gfnMaxBitrateBps(bitrateMbps, display::caps().defaultMaxBitrate));
+    gfnSession.setAccountLinked(gfnAccountLinked(game));
+
+    if (g_cancel || g_quit) return "cancelled";
+
+    auto renew = [&](bool force) {
+        std::string renewErr;
+        if (!gfnAm.ensureFresh(renewErr, force)) {
+            XC_LOGW("gfn: token refresh failed: %s", renewErr.c_str());
+            return false;
+        }
+        const auto& profile = gfnAm.profile();
+        gfnSession.updateCredentials(profile);
+        setLoftGfnAccount(profile.userId, profile.accessToken);
+        return true;
+    };
+    bool started = gfnSession.startSession(game.titleId, err, game.name);
+    if (!started && gfnSession.lastStatus() == 401 && !g_cancel) {
+        XC_LOGW("gfn: session start 401, refreshing token once");
+        if (renew(true)) started = gfnSession.startSession(game.titleId, err, game.name);
+    }
+    if (!started) {
+        failed = true;
+        return "ERROR: " + ui::trf(ui::Str::StreamFailed, err);
+    }
+
+    bool wasQueued = false;
+    int pollErrors = 0;
+    uint64_t nextRefreshCheck = platform::nowMs() + 60000;
+    std::string result = "cancelled";
+    while (!g_cancel && !g_quit) {
+        // A free-tier queue can outlast the login. Refresh in place without
+        // creating a second session or forfeiting the player's position.
+        if (platform::nowMs() >= nextRefreshCheck) {
+            renew(false);
+            nextRefreshCheck = platform::nowMs() + 60000;
+        }
+        bool polled = gfnSession.pollSessionStatus(err);
+        if (!polled && gfnSession.lastStatus() == 401 && !pollErrors && !g_cancel && !g_quit && renew(true))
+            polled = gfnSession.pollSessionStatus(err);
+        if (!polled) {
+            if (++pollErrors < 3) {
+                XC_LOGW("gfn: poll error (%s), retrying", err.c_str());
+                const uint64_t retryAt = platform::nowMs() + 2000u;
+                while (!g_cancel && !g_quit && platform::nowMs() < retryAt) platform::sleepMs(100);
+                continue;
+            }
+            failed = true;
+            result = "ERROR: " + ui::trf(ui::Str::StreamFailed, err);
+            break;
+        }
+        pollErrors = 0;
+        if (gfnSession.isFailed()) {
+            failed = true;
+            const std::string& msg = gfnSession.errorMessage();
+            result = "ERROR: " + ui::trf(ui::Str::StreamFailed, msg.empty() ? std::string("GFN session failed") : msg);
+            break;
+        }
+        if (gfnSession.isReady()) {
+            if (alertOn && wasQueued) {
+                playQueueReadyAlert(true);
+            }
+            g_ui->setLaunchStatus(ui::tr(ui::Str::StartingStream));
+            bool dummyRestart = false;
+            const std::string tierLabel =
+                gfnAm.profile().tier == provider::GfnTier::Ultimate ? "Ultimate"
+                : gfnAm.profile().tier == provider::GfnTier::Priority ? "Priority"
+                                                                      : "Free";
+            const int limitSec = game.sessionLimitSeconds > 0 ? game.sessionLimitSeconds : gfnAm.profile().maxSessionSeconds;
+            const std::string reg = gfnRegion.empty() ? gfnAm.profile().vpcId : gfnRegion;
+            const std::string acctKey = gfnAm.profile().userId.empty() ? std::string("gfn") : gfnAm.profile().userId;
+            result = playStreamCore(gfnSession, nullptr, {}, dummyRestart, acctKey,
+                                    limitSec, true, reg, tierLabel);
+            failed = result.rfind("ERROR", 0) == 0;
+            break;
+        }
+        const int pos = gfnSession.queuePosition();
+        const int eta = gfnSession.queueEtaSeconds();
+        if (pos > 0) {
+            wasQueued = true;
+            if (eta > 0) {
+                g_ui->setLaunchQueueStatus(ui::trf(ui::Str::GfnQueueStatus, std::to_string(pos), formatWait(eta)));
+            } else {
+                g_ui->setLaunchQueueStatus(ui::trf(ui::Str::GfnQueueWaiting, std::to_string(pos)));
+            }
+        }
+        // Polite queue polling cadence (2s provisioning, 3s queued, 5s deep queue)
+        // in 100 ms cancel-responsive slices.
+        const uint64_t pollDelayMs = (pos > 20) ? 5000u : (pos > 0 ? 3000u : 2000u);
+        const uint64_t nextPollAt = platform::nowMs() + pollDelayMs;
+        while (!g_cancel && !g_quit && platform::nowMs() < nextPollAt) platform::sleepMs(100);
+    }
+
+    if (g_cancel && failed) {
+        result = "cancelled";
+        failed = false;
+    }
+    gfnSession.stopSession();
+    return result;
+}
 
 }  // namespace xc::app

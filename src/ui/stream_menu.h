@@ -118,6 +118,8 @@ public:
               bool allow1440 = true, bool hasCustomProfile = false, int triggerStrength = 2, int deadzone = 15,
               bool circleConfirms = false, float micLevel = 0.0f, bool micMuted = false, int padSpeakerVolume = 100);
     void setLoftGuest(bool guest) { loftGuest_ = guest; }
+    void setGfnStream(bool gfn) { gfnStream_ = gfn; }
+    bool isGfnStream() const { return gfnStream_; }
     void close() { open_ = false; statsCustomizing_ = false; touchpadCustomizing_ = false; gyroDialog_.close(); stickDialog_.close(); triggerDialog_.close(); touchActive_ = false; touchDragging_ = false; }
     bool isOpen() const { return open_; }
     MenuAction handle(const NavInput& in);
@@ -402,6 +404,7 @@ private:
     bool resolutionAsked_ = false;
     bool circleConfirms_ = false;
     bool homeConsole_ = false, allow1440_ = true;
+    bool gfnStream_ = false;
     bool hasCustomProfile_ = false;
     int triggerStrength_ = 2;
     int triggerHz_ = 1;

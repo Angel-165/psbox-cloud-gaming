@@ -148,6 +148,11 @@ struct TcgVisualEvent {
 
 enum class TurnStage { Main, Combat, Final };
 
+enum class TcgLocalMode : uint8_t {
+    SoloAi = 0,
+    LocalVersus = 1
+};
+
 class TcgEngine {
 public:
     TcgEngine() = default;
@@ -167,6 +172,13 @@ public:
                       const std::string& p1Name,
                       uint32_t seed);
 
+    bool startLocalVersusDuel(const TcgCatalog& catalog,
+                              const TcgDeck& p0Deck,
+                              const TcgDeck& p1Deck,
+                              const std::string& p0Name,
+                              const std::string& p1Name,
+                              uint32_t seed = 0x54434756u);
+
     bool startFogOfWarPvpDuel(const TcgCatalog& catalog,
                               int localSeat,
                               const std::vector<TcgCardVariantKey>& localInitialHand,
@@ -178,6 +190,9 @@ public:
                               const std::string& p1Name);
 
     bool isPvpDuel() const { return pvpMode_; }
+    TcgLocalMode localMode() const { return localMode_; }
+    bool isLocalVersus() const { return localMode_ == TcgLocalMode::LocalVersus; }
+    bool isProjected() const { return projected_; }
     bool isActive() const { return active_; }
     bool isGameOver() const { return gameOver_; }
     int winner() const { return winner_; } // -1 none, 0 p0/human, 1 p1/AI
@@ -262,6 +277,8 @@ public:
     bool injectCardToHandForTest(int playerIdx, const std::string& cardId, bool foil = false, bool fullArt = false);
     void conjureFreeEnergy(int playerIdx, TcgElement elem, int count);
 
+    friend struct TcgRoom;
+
 private:
     uint32_t nextRng();
     void shuffleDeck(std::vector<TcgCardInstance>& deck);
@@ -300,6 +317,8 @@ private:
 
     bool active_ = false;
     bool pvpMode_ = false;
+    bool projected_ = false;
+    TcgLocalMode localMode_ = TcgLocalMode::SoloAi;
     bool gameOver_ = false;
     int winner_ = -1;
     std::array<bool, 2> mulliganUsed_{false, false};

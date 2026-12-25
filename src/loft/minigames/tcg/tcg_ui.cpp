@@ -5,6 +5,7 @@
 #include "ui/input_mode.h"
 #include "ui/pad_glyphs.h"
 #include "loft/minigames/tcg/tcg_ui.h"
+#include "loft/minigames/tcg/tcg_room.h"
 
 #include <algorithm>
 #include <array>
@@ -3683,6 +3684,12 @@ void TcgUi::pollOnlineLobbyOrDuel(float dtSeconds) {
 
     // 2. Active PvP DuelArena + Post-Match Rematch polling
     if (screen_ == TcgScreen::DuelArena && engine_.isPvpDuel() && engine_.isActive()) {
+        if (engine_.isLocalVersus()) {
+            if (!engine_.isGameOver()) {
+                localRoomTurnRemaining_ = std::max(0.0f, localRoomTurnRemaining_ - dtSeconds);
+            }
+            return;
+        }
         if (!engine_.isGameOver()) {
             onlineClockHud_.turnRemainingSec = std::max(0.0f, onlineClockHud_.turnRemainingSec - dtSeconds);
         } else {
@@ -3715,6 +3722,15 @@ void TcgUi::pollOnlineLobbyOrDuel(float dtSeconds) {
                     handleOnlineMatchReply(reply);
                 });
             }
+        }
+    }
+    // 3. Broadcast active Solo vs AI duel state so up to 9 Loft peers can spectate (strict Fog-of-War!)
+    if (screen_ == TcgScreen::DuelArena && engine_.isActive() && !engine_.isPvpDuel() &&
+        tutorialLesson_ < 0 && onPublishSoloState) {
+        soloBroadcastAccum_ += dtSeconds;
+        if (soloBroadcastAccum_ >= 0.45f) {
+            soloBroadcastAccum_ = 0.0f;
+            onPublishSoloState(TcgRoom::project(engine_, ++soloBroadcastSeq_, 0));
         }
     }
 }
@@ -3856,6 +3872,107 @@ void TcgUi::openAlbumForDeckPicker() {
     showNotice(tcgText("Selecione cartas possuídas para adicionar ao Deck Ativo!"), 2.8f);
 }
 
+void TcgUi::openLocalRoomLobby() {
+    if (quickAlbumOnly_) return;
+    TcgCatalog::shared().ensureStarterDeckGranted(profile_);
+    if (!profile_.decks.empty()) {
+        localLobbyDeckIdx_ = std::clamp(profile_.activeDeckIdx, 0, static_cast<int>(profile_.decks.size()) - 1);
+    }
+    localLobbyFocus_ = 0;
+    screen_ = TcgScreen::LocalRoomLobby;
+    zoomMode_ = CardZoomMode::Off;
+    noticeText_.clear();
+    noticeTimer_ = 0.0f;
+}
+
+void TcgUi::setLocalRoomLobbyInfo(const TcgRoomLobbyInfo& info) {
+    localRoomInfo_ = info;
+    localRoomTurnRemaining_ = info.turnRemainingSec;
+}
+
+void TcgUi::setLocalRoomTurnRemaining(float sec) {
+    localRoomTurnRemaining_ = std::max(0.0f, sec);
+    localRoomInfo_.turnRemainingSec = localRoomTurnRemaining_;
+}
+
+bool TcgUi::startLocalVersusDuel(uint32_t seed) {
+    if (quickAlbumOnly_) return false;
+    const auto& cat = TcgCatalog::shared();
+    cat.ensureStarterDeckGranted(profile_);
+    if (profile_.decks.empty()) return false;
+    const int dIdx = std::clamp(profile_.activeDeckIdx, 0, static_cast<int>(profile_.decks.size()) - 1);
+    const TcgDeck& p0Deck = profile_.decks[static_cast<size_t>(dIdx)];
+    if (!engine_.startLocalVersusDuel(cat, p0Deck, p0Deck, tcgText("Jogador 1"), tcgText("Jogador 2"), seed)) {
+        showNotice(tcgText("Erro ao iniciar Versus Local."), 3.0f);
+        return false;
+    }
+    localSeat_ = 0;
+    roomViewerSeat_ = 0;
+    localRoomTurnRemaining_ = 45.0f;
+    localMulliganOffered_ = false;
+    onlineMatchId_.clear();
+    onlineFogOfWar_ = false;
+    isPracticeMatch_ = true;
+    recordingDuel_ = false;
+    duelGoldAwarded_ = 0;
+    tutorialLesson_ = -1;
+    showDuelHistory_ = false;
+    duelPaused_ = false;
+    duelResultRecorded_ = false;
+    duelMode_ = DuelInputMode::BrowseHand;
+    duelHandIdx_ = 0;
+    duelBoardSlot_ = 0;
+    duelTargetSlot_ = 0;
+    pendingHandCardIdx_ = -1;
+    screen_ = TcgScreen::DuelArena;
+    resetDuelVisualState();
+    consumeEngineVisualEvents(true);
+    if (engine_.canMulliganOpeningHand(0)) {
+        duelMode_ = DuelInputMode::MulliganChoice;
+        mulliganChoiceIdx_ = 0;
+        localMulliganOffered_ = true;
+    }
+    return true;
+}
+
+void TcgUi::applyProjectedRoomDuel(const json::Value& proj, int viewerSeat) {
+    const bool wasActive = engine_.isActive() && !engine_.isGameOver() && screen_ == TcgScreen::DuelArena;
+    const uint32_t prevTurn = engine_.turnNumber();
+    if (!TcgRoom::receive(engine_, TcgCatalog::shared(), proj)) return;
+    roomViewerSeat_ = std::clamp(viewerSeat, -1, 1);
+    localSeat_ = (roomViewerSeat_ >= 0) ? roomViewerSeat_ : 0;
+    isPracticeMatch_ = true;
+    recordingDuel_ = false;
+    duelGoldAwarded_ = 0;
+    tutorialLesson_ = -1;
+    duelPaused_ = false;
+    const uint32_t duelStamp = static_cast<uint32_t>(proj["rev"].asInt(0));
+    const bool newMatchStarted = (!wasActive || (engine_.turnNumber() == 1 && prevTurn > 1) || (duelStamp < localDuelKey_));
+    if (newMatchStarted) {
+        localDuelKey_ = duelStamp;
+        localMulliganOffered_ = false;
+        duelResultRecorded_ = false;
+        duelResultIdx_ = 0;
+        localRoomTurnRemaining_ = localRoomInfo_.turnRemainingSec > 0.0f ? localRoomInfo_.turnRemainingSec : 45.0f;
+    }
+    if (screen_ != TcgScreen::DuelArena) {
+        screen_ = TcgScreen::DuelArena;
+        duelMode_ = DuelInputMode::BrowseHand;
+        duelHandIdx_ = 0;
+        duelBoardSlot_ = 0;
+        duelTargetSlot_ = 0;
+        pendingHandCardIdx_ = -1;
+        resetDuelVisualState();
+    }
+    if (engine_.isLocalVersus() && roomViewerSeat_ >= 0 && !localMulliganOffered_ &&
+        engine_.canMulliganOpeningHand(localSeat_)) {
+        duelMode_ = DuelInputMode::MulliganChoice;
+        mulliganChoiceIdx_ = 0;
+        localMulliganOffered_ = true;
+    }
+    consumeEngineVisualEvents(true);
+}
+
 bool TcgUi::performDuelMove(DuelMove move, int first, int second, int third) {
     if (engine_.isPvpDuel()) {
         if (move == DuelMove::AiStep) return false;
@@ -3879,8 +3996,17 @@ bool TcgUi::performDuelMove(DuelMove move, int first, int second, int third) {
             case DuelMove::Respond:   act.kind = "trap_resp";     break;
             case DuelMove::Concede:   act.kind = "concede";       act.a = -1; act.b = -1; break;
             case DuelMove::AiStep:    return false;
-            case DuelMove::Mulligan:  return false;
+            case DuelMove::Mulligan:  act.kind = "mulligan";      act.a = -1; act.b = -1; break;
         }
+        if (engine_.isLocalVersus()) {
+            if (roomViewerSeat_ == -1) return false;
+            if (onRoomTcgAction) {
+                onRoomTcgAction(act.kind, act.a, act.b, act.c);
+                return true;
+            }
+            return engine_.isProjected() ? false : engine_.applyNetAction(act);
+        }
+        if (move == DuelMove::Mulligan) return false;
         if (onlineFogOfWar_ && !onlineMatchId_.empty() && onlinePvpAsyncRequest) {
             if (onlineActInFlight_) return false;
             TcgEngine dry = engine_;
@@ -5366,8 +5492,8 @@ void TcgUi::triggerMainMenuAction(int actionIdx) {
             openAiTierSelectScreen();
             break;
         case 1:
-            unavailableModalKind_ = 1;
-            showNotice(tcgText("Duelo Local (2 jogadores) indisponível nesta versão."), 3.2f);
+            if (onRoomStartLocalVersus) onRoomStartLocalVersus();
+            else openLocalRoomLobby();
             break;
         case 2:
             openOnlineLobbyScreen();
@@ -5473,6 +5599,16 @@ void TcgUi::checkAndAwardDuelResult() {
         }
     }
 
+    if (engine_.isLocalVersus()) {
+        if (engine_.winner() == 0) {
+            showNotice(tcgText("Vitória de ") + engine_.player(0).name + "!", 4.0f);
+        } else if (engine_.winner() == 1) {
+            showNotice(tcgText("Vitória de ") + engine_.player(1).name + "!", 4.0f);
+        } else {
+            showNotice(tcgText("Empate no Versus Local!"), 3.5f);
+        }
+        return;
+    }
     if (engine_.isPvpDuel()) {
         if (engine_.winner() == myIdx) {
             profile_.wins += 1;
@@ -6879,6 +7015,35 @@ void TcgUi::handleInput(const ui::NavInput& nav) {
             break;
         }
 
+        case TcgScreen::LocalRoomLobby: {
+            if (nav.up || nav.left) {
+                localLobbyFocus_ = (localLobbyFocus_ + 3) % 4;
+            } else if (nav.down || nav.right) {
+                localLobbyFocus_ = (localLobbyFocus_ + 1) % 4;
+            } else if (nav.back || nav.esc) {
+                if (onRoomLeave) onRoomLeave();
+                screen_ = TcgScreen::MainMenu;
+            } else if (nav.accept) {
+                if (localLobbyFocus_ == 0) {
+                    if (!profile_.decks.empty()) {
+                        localLobbyDeckIdx_ = (localLobbyDeckIdx_ + 1) % static_cast<int>(profile_.decks.size());
+                        profile_.activeDeckIdx = localLobbyDeckIdx_;
+                        if (onRoomSelectDeck) onRoomSelectDeck(profile_.decks[static_cast<size_t>(localLobbyDeckIdx_)]);
+                    }
+                } else if (localLobbyFocus_ == 1) {
+                    const int s = localRoomInfo_.localSeat;
+                    const bool curReady = (s >= 0 && s <= 1) ? localRoomInfo_.seatReady[static_cast<size_t>(s)] : false;
+                    if (onRoomToggleReady) onRoomToggleReady(!curReady);
+                } else if (localLobbyFocus_ == 2) {
+                    if (onRoomSpectate) onRoomSpectate();
+                } else {
+                    if (onRoomLeave) onRoomLeave();
+                    screen_ = TcgScreen::MainMenu;
+                }
+            }
+            break;
+        }
+
         case TcgScreen::TutorialSelect: {
             if (nav.back || nav.esc) {
                 screen_ = TcgScreen::MainMenu;
@@ -8019,22 +8184,31 @@ void TcgUi::handleInput(const ui::NavInput& nav) {
                 checkAndAwardDuelResult();
                 if (nav.left || nav.right || nav.up || nav.down) {
                     duelResultIdx_ = 1 - duelResultIdx_;
-                } else if (nav.triangle && engine_.isPvpDuel()) {
+                } else if (nav.triangle && engine_.isPvpDuel() && !engine_.isLocalVersus()) {
                     requestOnlineRematch();
                 } else if (nav.accept) {
                     if (duelResultIdx_ == 0) {
-                        if (engine_.isPvpDuel()) requestOnlineRematch();
+                        if (engine_.isLocalVersus()) {
+                            if (onRoomRematch) onRoomRematch();
+                            else startLocalVersusDuel(static_cast<uint32_t>(rngState_ + 17u));
+                        } else if (engine_.isPvpDuel()) requestOnlineRematch();
                         else if (hasPendingTutorialBooster()) openPendingTutorialBooster();
                         else if (tutorialLesson_ >= 0) startTutorialLesson(tutorialLesson_);
                         else if (isPracticeMatch_) startDuelAgainstOpponent(selectedOpponentIdx_);
                         else startDuelNow(selectedAiTier_);
                     } else {
-                        if (engine_.isPvpDuel()) openOnlineLobbyScreen();
+                        if (engine_.isLocalVersus()) {
+                            if (onRoomLeave) onRoomLeave();
+                            screen_ = TcgScreen::MainMenu;
+                        } else if (engine_.isPvpDuel()) openOnlineLobbyScreen();
                         else if (tutorialLesson_ >= 0) { tutorialLesson_ = -1; openTutorialSelectScreen(); }
                         else screen_ = TcgScreen::MainMenu;
                     }
                 } else if (nav.back || nav.esc) {
-                    if (engine_.isPvpDuel()) openOnlineLobbyScreen();
+                    if (engine_.isLocalVersus()) {
+                        if (onRoomLeave) onRoomLeave();
+                        screen_ = TcgScreen::MainMenu;
+                    } else if (engine_.isPvpDuel()) openOnlineLobbyScreen();
                     else if (tutorialLesson_ >= 0) { tutorialLesson_ = -1; openTutorialSelectScreen(); }
                     else screen_ = TcgScreen::MainMenu;
                 }
@@ -8073,8 +8247,15 @@ void TcgUi::handleInput(const ui::NavInput& nav) {
                 break;
             }
 
+            if (roomViewerSeat_ == -1 && !engine_.isGameOver()) {
+                if (nav.back || nav.esc) {
+                    roomViewerSeat_ = 0;
+                    screen_ = TcgScreen::MainMenu;
+                }
+                break;
+            }
             if (kExpandedArena && nav.square) { showDuelHistory_ = !showDuelHistory_; break; }
-            if (engine_.isPvpDuel() && nav.l2) { toggleOnlineMuteTraps(); break; }
+            if (engine_.isPvpDuel() && !engine_.isLocalVersus() && nav.l2) { toggleOnlineMuteTraps(); break; }
 
             // Universal R3 Card Zoom in Duel Arena (works on Hand, Board, Hover, Energy Choice & Trap Prompt!)
             if (nav.r3) {
@@ -9324,6 +9505,35 @@ bool TcgUi::handlePointer(int x, int y, bool clicked, int wheelDelta, int mouseB
             return true;
         }
 
+        case TcgScreen::LocalRoomLobby: {
+            const ui::Rect panel{kW / 2 - 520, 150, 1040, 760};
+            const ui::Rect btnDeck{panel.x + 60, panel.y + 490, 440, 68};
+            const ui::Rect btnReady{panel.x + 540, panel.y + 490, 440, 68};
+            const ui::Rect btnSpec{panel.x + 60, panel.y + 580, 440, 68};
+            const ui::Rect btnBack{panel.x + 540, panel.y + 580, 440, 68};
+            if (ptIn(x, y, btnDeck)) {
+                localLobbyFocus_ = 0;
+                if (!profile_.decks.empty()) {
+                    localLobbyDeckIdx_ = (localLobbyDeckIdx_ + 1) % static_cast<int>(profile_.decks.size());
+                    profile_.activeDeckIdx = localLobbyDeckIdx_;
+                    if (onRoomSelectDeck) onRoomSelectDeck(profile_.decks[static_cast<size_t>(localLobbyDeckIdx_)]);
+                }
+            } else if (ptIn(x, y, btnReady)) {
+                localLobbyFocus_ = 1;
+                const int s = localRoomInfo_.localSeat;
+                const bool curReady = (s >= 0 && s <= 1) ? localRoomInfo_.seatReady[static_cast<size_t>(s)] : false;
+                if (onRoomToggleReady) onRoomToggleReady(!curReady);
+            } else if (ptIn(x, y, btnSpec)) {
+                localLobbyFocus_ = 2;
+                if (onRoomSpectate) onRoomSpectate();
+            } else if (ptIn(x, y, btnBack)) {
+                localLobbyFocus_ = 3;
+                if (onRoomLeave) onRoomLeave();
+                screen_ = TcgScreen::MainMenu;
+            }
+            return true;
+        }
+
         case TcgScreen::OnlineLobby: {
             OnlineLobbyLayout OLL{offloadHandToSecondScreen_};
             if (onlinePinPad_.code.size() != 4 && onlinePinPad_.code.size() != 6) {
@@ -9860,7 +10070,10 @@ bool TcgUi::handlePointer(int x, int y, bool clicked, int wheelDelta, int mouseB
             const int oppIdx = 1 - myIdx;
             if (engine_.isGameOver()) {
                 if (ptIn(x, y, resultButton(0))) {
-                    if (engine_.isPvpDuel()) requestOnlineRematch();
+                    if (engine_.isLocalVersus()) {
+                        if (onRoomRematch) onRoomRematch();
+                        else startLocalVersusDuel(static_cast<uint32_t>(rngState_ + 17u));
+                    } else if (engine_.isPvpDuel()) requestOnlineRematch();
                     else if (hasPendingTutorialBooster()) openPendingTutorialBooster();
                     else if (tutorialLesson_ >= 0) startTutorialLesson(tutorialLesson_);
                     else if (isPracticeMatch_) startDuelAgainstOpponent(selectedOpponentIdx_);
@@ -9868,14 +10081,17 @@ bool TcgUi::handlePointer(int x, int y, bool clicked, int wheelDelta, int mouseB
                     return true;
                 }
                 if (ptIn(x, y, resultButton(1))) {
-                    if (engine_.isPvpDuel()) openOnlineLobbyScreen();
+                    if (engine_.isLocalVersus()) {
+                        if (onRoomLeave) onRoomLeave();
+                        screen_ = TcgScreen::MainMenu;
+                    } else if (engine_.isPvpDuel()) openOnlineLobbyScreen();
                     else if (tutorialLesson_ >= 0) { tutorialLesson_ = -1; openTutorialSelectScreen(); }
                     else screen_ = TcgScreen::MainMenu;
                     return true;
                 }
                 return true;
             }
-            if (!duelPaused_ && engine_.isPvpDuel() && ptIn(x, y, onlineTrapModePillRect())) {
+            if (!duelPaused_ && engine_.isPvpDuel() && !engine_.isLocalVersus() && ptIn(x, y, onlineTrapModePillRect())) {
                 toggleOnlineMuteTraps();
                 return true;
             }
@@ -10810,6 +11026,9 @@ void TcgUi::render(ui::Canvas& canvas, const ui::Fonts& defaultFonts, float nowS
         case TcgScreen::OnlineLobby:
             renderOnlineLobby(canvas, fonts, nowSeconds);
             break;
+        case TcgScreen::LocalRoomLobby:
+            renderLocalRoomLobby(canvas, fonts, nowSeconds);
+            break;
         case TcgScreen::BoosterShop:
             renderBoosterShop(canvas, fonts, nowSeconds);
             break;
@@ -10897,7 +11116,7 @@ void TcgUi::renderMainMenu(ui::Canvas& canvas, const ui::Fonts& fonts, float now
             fonts.semibold.draw(canvas, tcgText("4 Níveis  •  12 Duelistas"), r.x + 23, r.y + r.h - 44, 20, kGold);
         }
         if (i == 1)
-            fonts.semibold.draw(canvas, ui::tr(Str::TcgUnavailable), r.x + 23, r.y + r.h - 44, 20, kTextSec);
+            fonts.semibold.draw(canvas, tcgText("2P Loft · Sem Gold"), r.x + 23, r.y + r.h - 44, 20, ui::rgba(56, 189, 248));
         if (i == 2)
             fonts.semibold.draw(canvas, tcgText("Casual Ativo"), r.x + 23, r.y + r.h - 44, 20, kEmerald);
     }
@@ -10912,6 +11131,81 @@ void TcgUi::renderMainMenu(ui::Canvas& canvas, const ui::Fonts& fonts, float now
     if (unavailableModalKind_ != 0) {
         renderUnavailableModal(canvas, fonts);
     }
+}
+
+void TcgUi::renderLocalRoomLobby(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSec) const {
+    (void)nowSec;
+    canvas.gradientV({0, 0, kW, kH}, ui::rgba(11, 16, 28), ui::rgba(6, 9, 17));
+    const ui::Rect panel{kW / 2 - 520, 150, 1040, 760};
+    canvas.fillRect({panel.x + 8, panel.y + 12, panel.w, panel.h}, ui::rgba(0, 0, 0, 145), 24);
+    canvas.fillRect(panel, kPanel, 24);
+    canvas.strokeRect(panel, kGold, 2, 24);
+
+    const char* title = tcgText("DUELO LOCAL · SALA DO LOFT");
+    fonts.bold.draw(canvas, title, panel.x + (panel.w - fonts.bold.measure(title, 34)) / 2, panel.y + 38, 34, kGold);
+    const std::string sub = std::string(tcgText("2 jogadores reais com seus próprios decks  •  0 Gold  •  Espectadores: ")) +
+                            std::to_string(localRoomInfo_.spectatorCount);
+    fonts.regular.draw(canvas, sub, panel.x + (panel.w - fonts.regular.measure(sub, 18)) / 2, panel.y + 88, 18, kTextSec);
+
+    for (int s = 0; s < 2; ++s) {
+        const ui::Rect card{panel.x + 60 + s * 480, panel.y + 150, 440, 290};
+        const bool occ = localRoomInfo_.seatOccupied[static_cast<size_t>(s)];
+        const bool rdy = localRoomInfo_.seatReady[static_cast<size_t>(s)];
+        const bool isMe = (localRoomInfo_.localSeat == s);
+        canvas.fillRect(card, ui::rgba(18, 28, 46, 235), 18);
+        canvas.strokeRect(card, rdy ? kEmerald : (isMe ? ui::rgba(56, 189, 248) : kBorderMuted), (rdy || isMe) ? 3 : 1, 18);
+
+        const std::string seatHdr = std::string(tcgText("DUELISTA ")) + std::to_string(s + 1) + (isMe ? tcgText(" (VOCÊ)") : "");
+        fonts.semibold.draw(canvas, seatHdr, card.x + 28, card.y + 24, 17, isMe ? ui::rgba(56, 189, 248) : kTextSec);
+        const std::string nm = occ ? (localRoomInfo_.seatNames[static_cast<size_t>(s)].empty()
+                                          ? std::string(tcgText("Jogador"))
+                                          : localRoomInfo_.seatNames[static_cast<size_t>(s)])
+                                   : std::string(tcgText("Aguardando jogador..."));
+        fonts.bold.drawTruncated(canvas, nm, card.x + 28, card.y + 68, 28, card.w - 56, occ ? kTextPrimary : kTextSec);
+
+        const std::string dkLabel = std::string(tcgText("Deck: ")) +
+                                    (occ && !localRoomInfo_.seatDeckNames[static_cast<size_t>(s)].empty()
+                                         ? localRoomInfo_.seatDeckNames[static_cast<size_t>(s)]
+                                         : (isMe && !profile_.decks.empty()
+                                                ? profile_.decks[static_cast<size_t>(std::clamp(localLobbyDeckIdx_, 0, static_cast<int>(profile_.decks.size()) - 1))].name
+                                                : std::string(tcgText("Nenhum"))));
+        fonts.regular.drawTruncated(canvas, dkLabel, card.x + 28, card.y + 132, 19, card.w - 56, kGold);
+
+        const ui::Rect pill{card.x + 28, card.y + 206, card.w - 56, 48};
+        canvas.fillRect(pill, rdy ? ui::rgba(16, 185, 129, 50) : ui::rgba(30, 41, 59, 210), 12);
+        canvas.strokeRect(pill, rdy ? kEmerald : kBorderMuted, 2, 12);
+        const char* st = !occ ? tcgText("Vaga livre") : (rdy ? tcgText("PRONTO!") : tcgText("Escolhendo deck..."));
+        fonts.bold.draw(canvas, st, pill.x + (pill.w - fonts.bold.measure(st, 19)) / 2,
+                        fonts.bold.centeredY(pill.y, pill.h, 19), 19, rdy ? kEmerald : kTextSec);
+    }
+
+    const int s = localRoomInfo_.localSeat;
+    const bool iAmReady = (s >= 0 && s <= 1) ? localRoomInfo_.seatReady[static_cast<size_t>(s)] : false;
+    const ui::Rect btns[4] = {
+        {panel.x + 60, panel.y + 490, 440, 68},
+        {panel.x + 540, panel.y + 490, 440, 68},
+        {panel.x + 60, panel.y + 580, 440, 68},
+        {panel.x + 540, panel.y + 580, 440, 68},
+    };
+    const char* labels[4] = {
+        tcgText("Trocar Deck"),
+        iAmReady ? tcgText("Cancelar Pronto") : tcgText("Pronto para Duelar"),
+        tcgText("Assistir Partida"),
+        tcgText("Voltar"),
+    };
+    const ui::Color cols[4] = {kGold, kEmerald, ui::rgba(56, 189, 248), kDanger};
+    for (int i = 0; i < 4; ++i) {
+        const bool foc = (localLobbyFocus_ == i);
+        canvas.fillRect(btns[i], foc ? ui::withAlpha(cols[i], 55) : ui::rgba(25, 34, 52, 220), 14);
+        canvas.strokeRect(btns[i], foc ? cols[i] : kBorderMuted, foc ? 3 : 1, 14);
+        fonts.bold.draw(canvas, labels[i], btns[i].x + (btns[i].w - fonts.bold.measure(labels[i], 21)) / 2,
+                        fonts.bold.centeredY(btns[i].y, btns[i].h, 21), 21, foc ? kTextPrimary : cols[i]);
+    }
+
+    const char* hint = localRoomInfo_.duelActive
+                           ? tcgText("Duelo em andamento! Clique em 'Assistir Partida' para entrar como espectador.")
+                           : tcgText("Regras oficiais: 4000 PV · 45s/turno · Mulligan · Desconexão = vitória do oponente");
+    fonts.regular.draw(canvas, hint, panel.x + (panel.w - fonts.regular.measure(hint, 17)) / 2, panel.y + 686, 17, kTextSec);
 }
 
 static void drawOnlineLobbyBackground(ui::Canvas& canvas) {
@@ -14152,25 +14446,32 @@ void TcgUi::renderDuelArena(ui::Canvas& canvas, const ui::Fonts& fonts, float no
 
     int logX = turnPill.x + turnPill.w + 16;
     if (engine_.isPvpDuel() && !engine_.isGameOver()) {
-        online::TurnClockHudState hud = onlineClockHud_;
+        online::TurnClockHudState hud = engine_.isLocalVersus() ? online::TurnClockHudState{} : onlineClockHud_;
+        if (engine_.isLocalVersus()) {
+            hud.turnRemainingSec = localRoomTurnRemaining_;
+            hud.myBankSec = 0;
+            hud.oppBankSec = 0;
+        }
         hud.inReactionWindow = hud.inReactionWindow || engine_.hasPendingTrapPrompt();
         const int tw = hud.renderClockPill(canvas, fonts, turnPill.x + turnPill.w + 10, L.centerStrip.y + 11, 38,
                                            tcgText("TRAP "), tcgText("BANCO "));
         logX = turnPill.x + turnPill.w + 10 + tw + 14;
 
-        // Top-right [L2] Trap Response Toggle Pill (Auto vs Silenciar)
-        const ui::Rect tmPill = onlineTrapModePillRect();
-        canvas.fillRect(tmPill, onlineMuteTraps_ ? ui::rgba(38, 28, 16, 238) : ui::rgba(12, 32, 30, 238), 10);
-        canvas.strokeRect(tmPill, onlineMuteTraps_ ? kGold : kEmerald, 1, 10);
-        const char* tmLbl = onlineMuteTraps_ ? tcgText("Traps: Silenciar") : tcgText("Traps: Auto (15s)");
-        fonts.bold.drawTruncated(canvas, tmLbl,
-                                 tmPill.x + std::max(10, (tmPill.w - fonts.bold.measure(tmLbl, 13)) / 2),
-                                 fonts.bold.centeredY(tmPill.y, tmPill.h, 13),
-                                 13, tmPill.w - 16, onlineMuteTraps_ ? kGold : kEmerald);
+        if (!engine_.isLocalVersus()) {
+            // Top-right [L2] Trap Response Toggle Pill (Auto vs Silenciar)
+            const ui::Rect tmPill = onlineTrapModePillRect();
+            canvas.fillRect(tmPill, onlineMuteTraps_ ? ui::rgba(38, 28, 16, 238) : ui::rgba(12, 32, 30, 238), 10);
+            canvas.strokeRect(tmPill, onlineMuteTraps_ ? kGold : kEmerald, 1, 10);
+            const char* tmLbl = onlineMuteTraps_ ? tcgText("Traps: Silenciar") : tcgText("Traps: Auto (15s)");
+            fonts.bold.drawTruncated(canvas, tmLbl,
+                                     tmPill.x + std::max(10, (tmPill.w - fonts.bold.measure(tmLbl, 13)) / 2),
+                                     fonts.bold.centeredY(tmPill.y, tmPill.h, 13),
+                                     13, tmPill.w - 16, onlineMuteTraps_ ? kGold : kEmerald);
 
-        hud.renderReconnectBanner(canvas, fonts, kW / 2, 74, tcgText("Reconectando oponente ("));
+            hud.renderReconnectBanner(canvas, fonts, kW / 2, 74, tcgText("Reconectando oponente ("));
+        }
     }
-    const int logRightEdge = (engine_.isPvpDuel() && !engine_.isGameOver())
+    const int logRightEdge = (engine_.isPvpDuel() && !engine_.isLocalVersus() && !engine_.isGameOver())
                                  ? onlineTrapModePillRect().x
                                  : L.endTurnBtn.x;
     const int logMaxW = logRightEdge - logX - 16;
@@ -14937,6 +15238,17 @@ void TcgUi::renderDuelArena(ui::Canvas& canvas, const ui::Fonts& fonts, float no
     if (duelPaused_) {
         renderDuelPauseOverlay(canvas, fonts);
     }
+    if (roomViewerSeat_ == -1 && !engine_.isGameOver()) {
+        const std::string badge = std::string(tcgText("ESPECTADOR  •  ")) + engine_.player(0).name +
+                                  " (" + std::to_string(engine_.player(0).hp) + ") vs " +
+                                  engine_.player(1).name + " (" + std::to_string(engine_.player(1).hp) +
+                                  ")  •  [O] Sair";
+        const int bw = std::min(kW - 80, fonts.bold.measure(badge, 17) + 32);
+        const ui::Rect r{kW / 2 - bw / 2, 16, bw, 38};
+        canvas.fillRect(r, ui::rgba(10, 18, 32, 236), 19);
+        canvas.strokeRect(r, ui::rgba(56, 189, 248), 2, 19);
+        fonts.bold.drawTruncated(canvas, badge, r.x + 16, fonts.bold.centeredY(r.y, r.h, 17), 17, bw - 32, kTextPrimary);
+    }
     if (engine_.isGameOver()) {
         renderDuelResultOverlay(canvas, fonts);
     }
@@ -15597,22 +15909,33 @@ void TcgUi::renderDuelResultOverlay(ui::Canvas& canvas, const ui::Fonts& fonts) 
                 fonts.semibold.draw(canvas, tcgText("0 Gold (não confirmado pelo servidor)"), x, panel.y + 305, 21, kTextSec);
             }
         }
+        const bool localMyRem = (localRoomInfo_.localSeat >= 0 && localRoomInfo_.localSeat <= 1) &&
+                                localRoomInfo_.seatRematch[static_cast<size_t>(localRoomInfo_.localSeat)];
+        const bool localOppRem = (localRoomInfo_.localSeat >= 0 && localRoomInfo_.localSeat <= 1) &&
+                                 localRoomInfo_.seatRematch[static_cast<size_t>(1 - localRoomInfo_.localSeat)];
+        const char* localRemLbl = localMyRem
+                                      ? tcgText("Aguardando...")
+                                      : (localOppRem ? tcgText("Aceitar Revanche!") : tcgText("Revanche"));
         const char* pvpRemLbl = onlineMyRematch_
                                     ? tcgText("Aguardando...")
                                     : (onlineOppRematch_ ? tcgText("Aceitar Revanche!") : tcgText("Revanche"));
-        const char* primaryLbl = engine_.isPvpDuel()
-                                     ? pvpRemLbl
-                                     : (hasPendingTutorialBooster()
-                                            ? tcgText("Abrir Booster!")
-                                            : (tutorialLesson_ >= 0 ? tcgText("Rejogar Lição") : tcgText("Revanche")));
-        const char* secondaryLbl = engine_.isPvpDuel()
-                                       ? tcgText("Lobby Online")
-                                       : (tutorialLesson_ >= 0 ? tcgText("Lições") : tcgText("Menu TCG"));
+        const char* primaryLbl = engine_.isLocalVersus()
+                                     ? localRemLbl
+                                     : (engine_.isPvpDuel()
+                                            ? pvpRemLbl
+                                            : (hasPendingTutorialBooster()
+                                                   ? tcgText("Abrir Booster!")
+                                                   : (tutorialLesson_ >= 0 ? tcgText("Rejogar Lição") : tcgText("Revanche"))));
+        const char* secondaryLbl = engine_.isLocalVersus()
+                                       ? tcgText("Menu TCG")
+                                       : (engine_.isPvpDuel()
+                                              ? tcgText("Lobby Online")
+                                              : (tutorialLesson_ >= 0 ? tcgText("Lições") : tcgText("Menu TCG")));
         const ui::Rect splitR{resultButton(0).x, resultButton(0).y, resultButton(0).w + resultButton(1).w, resultButton(0).h};
         drawSplitActionRibbon(canvas, fonts, splitR,
                               primaryLbl,
                               secondaryLbl,
-                              !onlineMyRematch_, true, duelResultIdx_ == 0 ? 1 : 2, menuAnimSec_);
+                              engine_.isLocalVersus() ? !localMyRem : !onlineMyRematch_, true, duelResultIdx_ == 0 ? 1 : 2, menuAnimSec_);
         return;
     }
     canvas.fillRect({0, 0, kW, kH}, ui::rgba(4, 8, 18, 196));

@@ -36,6 +36,8 @@ constexpr Column kPortugueseBR = {
     "1080p (Full HD)",
     "720p (usa menos dados)",
     "Melhor (Auto)",
+    "1080p (8 Mbps)",
+    "1080p Máxima (HQ)",
     "A resolução e a região valem a partir do próximo jogo.",
     "Alterar",
     "Ajustar",
@@ -46,9 +48,9 @@ constexpr Column kPortugueseBR = {
     "Não foi possível carregar a lista de jogos: %s",
     "Não foi possível iniciar o streaming: %s",
     "Sem atividade: você será desconectado em %s segundos",
-    "Meus jogos",
+    "Jogos próprios",
     "Indisponível na sua conta",
-    "Game Pass",
+    "Cloud Gaming",
     "Pesquisar",
     "Digite o nome de um jogo",
     "Nenhum jogo encontrado",
@@ -711,4 +713,45 @@ constexpr Column kPortugueseBR = {
     "Multiplayer pelo Loft: a validar", // LoftMultiplayerPending
     "Multiplayer pelo Loft: pediu perfil Xbox no P2", // LoftMultiplayerProfilePrompt
     "Compatível com o Loft", // ModeLoftCompatible
+    "Central de Contas", // AccountCenter
+    "Conecte Xbox e GeForce NOW, escolha a região e a loja do GeForce NOW e defina seu nome de exibição no PSBox.", // SettingDescAccountCenter
+    "Bem-vindo ao PSBox Cloud Gaming", // OnboardingTitle
+    "Escolha um serviço para começar", // OnboardingSubtitle
+    "Conectar Xbox Cloud", // OnboardingConnectXbox
+    "Conectar GeForce NOW", // OnboardingConnectGfn
+    "Continuar sem conta", // OnboardingContinueOffline
+    "Xbox Cloud Gaming", // XboxCloudName
+    "GeForce NOW", // GeForceNowName
+    "Conectado", // AccountConnected
+    "Desconectado", // AccountDisconnected
+    "Offline (em cache)", // AccountOffline
+    "Conectar", // ConnectAccount
+    "Reconectar", // ReconnectAccount
+    "Desconectar", // DisconnectAccount
+    "Nome de exibição no PSBox", // PsboxDisplayName
+    "Usado no PSBox Loft e na barra superior quando o Xbox não estiver conectado.", // PsboxDisplayNameHint
+    "Editar nome", // EditDisplayName
+    "Entrar no GeForce NOW", // GfnSignInTitle
+    "Escaneie o QR code ou abra o link abaixo. Entre na sua conta NVIDIA e digite o código se solicitado.", // GfnSignInHint
+    "Abrir login NVIDIA", // GfnOpenBrowser
+    "Aguardando autorização da NVIDIA...", // GfnWaitingAuth
+    "Fila do GeForce NOW: posição %s (ETA ~%s)", // GfnQueueStatus
+    "Aguardando servidor GeForce NOW (posição %s)...", // GfnQueueWaiting
+    "Sua sessão %s do GeForce NOW termina em %s", // GfnSessionLimitWarning
+    "Plano GFN", // GfnTierLabel
+    "Zona GFN", // GfnRegionLabel
+    "Loja GFN", // GfnStoreFilterLabel
+    "Todas as lojas", // GfnStoreAll
+    "Atualizar catálogo GFN", // GfnRefreshLibrary
+    "Todos", // ProviderFilterAll
+    "Sua sessão do GeForce NOW expirou. Entre novamente na Central de Contas.", // GfnAuthExpired
+    "O GeForce NOW está inacessível no momento; exibindo o catálogo em cache.", // GfnOfflineCached
+    "Salvar", // SaveLabel
+    "Cancelar", // CancelLabel
+    "Digite seu nome de exibição no PSBox:", // OskPromptDisplayName
+    "Abrir Central de Contas", // OpenAccountCenter
+    "GFN: %s", // SignedInGfnAs
+    "Jogados recentemente", // RecentlyPlayed
+    "GeForce NOW • Grátis para jogar", // GfnShelfFreeToPlay
+    "GeForce NOW • Populares", // GfnShelfPopular
 };

@@ -20,6 +20,7 @@
 #include "auth/xbox_live.h"
 #include "display/display.h"
 #include "display/gpu.h"
+#include "gfn/gfn_session.h"
 #include "input/controller.h"
 #include "input/gyro.h"
 #include "input/kbm.h"
@@ -39,12 +40,16 @@
 #include "media/hw_decoder.h"
 #include "net/http.h"
 #include "net/socket.h"
+#include "net/websocket.h"
 #include "platform/handheld.h"
 #include "platform/platform.h"
 #include "platform/toasts.h"
+#include "stream/gfn_input.h"
 #include "stream/h264_receiver.h"
 #include "stream/input_packet.h"
 #include "stream/stream_session.h"
+#include "stream/stream_transport.h"
+#include "stream/video_repair.h"
 #include "trophy/trophy_backend.h"
 #include "trophy/trophy_registry.h"
 #include "trophy/trophy_sync.h"
@@ -69,8 +74,11 @@
 #include "xcloud/regions.h"
 #include "xcloud/titlehub.h"
 
+#include <rtc/rtc.hpp>
+
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -79,6 +87,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -625,6 +634,21 @@ static void testNetworkHoldAnd21FrameBurstStress() {
         q.close();
     }
 
+    // AudioLatency scaling for 10 ms / 20 ms (Xbox) and 60 ms (GFN) Opus packets
+    {
+        xc::app::AudioLatency lat;
+        lat.reset();
+        CHECK(lat.minTargetMs() == 50);
+        CHECK(lat.maxTargetMs() == 100);
+        lat.setPacketMs(10);
+        CHECK(lat.minTargetMs() == 50);
+        CHECK(lat.maxTargetMs() == 100);
+        lat.setPacketMs(60);
+        CHECK(lat.minTargetMs() == 80);
+        CHECK(lat.maxTargetMs() == 140);
+        CHECK(lat.targetMs == 80);
+    }
+
     // 2. H264Receiver hold + 21-frame burst stress (matching #802 21 queued / #584 19 queued)
     {
         xc::stream::VideoReceiveStats stats;
@@ -859,6 +883,2024 @@ static void testIssue767NonBlockingRttAndTeardown() {
     }
 }
 
+namespace {
+
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t readLe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+void writeLe16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void writeLe32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+std::vector<uint8_t> buildServerWsFrame(uint8_t opcode, const uint8_t* payload, size_t len, bool fin = true) {
+    std::vector<uint8_t> out;
+    out.push_back(static_cast<uint8_t>((fin ? 0x80u : 0x00u) | (opcode & 0x0Fu)));
+    if (len < 126) {
+        out.push_back(static_cast<uint8_t>(len));
+    } else if (len <= 0xFFFFu) {
+        out.push_back(126u);
+        out.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>(len & 0xFFu));
+    } else {
+        out.push_back(127u);
+        uint64_t l64 = static_cast<uint64_t>(len);
+        for (int s = 56; s >= 0; s -= 8) out.push_back(static_cast<uint8_t>((l64 >> s) & 0xFFu));
+    }
+    out.insert(out.end(), payload, payload + len);
+    return out;
+}
+
+std::vector<uint8_t> buildServerWsText(const std::string& text) {
+    return buildServerWsFrame(0x1u, reinterpret_cast<const uint8_t*>(text.data()), text.size(), true);
+}
+
+struct CapturedWsFrame {
+    uint8_t opcode = 0;
+    bool fin = false;
+    bool masked = false;
+    std::vector<uint8_t> payload;
+};
+
+struct FakeWsShared {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool connected = false;
+    std::string connectedHost;
+    int connectedPort = 0;
+    bool connectedTls = false;
+    std::string handshakeRequest;
+    std::vector<CapturedWsFrame> sentFrames;
+    std::deque<uint8_t> rxQueue;
+    std::vector<std::vector<uint8_t>> postHandshakeFrames;
+    std::function<void(const std::string& text, FakeWsShared& self)> onClientText;
+
+    void queueServerFrame(const std::vector<uint8_t>& raw) {
+        std::lock_guard<std::mutex> lock(mutex);
+        rxQueue.insert(rxQueue.end(), raw.begin(), raw.end());
+        cv.notify_all();
+    }
+};
+
+class FakeWsTransport final : public net::IWebSocketTransport {
+public:
+    explicit FakeWsTransport(std::shared_ptr<FakeWsShared> shared) : shared_(std::move(shared)) {}
+
+    bool connect(const std::string& host, int port, bool useTls, int, std::string&) override {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        shared_->connected = true;
+        shared_->connectedHost = host;
+        shared_->connectedPort = port;
+        shared_->connectedTls = useTls;
+        handshakeDone_ = false;
+        txAccum_.clear();
+        return true;
+    }
+
+    int write(const uint8_t* data, size_t len, std::string& err) override {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        if (!shared_->connected) {
+            err = "disconnected";
+            return -1;
+        }
+        txAccum_.insert(txAccum_.end(), data, data + len);
+        if (!handshakeDone_) {
+            std::string raw(reinterpret_cast<const char*>(txAccum_.data()), txAccum_.size());
+            const size_t hdrEnd = raw.find("\r\n\r\n");
+            if (hdrEnd != std::string::npos) {
+                shared_->handshakeRequest = raw.substr(0, hdrEnd + 4);
+                txAccum_.erase(txAccum_.begin(), txAccum_.begin() + static_cast<std::ptrdiff_t>(hdrEnd + 4));
+                std::string key;
+                const std::string needle = "Sec-WebSocket-Key:";
+                size_t kpos = raw.find(needle);
+                if (kpos != std::string::npos) {
+                    kpos += needle.size();
+                    while (kpos < hdrEnd && (raw[kpos] == ' ' || raw[kpos] == '\t')) ++kpos;
+                    size_t kend = raw.find("\r\n", kpos);
+                    if (kend != std::string::npos) key = raw.substr(kpos, kend - kpos);
+                }
+                const std::string accept = net::WebSocketClient::computeAcceptKey(key);
+                const std::string resp =
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                shared_->rxQueue.insert(shared_->rxQueue.end(), resp.begin(), resp.end());
+                for (const auto& f : shared_->postHandshakeFrames) {
+                    shared_->rxQueue.insert(shared_->rxQueue.end(), f.begin(), f.end());
+                }
+                shared_->postHandshakeFrames.clear();
+                handshakeDone_ = true;
+                shared_->cv.notify_all();
+            }
+            return static_cast<int>(len);
+        }
+
+        // Decode masked client frames
+        while (txAccum_.size() >= 2) {
+            const uint8_t b0 = txAccum_[0];
+            const uint8_t b1 = txAccum_[1];
+            const bool masked = (b1 & 0x80u) != 0;
+            uint64_t plen = b1 & 0x7Fu;
+            size_t off = 2;
+            if (plen == 126u) {
+                if (txAccum_.size() < off + 2) break;
+                plen = (static_cast<uint64_t>(txAccum_[off]) << 8) | txAccum_[off + 1];
+                off += 2;
+            } else if (plen == 127u) {
+                if (txAccum_.size() < off + 8) break;
+                plen = 0;
+                for (int i = 0; i < 8; ++i) plen = (plen << 8) | txAccum_[off + i];
+                off += 8;
+            }
+            if (masked && txAccum_.size() < off + 4) break;
+            uint8_t mask[4]{};
+            if (masked) {
+                std::memcpy(mask, txAccum_.data() + off, 4);
+                off += 4;
+            }
+            if (txAccum_.size() < off + plen) break;
+            CapturedWsFrame cf;
+            cf.opcode = b0 & 0x0Fu;
+            cf.fin = (b0 & 0x80u) != 0;
+            cf.masked = masked;
+            cf.payload.assign(txAccum_.begin() + static_cast<std::ptrdiff_t>(off),
+                              txAccum_.begin() + static_cast<std::ptrdiff_t>(off + plen));
+            if (masked) {
+                for (size_t i = 0; i < cf.payload.size(); ++i) cf.payload[i] ^= mask[i & 3u];
+            }
+            txAccum_.erase(txAccum_.begin(), txAccum_.begin() + static_cast<std::ptrdiff_t>(off + plen));
+            shared_->sentFrames.push_back(cf);
+            if (cf.opcode == 0x1u && shared_->onClientText) {
+                std::string text(reinterpret_cast<const char*>(cf.payload.data()), cf.payload.size());
+                shared_->onClientText(text, *shared_);
+            }
+        }
+        return static_cast<int>(len);
+    }
+
+    int read(uint8_t* out, size_t cap, int timeoutMs, std::string&) override {
+        std::unique_lock<std::mutex> lock(shared_->mutex);
+        if (shared_->rxQueue.empty()) {
+            if (!shared_->connected) return -1;
+            if (timeoutMs > 0) {
+                shared_->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                     [&] { return !shared_->rxQueue.empty() || !shared_->connected; });
+            }
+            if (shared_->rxQueue.empty()) return shared_->connected ? 0 : -1;
+        }
+        size_t n = std::min(cap, shared_->rxQueue.size());
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = shared_->rxQueue.front();
+            shared_->rxQueue.pop_front();
+        }
+        return static_cast<int>(n);
+    }
+
+    void close() override {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        shared_->connected = false;
+        shared_->cv.notify_all();
+    }
+
+    bool isConnected() const override {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        return shared_->connected;
+    }
+
+private:
+    std::shared_ptr<FakeWsShared> shared_;
+    bool handshakeDone_ = false;
+    std::vector<uint8_t> txAccum_;
+};
+
+}  // namespace
+
+static void testWebSocketClient() {
+    using namespace xc::net;
+
+    // 1. URL parsing
+    bool tls = false;
+    std::string host, path;
+    int port = 0;
+    CHECK(WebSocketClient::parseWsUrl("wss://play.nvidiagrid.net/nvst/signaling?x=1", tls, host, port, path));
+    CHECK(tls && host == "play.nvidiagrid.net" && port == 443 && path == "/nvst/signaling?x=1");
+    CHECK(WebSocketClient::parseWsUrl("ws://127.0.0.1:8080/ws", tls, host, port, path));
+    CHECK(!tls && host == "127.0.0.1" && port == 8080 && path == "/ws");
+    CHECK(WebSocketClient::parseWsUrl("wss://[::1]:9443/sig", tls, host, port, path));
+    CHECK(tls && host == "::1" && port == 9443 && path == "/sig");
+    CHECK(!WebSocketClient::parseWsUrl("https://example.com/ws", tls, host, port, path));
+
+    // 2. RFC 6455 Sec-WebSocket-Accept canonical vector
+    CHECK(WebSocketClient::computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // 3. encodeClientFrame masking
+    const uint8_t mask[4] = {0x37, 0xFA, 0x21, 0x3D};
+    const uint8_t hello[] = {'H', 'e', 'l', 'l', 'o'};
+    const auto maskedFrame = WebSocketClient::encodeClientFrame(0x1u, hello, sizeof(hello), mask, true);
+    CHECK(maskedFrame.size() == 2 + 4 + 5);
+    CHECK(maskedFrame[0] == 0x81u && maskedFrame[1] == (0x80u | 5u));
+    for (size_t i = 0; i < 5; ++i) {
+        CHECK(static_cast<uint8_t>(maskedFrame[6 + i] ^ mask[i & 3u]) == hello[i]);
+    }
+
+    // 4. Full handshake + text/binary/ping-pong/close frame exchange via IWebSocketTransport
+    auto shared = std::make_shared<FakeWsShared>();
+    const uint8_t binPayload[3] = {0xDE, 0xAD, 0xBE};
+    const uint8_t pingPayload[4] = {'P', 'I', 'N', 'G'};
+    const uint8_t closePayload[2] = {0x03, 0xE8};  // 1000
+    shared->postHandshakeFrames.push_back(buildServerWsText(R"({"type":"hello"})"));
+    shared->postHandshakeFrames.push_back(buildServerWsFrame(0x2u, binPayload, sizeof(binPayload)));
+    shared->postHandshakeFrames.push_back(buildServerWsFrame(0x9u, pingPayload, sizeof(pingPayload)));
+    shared->postHandshakeFrames.push_back(buildServerWsFrame(0x8u, closePayload, sizeof(closePayload)));
+
+    WebSocketClient ws(std::make_unique<FakeWsTransport>(shared));
+    WebSocketOptions opts;
+    opts.headers = {{"Authorization", "GFNAccessToken tok"}};
+    std::string err;
+    CHECK(ws.connect("wss://198.51.100.5:8443/nvst/signaling", opts, err));
+    CHECK(ws.isOpen());
+    CHECK(shared->connectedHost == "198.51.100.5" && shared->connectedPort == 8443 && shared->connectedTls);
+    CHECK(shared->handshakeRequest.find("Authorization: GFNAccessToken tok\r\n") != std::string::npos);
+
+    CHECK(ws.sendText("client-msg", err));
+    CHECK(ws.sendBinary(std::vector<uint8_t>{1, 2, 3}, err));
+    CHECK(ws.sendPing(std::vector<uint8_t>{'A'}, err));
+
+    WebSocketFrame f;
+    CHECK(ws.poll(f, 200, err));
+    CHECK(f.type == WebSocketFrame::Type::Text && f.text == R"({"type":"hello"})");
+    CHECK(ws.poll(f, 200, err));
+    CHECK(f.type == WebSocketFrame::Type::Binary && f.data == (std::vector<uint8_t>{0xDE, 0xAD, 0xBE}));
+    // Ping is answered automatically with masked Pong, then Close is returned
+    CHECK(ws.poll(f, 200, err));
+    CHECK(f.type == WebSocketFrame::Type::Close && f.closeCode == 1000);
+    CHECK(!ws.isOpen());
+
+    bool sawText = false, sawBinary = false, sawPing = false, sawAutoPong = false, sawClose = false;
+    {
+        std::lock_guard<std::mutex> lock(shared->mutex);
+        for (const auto& sf : shared->sentFrames) {
+            CHECK(sf.masked);
+            if (sf.opcode == 0x1u && std::string(sf.payload.begin(), sf.payload.end()) == "client-msg") sawText = true;
+            if (sf.opcode == 0x2u && sf.payload == (std::vector<uint8_t>{1, 2, 3})) sawBinary = true;
+            if (sf.opcode == 0x9u && sf.payload == (std::vector<uint8_t>{'A'})) sawPing = true;
+            if (sf.opcode == 0xAu && sf.payload == (std::vector<uint8_t>{'P', 'I', 'N', 'G'})) sawAutoPong = true;
+            if (sf.opcode == 0x8u) sawClose = true;
+        }
+    }
+    CHECK(sawText && sawBinary && sawPing && sawAutoPong && sawClose);
+
+    // 5. Gate 2 WebSocket protocol hardening regressions
+    auto connectMalformed = [&](const std::vector<std::vector<uint8_t>>& frames, std::string& outErr) {
+        auto s2 = std::make_shared<FakeWsShared>();
+        s2->postHandshakeFrames = frames;
+        WebSocketClient client(std::make_unique<FakeWsTransport>(s2));
+        std::string cerr;
+        CHECK(client.connect("wss://198.51.100.5/ws", {}, cerr));
+        WebSocketFrame outF;
+        bool ok = client.poll(outF, 500, outErr);
+        CHECK(!ok);
+        CHECK(!client.isOpen());
+    };
+    {
+        // 5a. Fragmented message exceeding kMaxWsFrameBytes (two 9 MiB fragments)
+        const std::vector<uint8_t> nineMib(9u * 1024u * 1024u, 0x41u);
+        std::string e;
+        connectMalformed({
+                             buildServerWsFrame(0x2u, nineMib.data(), nineMib.size(), /*fin=*/false),
+                             buildServerWsFrame(0x0u, nineMib.data(), nineMib.size(), /*fin=*/true),
+                         },
+                         e);
+        CHECK(e.find("maximum size") != std::string::npos);
+
+        // 5b. Interleaved non-continuation data frame during fragmentation
+        const uint8_t part1[3] = {'a', 'b', 'c'};
+        const uint8_t intr[3] = {'x', 'y', 'z'};
+        e.clear();
+        connectMalformed({
+                             buildServerWsFrame(0x1u, part1, sizeof(part1), /*fin=*/false),
+                             buildServerWsFrame(0x1u, intr, sizeof(intr), /*fin=*/true),
+                         },
+                         e);
+        CHECK(e.find("interleaved") != std::string::npos);
+
+        // 5c. Fragmented PING (!fin)
+        const uint8_t p1[2] = {'P', '1'};
+        e.clear();
+        connectMalformed({buildServerWsFrame(0x9u, p1, sizeof(p1), /*fin=*/false)}, e);
+        CHECK(e.find("fragmented") != std::string::npos);
+
+        // 5d. Oversized PING (> 125 bytes)
+        const std::vector<uint8_t> bigPing(126, 0x42u);
+        e.clear();
+        connectMalformed({buildServerWsFrame(0x9u, bigPing.data(), bigPing.size(), /*fin=*/true)}, e);
+        CHECK(e.find("oversized") != std::string::npos);
+
+        // 5e. Masked server-to-client frame
+        std::vector<uint8_t> maskedSrv = {0x81u, 0x82u, 0x01u, 0x02u, 0x03u, 0x04u, 0x41u, 0x42u};
+        e.clear();
+        connectMalformed({maskedSrv}, e);
+        CHECK(e.find("masked") != std::string::npos);
+    }
+}
+
+static void testGfnControl() {
+    using namespace xc::stream;
+    std::array<uint8_t, 56> expected{};
+    writeLe16(expected.data(), 0x0207);
+    writeLe16(expected.data() + 2, 52);
+    writeLe32(expected.data() + 4, 7);
+    writeLe16(expected.data() + 34, 1000);
+    writeLe16(expected.data() + 36, 1000);
+    for (uint32_t sequence : {1u, 2u, 0x12345678u}) {
+        writeLe32(expected.data() + 12, sequence);
+        writeLe32(expected.data() + 40, 1234567u * 90u);
+        CHECK(nvstQosPacket(sequence, 1234567) == expected);
+    }
+
+    const uint8_t commands[] = {
+        0x04, 1, 4, 0, 60, 0, 0, 0,
+        0x0b, 1, 22, 0, 1, 0, 18, 0,
+            2, 0, 0xff, 0xff, 0, 0x80,
+            4, 0, 0xff, 0xff, 0, 0x80, // invalid pad
+            2, 0, 0, 0, 0, 0,           // stop
+        0x99, 1, 1, 0, 0,              // unknown command
+        0x0b, 1, 20, 0, 2, 0, 0xff, 0xff, // clamp to payload length
+            1, 0, 0, 0, 0, 0x40, 0x2c, 1,
+            3, 0, 0, 0x80, 0, 0, 0, 0,
+        0x05, 1, 4, 0, 10, 0, 0, 0,
+        0x09, 1, 4, 0, 0x78, 0x56, 0x34, 0x12,
+    };
+    std::vector<Vibration> vibrations;
+    std::vector<std::pair<uint16_t, uint32_t>> session;
+    auto vibrate = [&](const Vibration& v) { vibrations.push_back(v); };
+    forEachControlEvent(commands, sizeof commands, vibrate,
+                        [&](uint16_t code, uint32_t value) { session.emplace_back(code, value); });
+    CHECK((session == std::vector<std::pair<uint16_t, uint32_t>>{
+                          {0x0104, 60}, {0x0105, 10}, {0x0109, 0x12345678}}));
+    CHECK(vibrations.size() == 4);
+    if (vibrations.size() == 4) {
+        CHECK(vibrations[0].gamepadIndex == 2 && vibrations[0].leftMotor == 100 &&
+              vibrations[0].rightMotor == 50 && vibrations[0].durationMs == 1000);
+        CHECK(vibrations[1].gamepadIndex == 2 && vibrations[1].leftMotor == 0 &&
+              vibrations[1].rightMotor == 0 && vibrations[1].durationMs == 0);
+        CHECK(vibrations[2].gamepadIndex == 1 && vibrations[2].leftMotor == 0 &&
+              vibrations[2].rightMotor == 25 && vibrations[2].durationMs == 300);
+        CHECK(vibrations[3].gamepadIndex == 3 && vibrations[3].leftMotor == 50 &&
+              vibrations[3].rightMotor == 0 && vibrations[3].durationMs == 1000);
+    }
+    vibrations.clear();
+    const uint8_t malformed[] = {
+        0x0b, 1, 10, 0, 3, 0, 6, 0, 0, 0, 1, 0, 2, 0, // unknown kind
+        0x0b, 1, 10, 0, 1, 0, 5, 0, 0, 0, 1, 0, 2, 0, // incomplete record
+        0x0b, 1, 12, 0, 1, 0, 6, 0, 0, 0, 1, 0, 2, 0, // truncated TLV
+    };
+    forEachControlEvent(malformed, sizeof malformed, vibrate, {});
+    CHECK(vibrations.empty());
+}
+
+static void testGfnInputEncoder() {
+    using namespace xc::stream;
+    GfnInputEncoder enc;
+    CHECK(!enc.acceptHandshake(nullptr, 0));
+    CHECK(enc.connectedMask() == 0x0001u);
+
+    enc.setGamepadConnected(1, true);
+    CHECK(enc.connectedMask() == 0x0003u);
+    enc.setGamepadConnected(0, false);
+    CHECK(enc.connectedMask() == 0x0002u);
+    enc.setGamepadConnected(0, true);
+
+    // ControllerState -> NVST Controller packet
+    input::ControllerState pad;
+    pad.btnA = true;
+    pad.btnB = true;
+    pad.dpadUp = true;
+    pad.leftStickX = 1.0f;
+    pad.leftStickY = -1.0f;  // pad -1.0 (up) -> wire +1.0 (+32767)
+    pad.triggerR2 = 1.0f;
+    const auto ctrlPkt = enc.encodeControllerState(pad, 0, 1234567ULL);
+    CHECK(ctrlPkt.size() == kNvstControllerPacketSize);
+    CHECK(readLe32(ctrlPkt.data() + 0) == static_cast<uint32_t>(NvstEventType::Controller));
+    CHECK(readLe16(ctrlPkt.data() + 4) == 26);
+    CHECK(readLe16(ctrlPkt.data() + 6) == 0);
+    CHECK(readLe16(ctrlPkt.data() + 8) == 3);
+    CHECK(readLe16(ctrlPkt.data() + 10) == 20);
+    CHECK(readLe16(ctrlPkt.data() + 12) == (0x1000u | 0x2000u | 0x0001u));
+    CHECK(ctrlPkt[15] == 255u);
+    CHECK(readLe16(ctrlPkt.data() + 16) == 32767);
+    CHECK(readLe16(ctrlPkt.data() + 18) == 32767);
+    CHECK(readLe16(ctrlPkt.data() + 26) == 0x55);
+    CHECK(readLe64(ctrlPkt.data() + 30) == 1234567ULL);
+
+    // Mouse: Move + ButtonDown + Wheel, then ButtonUp
+    const auto mouseDown = enc.encodeMouse(MouseFrame{12, -4, 120, -30, 1}, 2000ULL);
+    CHECK(mouseDown.size() == 3);
+    CHECK(mouseDown[0].size() == kNvstMouseMovePacketSize &&
+          readLe32(mouseDown[0].data()) == static_cast<uint32_t>(NvstEventType::MouseMove));
+    CHECK(mouseDown[0][4] == 0 && mouseDown[0][5] == 12);
+    CHECK(mouseDown[0][6] == 0xff && mouseDown[0][7] == 0xfc);
+    CHECK(mouseDown[1].size() == kNvstMouseBtnPacketSize &&
+          readLe32(mouseDown[1].data()) == static_cast<uint32_t>(NvstEventType::MouseButtonDown));
+    CHECK(mouseDown[1][4] == 1u);
+    CHECK(mouseDown[2].size() == kNvstMouseWheelPacketSize &&
+          readLe32(mouseDown[2].data()) == static_cast<uint32_t>(NvstEventType::MouseWheel));
+    CHECK(mouseDown[2][6] == 0xff && mouseDown[2][7] == 0xe2);
+    CHECK(mouseDown[2][4] == 0 && mouseDown[2][5] == 120);
+
+    const auto mouseUp = enc.encodeMouse(MouseFrame{0, 0, 0, 0, 0}, 3000ULL);
+    CHECK(mouseUp.size() == 1);
+    CHECK(readLe32(mouseUp[0].data()) == static_cast<uint32_t>(NvstEventType::MouseButtonUp));
+    CHECK(mouseUp[0][4] == 1u);
+
+    // Keyboard: Shift + 'A' down/up modifier tracking
+    const auto keyPkts = enc.encodeKeys({{0x10, true}, {0x41, true}, {0x41, false}, {0x10, false}}, 4000ULL);
+    CHECK(keyPkts.size() == 4);
+    CHECK(keyPkts[1].size() == kNvstKeyPacketSize);
+    CHECK(readLe32(keyPkts[1].data()) == static_cast<uint32_t>(NvstEventType::KeyDown));
+    CHECK(keyPkts[1][5] == 0x41u && keyPkts[1][7] == 0x01u);
+    CHECK(readLe32(keyPkts[3].data()) == static_cast<uint32_t>(NvstEventType::KeyUp));
+    CHECK(keyPkts[3][5] == 0x10u && keyPkts[3][7] == 0x00u);
+
+    // Rumble decoder
+    std::vector<uint8_t> rumble(24, 0);
+    writeLe32(rumble.data() + 0, static_cast<uint32_t>(NvstEventType::Rumble));
+    writeLe16(rumble.data() + 16, 1);       // padIndex
+    writeLe16(rumble.data() + 18, 32768);   // ~50%
+    writeLe16(rumble.data() + 20, 65535);   // 100%
+    writeLe16(rumble.data() + 22, 250);     // durationMs
+    Vibration vib;
+    CHECK(GfnInputEncoder::decodeVibration(rumble.data(), rumble.size(), vib));
+    CHECK(vib.gamepadIndex == 1 && vib.leftMotor == 50 && vib.rightMotor == 100 && vib.durationMs == 250);
+    CHECK(!GfnInputEncoder::decodeVibration(ctrlPkt.data(), ctrlPkt.size(), vib));
+    CHECK(!GfnInputEncoder::decodeVibration(rumble.data(), 10, vib));
+
+    // Gate 2: NaN/Inf axes & triggers must encode cleanly without FE_INVALID
+    {
+        std::feclearexcept(FE_ALL_EXCEPT);
+        GamepadFrame bad;
+        bad.leftX = std::numeric_limits<float>::quiet_NaN();
+        bad.leftY = std::numeric_limits<float>::infinity();
+        bad.rightX = -std::numeric_limits<float>::infinity();
+        bad.rightY = std::numeric_limits<float>::quiet_NaN();
+        bad.leftTrigger = std::numeric_limits<float>::quiet_NaN();
+        bad.rightTrigger = std::numeric_limits<float>::infinity();
+        const auto badPkt = enc.encodeGamepad(bad, 5000ULL);
+        CHECK(std::fetestexcept(FE_INVALID) == 0);
+        CHECK(badPkt.size() == kNvstControllerPacketSize);
+        CHECK(badPkt[14] == 0u && badPkt[15] == 0u);
+        CHECK(static_cast<int16_t>(readLe16(badPkt.data() + 16)) == 0);
+        CHECK(static_cast<int16_t>(readLe16(badPkt.data() + 18)) == 0);
+        CHECK(static_cast<int16_t>(readLe16(badPkt.data() + 20)) == 0);
+        CHECK(static_cast<int16_t>(readLe16(badPkt.data() + 22)) == 0);
+    }
+
+    // Gate 2: Left/Right modifier keys (VK_LSHIFT + VK_RSHIFT) reference-counted properly
+    {
+        const auto modPkts = enc.encodeKeys({{0xA0, true}, {0xA1, true}, {0xA0, false}, {0xA1, false}}, 6000ULL);
+        CHECK(modPkts.size() == 4);
+        CHECK(modPkts[0][7] == 0x01u);  // LSHIFT down -> Shift active
+        CHECK(modPkts[1][7] == 0x01u);  // RSHIFT down -> Shift still active
+        CHECK(modPkts[2][7] == 0x01u);  // LSHIFT up -> RSHIFT still keeps 0x01
+        CHECK(modPkts[3][7] == 0x00u);  // RSHIFT up -> clears to 0x00
+    }
+    {
+        GfnInputEncoder hsEnc;
+        const uint8_t v2Flags[] = {0x0e, 0x02, 0x02, 0x01};
+        CHECK(hsEnc.acceptHandshake(v2Flags, sizeof v2Flags));
+        CHECK(hsEnc.protocolVersion() == 2);
+        CHECK(hsEnc.encodeControllerState(pad, 0, 1234567).size() == kNvstControllerPacketSize);
+
+        hsEnc.reset();
+        const uint8_t v3Short[] = {0x0e, 0x02, 0x03};
+        CHECK(hsEnc.acceptHandshake(v3Short, sizeof v3Short));
+        CHECK(hsEnc.protocolVersion() == 3);
+
+        hsEnc.reset();
+        const uint8_t v3Flags[] = {0x0e, 0x02, 0x03, 0x01};
+        CHECK(hsEnc.acceptHandshake(v3Flags, sizeof v3Flags));
+        CHECK(hsEnc.protocolVersion() == 3);
+
+        hsEnc.reset();
+        const uint8_t v3Major[] = {0x0e, 0x03, 0x00, 0x00};
+        CHECK(hsEnc.acceptHandshake(v3Major, sizeof v3Major));
+        CHECK(hsEnc.protocolVersion() == 3);
+    }
+
+    const uint8_t v3[] = {0x0e, 0x02, 0x03, 0x00};
+    CHECK(enc.acceptHandshake(v3, sizeof v3));
+    CHECK(enc.protocolVersion() == 3);
+    auto p = enc.encodeControllerState(pad, 0, 1234567);
+    CHECK(p.size() == 54 && p[0] == 0x23 && p[9] == 0x26 && p[10] == 0 && p[12] == 1);
+    CHECK(p[13] == 0x21 && p[14] == 0 && p[15] == 38);
+    CHECK(std::equal(ctrlPkt.begin(), ctrlPkt.end(), p.begin() + 16));
+    CHECK(enc.encodeControllerState(pad, 1)[12] == 1);
+    CHECK(enc.encodeControllerState(pad, 0)[12] == 2);
+    auto k = enc.encodeKey({0x41, true}, 100);
+    CHECK(k.size() == 28 && k[8] == 100 && k[9] == 0x22 && k[10] == 3 && k[15] == 0x41);
+    auto m = enc.encodeMouse(MouseFrame{1, 0, 0, 0, 2}, 100);
+    CHECK(m.size() == 2 && m[0][9] == 0x21 && m[0][11] == 22 && m[1][14] == 3);
+
+}
+
+static void testGfnSessionClient() {
+    using namespace xc::gfn;
+    using namespace xc::provider;
+
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    // 1. Free-tier monitor cap + 401 capture + queue polling + keepalive + stopSession
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "gfn_access_tok";
+        cfg.streamingBaseUrl = "https://cm.test";
+        cfg.vpcId = "NP-SAO-01";
+        cfg.tier = GfnTier::Free;
+        cfg.requestedWidth = 3840;   // must clamp to 1920
+        cfg.requestedHeight = 2160;  // must clamp to 1080
+        cfg.requestedFps = 120;      // must clamp to 60
+
+        int getCalls = 0, putCalls = 0, deleteCalls = 0;
+        std::string seenAuthHeader;
+        std::string seenStartBody;
+        int startStatus = 401;
+
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.method == "POST" && req.url.find("https://cm.test/v2/session?") == 0) {
+                for (const auto& h : req.headers) {
+                    if (h.first == "Authorization") seenAuthHeader = h.second;
+                }
+                seenStartBody = req.body;
+                r.status = startStatus;
+                if (startStatus == 401) {
+                    r.body = R"({"errorMessage":"unauthorized"})";
+                } else {
+                    r.body = R"({
+                        "session": {
+                            "sessionId": "sess-gfn-1",
+                            "status": 1,
+                            "seatSetupInfo": {"queuePosition": 4, "seatSetupEtaSeconds": 90}
+                        }
+                    })";
+                }
+            } else if (req.method == "GET" && req.url.find("https://cm.test/v2/session/sess-gfn-1") == 0) {
+                for (const auto& h : req.headers)
+                    if (h.first == "Authorization") seenAuthHeader = h.second;
+                ++getCalls;
+                r.status = 200;
+                r.body = R"({
+                    "session": {
+                        "sessionId": "sess-gfn-1",
+                        "status": "READY",
+                        "seatSetupInfo": {"queuePosition": 0, "seatSetupEtaSeconds": 0},
+                        "connectionInfo": {"ip": "198.51.100.10", "port": 443, "resourcePath": "/nvst/signaling"},
+                        "iceServerConfiguration": {
+                            "iceServers": [{"urls": ["stun:stun.test:3478"], "username": "u", "credential": "p"}]
+                        }
+                    }
+                })";
+            } else if (req.method == "PUT" && req.url == "https://cm.test/v2/session/sess-gfn-1") {
+                ++putCalls;
+                r.status = 200;
+                r.body = "{}";
+            } else if (req.method == "DELETE" && req.url == "https://cm.test/v2/session/sess-gfn-1") {
+                ++deleteCalls;
+                r.status = 200;
+                r.body = "{}";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        CHECK(!sess.startSession("5001", err));
+        CHECK(sess.lastStatus() == 401 && sess.isFailed());
+
+        const auto unlinked = json::parse(seenStartBody);
+        CHECK(unlinked && (*unlinked)["sessionRequestData"]["accountLinked"].isBool());
+        CHECK(unlinked && !(*unlinked)["sessionRequestData"]["accountLinked"].asBool(true));
+
+        startStatus = 200;
+        sess.setAccountLinked(true);
+        sess.setMaxBitrate(75000000u);
+        CHECK(sess.startSession("5001", err));
+        CHECK(seenAuthHeader == "GFNJWT gfn_access_tok");
+        CHECK(sess.activeSessionId() == "sess-gfn-1");
+        CHECK(!sess.isReady() && !sess.isFailed());
+        CHECK(sess.queuePosition() == 4 && sess.queueEtaSeconds() == 90);
+
+        auto reqJson = json::parse(seenStartBody);
+        CHECK(reqJson && (*reqJson)["sessionRequestData"].isObject());
+        CHECK(reqJson && (*reqJson)["sessionRequestData"]["accountLinked"].asBool());
+        CHECK(seenStartBody.find("GSStreamerType") != std::string::npos);
+        CHECK(seenStartBody.find("WebRTC") != std::string::npos);
+        const auto& mon = (*reqJson)["sessionRequestData"]["clientRequestMonitorSettings"][0];
+        CHECK(mon["widthInPixels"].asInt() == 1920);
+        CHECK(mon["heightInPixels"].asInt() == 1080);
+        CHECK(mon["framesPerSecond"].asInt() == 60);
+
+        auth::GfnProfile renewed;
+        renewed.accessToken = "new-user-token";
+        renewed.idToken = "new-streaming-token";
+        sess.updateCredentials(renewed);
+        bool shouldWait = false;
+        CHECK(sess.pollSessionAlive(shouldWait, err));
+        CHECK(getCalls == 1 && !shouldWait && sess.isReady());
+        CHECK(seenAuthHeader == "GFNJWT new-streaming-token");
+        CHECK(sess.activeSessionId() == "sess-gfn-1");
+        CHECK(sess.wsUrl() == "wss://198.51.100.10:443/nvst/signaling");
+        CHECK(sess.iceServers().size() == 1 && sess.iceServers()[0].urls[0] == "stun:stun.test:3478");
+
+        const auto tc = sess.transportConfig();
+        CHECK(tc.remoteOffersFirst && tc.clientOpensInput && !tc.requiresXboxHandshake && !tc.supportsReconnect);
+        CHECK(tc.resolutionAlias == "1080HQ" && tc.regionName == "NP-SAO-01");
+        CHECK(tc.iceServers.size() == 1);
+
+        CHECK(sess.keepalive(err) && putCalls == 1);
+
+        // WSS signaling roundtrip via fake transport factory
+        auto wsShared = std::make_shared<FakeWsShared>();
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(
+            R"({"ackid":17,"peer_msg":{"from":1,"to":2,"msg":"{\"type\":\"offer\",\"sdp\":\"v=0\\r\\na=ri.partialReliableThresholdMs:150\\r\\na=ri.hidDeviceMask:-1\\r\\na=ri.enablePartiallyReliableTransferGamepad:0x0A\\r\\n\"}"}})"));
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(
+            R"({"peer_msg":{"msg":"{\"candidate\":\"candidate:1 1 UDP 1 127.0.0.1 9000 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}"}})"));
+        sess.setWsTransportFactory([wsShared] { return std::make_unique<FakeWsTransport>(wsShared); });
+
+        std::string dummyOffer;
+        CHECK(!sess.sendSdpOffer("v=0", err));  // server-offer only
+
+        std::string remoteOffer;
+        CHECK(sess.pollSdpAnswer(remoteOffer, err));
+        CHECK(remoteOffer.find("v=0") == 0);
+        CHECK(sess.sendSdpAnswer("v=0\r\na=ice-pwd:pwd\r\na=ice-ufrag:uf\r\na=fingerprint:sha-256 AA:BB\r\n"
+                                  "m=audio 9 RTP/AVP 111\r\nb=AS:128\r\n"
+                                  "m=video 9 RTP/AVP 96\r\na=recvonly\r\n"
+                                  "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nb=TIAS:5000\r\n", err));
+        CHECK(sess.sendIceCandidates({{"a=candidate:2 1 UDP 1 127.0.0.1 9001 typ host", "0", 0}}, err));
+        std::vector<xcloud::IceCandidate> remoteIce;
+        CHECK(sess.pollIceCandidates(remoteIce, err) && remoteIce.size() == 1);
+        CHECK(remoteIce[0].candidate.find("9000") != std::string::npos);
+        CHECK(sess.sendKeyframeRequest());
+
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            CHECK(wsShared->handshakeRequest.find("/sign_in?peer_id=peer-") != std::string::npos);
+            CHECK(wsShared->handshakeRequest.find("Sec-WebSocket-Protocol: x-nv-sessionid.sess-gfn-1") != std::string::npos);
+            CHECK(wsShared->handshakeRequest.find("gfn_access_tok") == std::string::npos);
+            bool sawPeerInfo = false, sawAnswer = false, sawCand = false, sawKf = false, sawAck = false;
+            for (const auto& sf : wsShared->sentFrames) {
+                if (sf.opcode != 0x1u) continue;
+                auto j = json::parse(std::string(sf.payload.begin(), sf.payload.end()));
+                CHECK(j);
+                if (!j) continue;
+                if ((*j)["peer_info"]["signalingVersion"].str() == "3.0") sawPeerInfo = true;
+                if ((*j)["ack"].asInt() == 17) sawAck = true;
+                if (!(*j)["peer_msg"].isObject()) continue;
+                CHECK((*j)["peer_msg"]["from"].asInt() == 2 && (*j)["peer_msg"]["to"].asInt() == 1);
+                auto message = json::parse((*j)["peer_msg"]["msg"].str());
+                CHECK(message);
+                if (!message) continue;
+                if ((*message)["type"].str() == "answer") {
+                    sawAnswer = true;
+                    const auto nvst = (*message)["nvstSdp"].str();
+                    CHECK(nvst.find("a=general.icePassword:pwd") != std::string::npos);
+                    CHECK(nvst.find("a=general.dtlsFingerprint:AA:BB") != std::string::npos);
+                    CHECK(nvst.find("a=ri.partialReliableThresholdMs:150") != std::string::npos);
+                    CHECK(nvst.find("a=video.clientViewportWd:1920") != std::string::npos);
+                    CHECK((*message)["sdp"].str().find("m=video 9 RTP/AVP 96\r\nb=AS:75000\r\na=recvonly\r\n")
+                          != std::string::npos);
+                    CHECK(nvst.find("a=vqos.bw.minimumBitrateKbps:18750\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=video.initialBitrateKbps:56250\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=vqos.bw.maximumBitrateKbps:75000\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=video.framePacing.pid.minTargetFrameTimeUs:15833\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=vqos.resControl.cpmRtc.enable:0\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=ri.hidDeviceMask:4294967295\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=ri.enablePartiallyReliableTransferGamepad:10\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=ri.enablePartiallyReliableTransferHid:4294967295\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=vqos.maxStreamFpsEstimate:") == std::string::npos);
+                }
+                if ((*message)["candidate"].str().find("candidate:2 ") == 0) sawCand = true;
+                if ((*message)["type"].str() == "request_keyframe") sawKf = true;
+            }
+            CHECK(sawAck && sawPeerInfo && sawAnswer && sawCand && sawKf);
+        }
+
+        sess.stopSession();
+        CHECK(deleteCalls == 1 && sess.activeSessionId().empty());
+    }
+
+    // Regional routing, dual native/WebRTC descriptors and a real queue
+    // pause are distinct from an optional advertising flag.
+    {
+        auth::GfnProfile profile;
+        profile.streamingBaseUrl = "https://prod.aby.geforcenow.nvidiagrid.net/";
+        profile.idToken = "seat-token";
+        profile.accessToken = "other-token";
+        auto ws = std::make_shared<FakeWsShared>();
+        ws->postHandshakeFrames.push_back(buildServerWsText(R"({"type":"offer","sdp":"v=0"})"));
+        int stops = 0;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response response;
+            response.status = 200;
+            if (req.url == auth::GfnEndpoints{}.userInfoUrl) {
+                response.body = R"({"age":27})";
+                return response;
+            }
+            if (req.url.find("/v2/serverInfo") != std::string::npos) {
+                const auto hasInfoHdr = [&](const std::string& k, const std::string& v) {
+                    return std::find(req.headers.begin(), req.headers.end(), std::make_pair(k, v)) != req.headers.end();
+                };
+                CHECK(hasInfoHdr("NV-Client-Type", "NATIVE"));
+                CHECK(hasInfoHdr("NV-Client-Streamer", "NVIDIA-CLASSIC"));
+                response.body = R"({"metaData":[{"key":"local-region","value":"LATAM North"},
+                    {"key":"gfn-regions","value":"LATAM North,LATAM South"},
+                    {"key":"LATAM North","value":"https://north.aby.geforcenow.nvidiagrid.net/"},
+                    {"key":"LATAM South","value":"https://latam.aby.geforcenow.nvidiagrid.net/"}]})";
+                return response;
+            }
+            const auto base = req.method == "POST" ? "https://latam.aby.geforcenow.nvidiagrid.net/v2/session"
+                                                   : "https://control.aby.geforcenow.nvidiagrid.net/v2/session/partner";
+            CHECK(req.url.rfind(base, 0) == 0);
+            const auto hasHeader = [&](const std::string& k, const std::string& v) {
+                return std::find(req.headers.begin(), req.headers.end(), std::make_pair(k, v)) != req.headers.end();
+            };
+            CHECK(hasHeader("Authorization", "GFNJWT seat-token"));
+            CHECK(hasHeader("NV-Client-Type", "BROWSER"));
+            CHECK(hasHeader("NV-Client-Streamer", "WEBRTC"));
+            if (req.method == "POST") {
+                CHECK(hasHeader("Content-Type", "application/json"));
+                auto body = json::parse(req.body);
+                CHECK(body && (*body)["sessionRequestData"]["userAge"].asInt() == 27);
+                CHECK(body && (*body)["sessionRequestData"]["clientPlatformName"].str() == "browser");
+                CHECK(body && !(*body)["sessionRequestData"].has("zone"));
+                response.body = R"({"session":{"sessionId":"partner","status":1,"queuePosition":3,
+                    "sessionControlInfo":{"ip":"control.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"seatSetupEta":30000},
+                    "sessionAdsRequired":true,"opportunity":{"queuePaused":false}}})";
+            } else if (req.method == "GET" && !stops) {
+                response.body = R"({"session":{"sessionId":"partner","status":2,"connectionInfo":[
+                    {"usage":14,"appLevelProtocol":4,"ip":"seat.example","port":8443,"resourcePath":"/nvst/"},
+                    {"usage":14,"appLevelProtocol":1,"ip":"native.example","port":322},
+                    {"usage":17,"ip":["203.0.113.17"],"port":49017}]}})";
+            } else if (req.method == "GET") {
+                response.body = R"({"session":{"sessionId":"partner","status":1,
+                    "sessionAdsRequired":true,"opportunity":{"queuePaused":true}}})";
+            } else if (req.method == "DELETE") {
+                ++stops;
+            }
+            return response;
+        });
+        GfnSessionClient regional(profile, auth::GfnEndpoints{}, "LATAM South");
+        regional.setWsTransportFactory([ws] { return std::make_unique<FakeWsTransport>(ws); });
+        std::string err, offer;
+        CHECK(regional.startSession("111", err) && regional.queuePosition() == 3);
+        CHECK(regional.queueEtaSeconds() == -1);
+        CHECK(regional.pollSessionStatus(err) && regional.isReady());
+        CHECK(regional.pollSdpAnswer(offer, err) && offer == "v=0");
+        CHECK(ws->connectedHost == "seat.example" && ws->connectedPort == 8443 && ws->connectedTls);
+        CHECK(ws->handshakeRequest.find("version=3.0&peer_role=1&pairing_id=partner") != std::string::npos);
+        std::vector<xcloud::IceCandidate> remote;
+        CHECK(regional.pollIceCandidates(remote, err) && remote.size() == 1);
+        CHECK(!remote.empty() && remote[0].candidate.find("203.0.113.17 49017") != std::string::npos);
+        regional.stopSession();
+        CHECK(regional.startSession("111", err));
+        CHECK(regional.pollSessionStatus(err) && regional.isFailed());
+        CHECK(regional.errorMessage().find("paused") != std::string::npos);
+        regional.stopSession();
+        CHECK(stops == 2);
+    }
+
+    // 2. Ultimate tier allows 4K120
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "ult_tok";
+        cfg.streamingBaseUrl = "https://cm.test";
+        cfg.tier = GfnTier::Ultimate;
+        cfg.requestedWidth = 3840;
+        cfg.requestedHeight = 2160;
+        cfg.requestedFps = 120;
+        std::string seenBody;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            seenBody = req.body;
+            r.status = 200;
+            r.body = R"({"session":{"sessionId":"ult-1","status":"READY"}})";
+            return r;
+        });
+        GfnSessionClient ult(cfg);
+        std::string err;
+        CHECK(ult.startSession("777", err));
+        auto j = json::parse(seenBody);
+        const auto& mon = (*j)["sessionRequestData"]["clientRequestMonitorSettings"][0];
+        CHECK(mon["widthInPixels"].asInt() == 3840);
+        CHECK(mon["heightInPixels"].asInt() == 2160);
+        CHECK(mon["framesPerSecond"].asInt() == 120);
+        CHECK(ult.transportConfig().resolutionAlias == "1440");
+        ult.stopSession();
+
+        // Gate 2: huge/non-uint64 gameId string must not throw std::out_of_range
+        CHECK(ult.startSession("99999999999999999999999", err));
+        ult.stopSession();
+    }
+
+    // 3. P0/P1 regressions: positive statusCode failure, self peer_info ackid,
+    //    object peer_msg.msg with nvstSdp partialReliableThresholdMs, and WS BYE keepalive termination
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://cm.test";
+        cfg.deviceId = "dev-p0";
+
+        int putCalls = 0;
+        int phase = 0;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.method == "POST") {
+                if (phase == 0) {
+                    r.body = R"({"requestStatus":{"statusCode":2,"statusDescription":"Seat allocation denied"},"session":{"sessionId":"bad-1","status":1}})";
+                } else {
+                    r.body = R"({"requestStatus":{"statusCode":1,"statusDescription":"Success"},"session":{"sessionId":"s-p0","status":2,"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"198.51.100.20","port":443,"resourcePath":"/nvst/"}]}})";
+                }
+            } else if (req.method == "PUT") {
+                ++putCalls;
+                r.body = "{}";
+            } else {
+                r.body = "{}";
+            }
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        // Positive requestStatus.statusCode != 1 must fail the session
+        CHECK(!sess.startSession("100", err));
+        CHECK(sess.isFailed() && err.find("Seat allocation denied") != std::string::npos);
+
+        // Next session: WS self peer_info ACK + object peer_msg.msg + nvstSdp threshold + BYE keepalive
+        phase = 1;
+        auto wsShared = std::make_shared<FakeWsShared>();
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(
+            R"({"ackid":42,"peer_info":{"name":"peer-dev-p0","id":7,"connected":true}})"));
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(
+            R"({"ackid":43,"peer_msg":{"from":9,"to":7,"msg":{"type":"offer","sdp":"v=0\r\n","nvstSdp":"v=0\r\na=ri.partialReliableThresholdMs:180\r\na=ri.hidDeviceMask:0x0F\r\na=ri.enablePartiallyReliableTransferHid:0\r\na=ri.enablePartiallyReliableTransferGamepad:invalid\r\n"}}})"));
+        sess.setWsTransportFactory([wsShared] { return std::make_unique<FakeWsTransport>(wsShared); });
+
+        CHECK(sess.startSession("100", err) && sess.isReady());
+        std::string offer;
+        CHECK(sess.pollSdpAnswer(offer, err) && offer == "v=0\r\n");
+        CHECK(sess.partialReliableThresholdMs() == 180);
+        const std::string limitedAnswer = "v=0\r\na=ice-pwd:p\r\na=ice-ufrag:u\r\na=fingerprint:sha-256 11:22\r\n"
+                                          "m=video 9 RTP/AVP 96\r\nb=TIAS:6000000\r\n";
+        sess.setMaxBitrate(2000000u);
+        CHECK(sess.sendSdpAnswer(limitedAnswer, err));
+
+        // Server sends BYE -> keepalive must return false and must NOT fall back to HTTP PUT
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            const auto bye = buildServerWsText(R"({"peer_msg":{"from":9,"to":7,"msg":"BYE"}})");
+            wsShared->rxQueue.insert(wsShared->rxQueue.end(), bye.begin(), bye.end());
+            wsShared->cv.notify_all();
+        }
+        err.clear();
+        CHECK(!sess.keepalive(err));
+        CHECK(err.find("ended") != std::string::npos);
+        CHECK(putCalls == 0);
+        // Second keepalive after WS termination must still fail without hitting HTTP PUT
+        err.clear();
+        CHECK(!sess.keepalive(err));
+        CHECK(putCalls == 0);
+
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            bool ackedSelfPeerInfo = false, ackedOffer = false, sawNvst180 = false, sawIds = false;
+            for (const auto& sf : wsShared->sentFrames) {
+                if (sf.opcode != 0x1u) continue;
+                auto j = json::parse(std::string(sf.payload.begin(), sf.payload.end()));
+                if (!j) continue;
+                if ((*j)["ack"].asInt() == 42) ackedSelfPeerInfo = true;
+                if ((*j)["ack"].asInt() == 43) ackedOffer = true;
+                if ((*j)["peer_msg"].isObject()) {
+                    if ((*j)["peer_msg"]["from"].asInt() == 7 && (*j)["peer_msg"]["to"].asInt() == 9) sawIds = true;
+                    auto inner = json::parse((*j)["peer_msg"]["msg"].str());
+                    if (inner && (*inner)["nvstSdp"].str().find("a=ri.partialReliableThresholdMs:180") != std::string::npos) {
+                        sawNvst180 = true;
+                        CHECK((*inner)["sdp"].str() == limitedAnswer);
+                        const auto nvst = (*inner)["nvstSdp"].str();
+                        CHECK(nvst.find("a=ri.hidDeviceMask:15\r\n") != std::string::npos);
+                        CHECK(nvst.find("a=ri.enablePartiallyReliableTransferGamepad:1\r\n") != std::string::npos);
+                        CHECK(nvst.find("a=ri.enablePartiallyReliableTransferHid:0\r\n") != std::string::npos);
+                        CHECK(nvst.find("a=vqos.bw.minimumBitrateKbps:4000\r\n") != std::string::npos);
+                        CHECK(nvst.find("a=video.initialBitrateKbps:4000\r\n") != std::string::npos);
+                        CHECK(nvst.find("a=vqos.bw.maximumBitrateKbps:4000\r\n") != std::string::npos);
+                    }
+                }
+            }
+            CHECK(ackedSelfPeerInfo && ackedOffer && sawIds && sawNvst180);
+        }
+        sess.stopSession();
+    }
+
+    // 3b. PS4 Auto bitrate (13 Mbps) NVST SDP alignment (75% initial = 9750 kbps)
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://cm.test";
+        net::setTestTransport([](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.method == "POST") {
+                r.body = R"({"requestStatus":{"statusCode":1,"statusDescription":"Success"},"session":{"sessionId":"ps4-13m","status":2,"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"198.51.100.20","port":443,"resourcePath":"/nvst/"}]}})";
+            } else {
+                r.body = "{}";
+            }
+            return r;
+        });
+        GfnSessionClient sess(cfg);
+        auto wsShared = std::make_shared<FakeWsShared>();
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(
+            R"({"ackid":1,"peer_info":{"name":"peer-dev-p0","id":7,"connected":true}})"));
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(
+            R"({"ackid":2,"peer_msg":{"from":9,"to":7,"msg":{"type":"offer","sdp":"v=0\r\n","nvstSdp":"v=0\r\na=ri.partialReliableThresholdMs:150\r\n"}}})"));
+        sess.setWsTransportFactory([wsShared] { return std::make_unique<FakeWsTransport>(wsShared); });
+        sess.setMaxBitrate(13000000u);
+        sess.setResolution(1920, 1080, 60);
+        std::string err;
+        CHECK(sess.startSession("100028911", err) && sess.isReady());
+        std::string offer;
+        CHECK(sess.pollSdpAnswer(offer, err));
+        const std::string ps4Answer =
+            "v=0\r\na=ice-pwd:p\r\na=ice-ufrag:u\r\na=fingerprint:sha-256 AA:BB\r\n"
+            "m=video 9 RTP/AVP 96\r\na=recvonly\r\n";
+        CHECK(sess.sendSdpAnswer(ps4Answer, err));
+        bool saw13m = false;
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            for (const auto& sf : wsShared->sentFrames) {
+                if (sf.opcode != 0x1u) continue;
+                auto j = json::parse(std::string(sf.payload.begin(), sf.payload.end()));
+                if (!j) continue;
+                auto inner = json::parse((*j)["peer_msg"]["msg"].str());
+                if (inner && (*inner)["nvstSdp"].str().find("a=vqos.bw.maximumBitrateKbps:13000\r\n") != std::string::npos) {
+                    const auto nvst = (*inner)["nvstSdp"].str();
+                    CHECK(nvst.find("a=video.initialBitrateKbps:9750\r\n") != std::string::npos);
+                    CHECK(nvst.find("a=vqos.bw.minimumBitrateKbps:4000\r\n") != std::string::npos);
+                    CHECK((*inner)["sdp"].str().find("b=AS:13000\r\n") != std::string::npos);
+                    saw13m = true;
+                }
+            }
+        }
+        CHECK(saw13m);
+        sess.stopSession();
+    }
+
+    // 4. Hardening regressions: statusCode!=1 + session.errorMessage, port==0 + relative resourcePath,
+    //    heartbeat echo suppression, falsy error fields (0/""/false), and remote peer_info connected:false
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://cm.test";
+        cfg.deviceId = "dev-hard";
+
+        int putCalls = 0;
+        int phase = 0;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.method == "POST") {
+                if (phase == 0) {
+                    // Both session.errorMessage and requestStatus.statusCode != 1 present while session.status == 1
+                    r.body = R"({"requestStatus":{"statusCode":2,"statusDescription":"Denied"},
+                        "session":{"sessionId":"bad-2","status":1,"errorMessage":"Quota exceeded"}})";
+                } else {
+                    // port == 0 and relative resourcePath without leading slash
+                    r.body = R"({"requestStatus":{"statusCode":1},
+                        "session":{"sessionId":"s-hard","status":2,
+                        "sessionControlInfo":{"ip":"ctrl.aby.geforcenow.nvidiagrid.net","port":0},
+                        "connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"198.51.100.30","port":0,"resourcePath":"nvst/"}]}})";
+                }
+            } else if (req.method == "PUT") {
+                ++putCalls;
+                r.body = "{}";
+            } else {
+                r.body = "{}";
+            }
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        CHECK(!sess.startSession("100", err));
+        CHECK(sess.isFailed() && err == "Quota exceeded");
+
+        phase = 1;
+        auto wsShared = std::make_shared<FakeWsShared>();
+        // Falsy error fields must NOT kill signaling; offer must still be extracted
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(R"({"error":0,"ackid":50})"));
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(R"({"error":""})"));
+        wsShared->postHandshakeFrames.push_back(buildServerWsText(R"({"error":false,"type":"offer","sdp":"v=0\r\n"})"));
+        sess.setWsTransportFactory([wsShared] { return std::make_unique<FakeWsTransport>(wsShared); });
+
+        CHECK(sess.startSession("100", err) && sess.isReady());
+        CHECK(sess.wsUrl() == "wss://198.51.100.30:443/nvst/");
+
+        std::string offer;
+        CHECK(sess.pollSdpAnswer(offer, err) && offer == "v=0\r\n");
+
+        // Server immediately echoes {"hb":1} -> keepalive must NOT bounce another {"hb":1} back
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            const auto hb = buildServerWsText(R"({"hb":1})");
+            wsShared->rxQueue.insert(wsShared->rxQueue.end(), hb.begin(), hb.end());
+            wsShared->cv.notify_all();
+        }
+        CHECK(sess.keepalive(err));
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            int hbSentCount = 0;
+            for (const auto& sf : wsShared->sentFrames) {
+                if (sf.opcode != 0x1u) continue;
+                auto j = json::parse(std::string(sf.payload.begin(), sf.payload.end()));
+                if (j && (*j)["hb"].asInt() == 1) ++hbSentCount;
+            }
+            CHECK(hbSentCount == 1);
+        }
+
+        // Remote peer_info connected:false must terminate signaling without falling back to HTTP PUT
+        {
+            std::lock_guard<std::mutex> lock(wsShared->mutex);
+            const auto dc = buildServerWsText(R"({"ackid":51,"peer_info":{"name":"server","id":1,"connected":false}})");
+            wsShared->rxQueue.insert(wsShared->rxQueue.end(), dc.begin(), dc.end());
+            wsShared->cv.notify_all();
+        }
+        err.clear();
+        CHECK(!sess.keepalive(err));
+        CHECK(putCalls == 0);
+        sess.stopSession();
+    }
+}
+
+namespace {
+
+class MockGfnLoopbackSignaling final : public stream::IStreamSignaling {
+public:
+    MockGfnLoopbackSignaling(std::shared_ptr<rtc::PeerConnection> serverPc,
+                             std::string offer,
+                             std::vector<xcloud::IceCandidate> serverCands)
+        : serverPc_(std::move(serverPc)),
+          offer_(std::move(offer)),
+          serverCands_(std::move(serverCands)) {}
+
+    provider::ProviderKind provider() const override { return provider::ProviderKind::GeForceNow; }
+    const std::string& activeSessionId() const override { return sid_; }
+    stream::StreamTransportConfig transportConfig() const override {
+        stream::StreamTransportConfig tc;
+        tc.resolutionAlias = "1080HQ";
+        tc.defaultMaxBitrate = 25000000u;
+        tc.remoteOffersFirst = true;
+        tc.clientOpensInput = openInputLocally;
+        tc.requiresXboxHandshake = false;
+        tc.supportsReconnect = false;
+        return tc;
+    }
+    bool sendSdpOffer(const std::string&, std::string&) override { return false; }
+    bool pollSdpAnswer(std::string& answer, std::string&) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (delayedOfferReadyAtMs > 0 && platform::nowMs() < delayedOfferReadyAtMs) {
+            return true;
+        }
+        answer = std::move(offer_);
+        offer_.clear();
+        return true;
+    }
+    bool sendSdpAnswer(const std::string& answer, std::string&) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            lastAnswer = answer;
+        }
+        if (serverPc_) {
+            serverPc_->setRemoteDescription(rtc::Description(answer, rtc::Description::Type::Answer));
+        }
+        return true;
+    }
+    bool sendIceCandidates(const std::vector<xcloud::IceCandidate>& cands, std::string&) override {
+        if (serverPc_) {
+            for (const auto& c : cands) {
+                if (!c.candidate.empty()) {
+                    serverPc_->addRemoteCandidate(rtc::Candidate(c.candidate, c.sdpMid));
+                }
+            }
+        }
+        return true;
+    }
+    bool pollIceCandidates(std::vector<xcloud::IceCandidate>& out, std::string&) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (delayedIceReadyAtMs > 0 && platform::nowMs() < delayedIceReadyAtMs) {
+            return true;
+        }
+        out.swap(serverCands_);
+        return true;
+    }
+    bool pollSessionAlive(bool& shouldWait, std::string&) override {
+        ++pollAliveCount;
+        shouldWait = false;
+        return true;
+    }
+    bool keepalive(std::string& err) override {
+        ++keepaliveCount;
+        if (recordKeepaliveThreads.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            keepaliveThreadIds.push_back(std::this_thread::get_id());
+        }
+        if (failKeepalive.load(std::memory_order_acquire)) {
+            err = "GeForce NOW signaling session ended";
+            return false;
+        }
+        return true;
+    }
+    int partialReliableThresholdMs() const override { return partialReliableMs; }
+    bool sendKeyframeRequest() override {
+        ++keyframeCount;
+        return true;
+    }
+    void stopSession() override { ++stopCount; }
+    std::vector<std::thread::id> snapshotKeepaliveThreadIds() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return keepaliveThreadIds;
+    }
+
+    bool openInputLocally = false;
+    int partialReliableMs = 300;
+    uint64_t delayedOfferReadyAtMs = 0;
+    uint64_t delayedIceReadyAtMs = 0;
+    std::string lastAnswer;
+    std::atomic<bool> failKeepalive{false};
+    std::atomic<bool> recordKeepaliveThreads{false};
+    std::vector<std::thread::id> keepaliveThreadIds;
+    std::atomic<int> keepaliveCount{0};
+    std::atomic<int> keyframeCount{0};
+    std::atomic<int> pollAliveCount{0};
+    std::atomic<int> stopCount{0};
+
+private:
+    std::string sid_ = "mock-gfn-loopback";
+    std::shared_ptr<rtc::PeerConnection> serverPc_;
+    std::mutex mutex_;
+    std::string offer_;
+    std::vector<xcloud::IceCandidate> serverCands_;
+};
+
+}  // namespace
+
+static void testServerOfferWebRtcAndIStreamSignaling() {
+    using namespace xc::stream;
+
+    // 1. GssvClient IStreamSignaling contract regression check
+    {
+        xcloud::GssvClient gssvCloud("xgpuweb");
+        gssvCloud.setResolution(xcloud::Resolution::P720);
+        auto tc720 = gssvCloud.transportConfig();
+        CHECK(!tc720.remoteOffersFirst && tc720.requiresXboxHandshake && tc720.supportsReconnect);
+        CHECK(tc720.resolutionAlias == "720HQ");
+
+        gssvCloud.setResolution(xcloud::Resolution::P1440);
+        CHECK(gssvCloud.transportConfig().resolutionAlias == "1440");
+
+        xcloud::GssvClient gssvHome("xhome");
+        CHECK(gssvHome.isHome() && gssvHome.provider() == provider::ProviderKind::XboxHome);
+        CHECK(gssvHome.transportConfig().supportsReconnect);
+    }
+
+    // Helper to build a local server-offer PeerConnection with H.264, Opus, and NVST input channel
+    auto makeServerOfferPeer = [](std::shared_ptr<rtc::PeerConnection>& outPc,
+                                  std::shared_ptr<rtc::DataChannel>& outDc,
+                                  std::shared_ptr<std::atomic<bool>>& outDcOpen,
+                                  std::string& outOffer,
+                                  std::vector<xcloud::IceCandidate>& outCands,
+                                  std::function<void(const std::vector<uint8_t>&)> onServerInput,
+                                  std::shared_ptr<rtc::Track>* videoOut = nullptr) {
+        rtc::Configuration cfg;
+        // Create a single offer after adding both tracks. Auto-negotiation
+        // on createDataChannel would otherwise race the media setup.
+        cfg.disableAutoNegotiation = true;
+        outPc = std::make_shared<rtc::PeerConnection>(cfg);
+        outDcOpen = std::make_shared<std::atomic<bool>>(false);
+        std::mutex m;
+        std::condition_variable cv;
+        bool gathered = false;
+        outPc->onLocalCandidate([&](rtc::Candidate c) {
+            std::lock_guard<std::mutex> lock(m);
+            xcloud::IceCandidate ic;
+            ic.candidate = std::string(c);
+            ic.sdpMid = c.mid();
+            outCands.push_back(std::move(ic));
+        });
+        outPc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState s) {
+            if (s == rtc::PeerConnection::GatheringState::Complete) {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    gathered = true;
+                }
+                cv.notify_all();
+            }
+        });
+
+        outDc = outPc->createDataChannel("input_channel_partially_reliable");
+        outDc->onOpen([outDcOpen] { outDcOpen->store(true, std::memory_order_release); });
+        outDc->onMessage([onServerInput = std::move(onServerInput)](rtc::message_variant msg) {
+            if (auto b = std::get_if<rtc::binary>(&msg)) {
+                std::vector<uint8_t> raw(b->size());
+                std::memcpy(raw.data(), b->data(), b->size());
+                if (onServerInput) onServerInput(raw);
+            }
+        });
+        rtc::Description::Video v("video", rtc::Description::Direction::SendOnly);
+        v.addH264Codec(96);
+        v.addSSRC(7, "video");
+        auto video = outPc->addTrack(v);
+        if (videoOut) *videoOut = video;
+        rtc::Description::Audio a("audio", rtc::Description::Direction::SendOnly);
+        a.addOpusCodec(111);
+        auto audio = outPc->addTrack(a);
+
+        outPc->setLocalDescription(rtc::Description::Type::Offer);
+        {
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] { return gathered; }));
+        }
+        outPc->onLocalCandidate(nullptr);
+        outPc->onGatheringStateChange(nullptr);
+        auto desc = outPc->localDescription();
+        CHECK(desc.has_value());
+        if (desc) outOffer = std::string(*desc);
+        CHECK(outOffer.find("m=video") != std::string::npos);
+        CHECK(outOffer.find("m=audio") != std::string::npos);
+    };
+
+    // 2. StreamSession server-offer WebRTC + NVST input + NVST rumble + keyframe request
+    {
+        std::mutex rxMtx;
+        std::condition_variable rxCv;
+        std::vector<std::vector<uint8_t>> serverReceived;
+        std::vector<Vibration> vibrations;
+
+        std::shared_ptr<rtc::PeerConnection> serverPc;
+        std::shared_ptr<rtc::Track> serverVideo;
+        std::vector<uint8_t> receivedVideo;
+        std::shared_ptr<rtc::DataChannel> serverDc;
+        std::shared_ptr<std::atomic<bool>> serverDcOpen;
+        std::string offer;
+        std::vector<xcloud::IceCandidate> cands;
+        makeServerOfferPeer(serverPc, serverDc, serverDcOpen, offer, cands, [&](const std::vector<uint8_t>& pkt) {
+            std::lock_guard<std::mutex> lock(rxMtx);
+            serverReceived.push_back(pkt);
+            rxCv.notify_all();
+        }, &serverVideo);
+
+        MockGfnLoopbackSignaling sig(serverPc, offer, cands);
+        StreamCallbacks cb;
+        cb.video = [&](const uint8_t* data, size_t len, uint32_t, uint64_t) {
+            std::lock_guard<std::mutex> lock(rxMtx);
+            receivedVideo.assign(data, data + len);
+            rxCv.notify_all();
+        };
+        cb.vibration = [&](const Vibration& v) {
+            std::lock_guard<std::mutex> lock(rxMtx);
+            vibrations.push_back(v);
+            rxCv.notify_all();
+        };
+
+        StreamSession session(sig, cb, StreamOptions{});
+        std::string err;
+        CHECK(session.start(err));
+        CHECK(session.isOpen());
+
+        // One synthetic 32x32 black IDR encoded with x264 baseline, split
+        // into SPS, PPS and IDR NALs. Exercise SRTP, reassembly and decoding.
+        CHECK(serverVideo && serverVideo->isOpen());
+        if (serverVideo && serverVideo->isOpen()) {
+            uint8_t seq = 1;
+            auto sendNal = [&](bool marker, std::initializer_list<uint8_t> nal) {
+                std::vector<uint8_t> packet = {0x80, static_cast<uint8_t>(marker ? 0xe0 : 0x60),
+                                               0, seq++, 0, 0, 0, 1, 0, 0, 0, 7};
+                packet.insert(packet.end(), nal.begin(), nal.end());
+                serverVideo->send(reinterpret_cast<const rtc::byte*>(packet.data()), packet.size());
+            };
+            sendNal(false, {0x67,0x42,0xc0,0x0a,0xd9,0x09,0x6c,0x04,0x40,0,0,3,0,0x40,0,0,0x1e,0x23,0xc4,0x89,0x92});
+            sendNal(false, {0x68,0xcb,0x83,0xcb,0x20});
+            sendNal(true, {0x65,0x88,0x84,0x04,0xbc,0x98,0xa0,0,0x38,0xa3,0x27,0x5d,0x78});
+        }
+        {
+            std::unique_lock<std::mutex> lock(rxMtx);
+            CHECK(rxCv.wait_for(lock, std::chrono::seconds(3), [&] { return !receivedVideo.empty(); }));
+            media::VideoDecoder decoder;
+            media::Picture picture;
+            CHECK(decoder.init(1, false));
+            CHECK(decoder.decode(receivedVideo.data(), receivedVideo.size(), picture, 1));
+            CHECK(picture.width == 32 && picture.height == 32);
+        }
+
+        GamepadFrame gf;
+        gf.buttons = kA;
+        session.sendGamepad(gf);
+        session.sendMouse(MouseFrame{5, -7, 0, 0, 0});
+        session.sendKeys({KeyFrame{0x41, true}});
+        // The receiver can also request an IDR while waiting for the first frame.
+        const int beforeRequest = sig.keyframeCount.load();
+        session.requestKeyframe();
+        CHECK(sig.keyframeCount.load() == beforeRequest + 1);
+
+        {
+            std::unique_lock<std::mutex> lock(rxMtx);
+            CHECK(rxCv.wait_for(lock, std::chrono::seconds(3), [&] { return serverReceived.size() >= 3; }));
+            CHECK(readLe32(serverReceived[0].data()) == static_cast<uint32_t>(NvstEventType::Controller));
+            CHECK(readLe32(serverReceived[1].data()) == static_cast<uint32_t>(NvstEventType::MouseMove));
+            CHECK(readLe32(serverReceived[2].data()) == static_cast<uint32_t>(NvstEventType::KeyDown));
+        }
+
+        // Send NVST rumble packet from server to client
+        for (int i = 0; i < 100 && !serverDcOpen->load(std::memory_order_acquire); ++i) {
+            platform::sleepMs(10);
+        }
+        CHECK(serverDcOpen->load(std::memory_order_acquire));
+        std::vector<uint8_t> rumble(24, 0);
+        writeLe32(rumble.data() + 0, static_cast<uint32_t>(NvstEventType::Rumble));
+        writeLe16(rumble.data() + 16, 0);
+        writeLe16(rumble.data() + 18, 65535);
+        writeLe16(rumble.data() + 20, 32768);
+        writeLe16(rumble.data() + 22, 120);
+        serverDc->send(reinterpret_cast<const rtc::byte*>(rumble.data()), rumble.size());
+
+        {
+            std::unique_lock<std::mutex> lock(rxMtx);
+            CHECK(rxCv.wait_for(lock, std::chrono::seconds(3), [&] { return !vibrations.empty(); }));
+            CHECK(vibrations[0].leftMotor == 100 && vibrations[0].rightMotor == 50 && vibrations[0].durationMs == 120);
+        }
+
+        session.close();
+        serverPc->close();
+    }
+
+    // 3. StreamPlayer with GFN IStreamSignaling (supportsReconnect = false)
+    {
+        std::mutex rxMtx;
+        std::condition_variable rxCv;
+        std::vector<std::vector<uint8_t>> serverReceived;
+        std::vector<std::vector<uint8_t>> qosReceived;
+
+        std::shared_ptr<rtc::PeerConnection> serverPc;
+        std::shared_ptr<rtc::DataChannel> serverDc;
+        std::shared_ptr<std::atomic<bool>> serverDcOpen;
+        std::string offer;
+        std::vector<xcloud::IceCandidate> cands;
+        makeServerOfferPeer(serverPc, serverDc, serverDcOpen, offer, cands, {});
+        std::vector<std::shared_ptr<rtc::DataChannel>> channels;
+        serverPc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> ch) {
+            {
+                std::lock_guard<std::mutex> lock(rxMtx);
+                channels.push_back(ch);
+            }
+            const bool qos = ch->label() == "control_channel_partially_reliable";
+            ch->onMessage([&, qos](rtc::message_variant msg) {
+                auto b = std::get_if<rtc::binary>(&msg);
+                if (!b || b->size() < 10) return;
+                const auto* data = reinterpret_cast<const uint8_t*>(b->data());
+                std::lock_guard<std::mutex> lock(rxMtx);
+                (qos ? qosReceived : serverReceived).emplace_back(data, data + b->size());
+                rxCv.notify_all();
+            });
+            if (ch->label() == "input_channel_v1") {
+                auto handshake = [weak = std::weak_ptr<rtc::DataChannel>(ch)] {
+                    const uint8_t version[] = {0x0e, 2, 3, 0};
+                    if (auto c = weak.lock()) c->send(reinterpret_cast<const rtc::byte*>(version), sizeof version);
+                };
+                ch->onOpen(handshake);
+                if (ch->isOpen()) handshake();
+            }
+        });
+        MockGfnLoopbackSignaling sig(serverPc, offer, cands);
+        sig.openInputLocally = true;
+        app::StreamPlayer player(sig);
+        std::string err;
+        CHECK(player.start(err));
+        CHECK(player.running());
+
+        // The first two reports must arrive even without input or a worker tick.
+        {
+            std::unique_lock<std::mutex> lock(rxMtx);
+            CHECK(rxCv.wait_for(lock, std::chrono::seconds(2), [&] { return qosReceived.size() >= 2; }));
+            if (qosReceived.size() >= 2 && qosReceived[0].size() == 56 && qosReceived[1].size() == 56) {
+                CHECK(readLe16(qosReceived[0].data()) == 0x0207);
+                CHECK(readLe32(qosReceived[0].data() + 12) == 1);
+                CHECK(readLe32(qosReceived[1].data() + 12) == 2);
+                CHECK(readLe32(qosReceived[1].data() + 40) > readLe32(qosReceived[0].data() + 40));
+            } else {
+                CHECK(false);
+            }
+        }
+
+        input::ControllerState pad;
+        pad.btnX = true;
+        player.sendInput(pad, 0);
+        input::KbmInput kbm;
+        kbm.moved = true;
+        kbm.dx = 3;
+        kbm.dy = 4;
+        player.sendKbm(kbm);
+        player.requestKeyframe();
+
+        {
+            std::unique_lock<std::mutex> lock(rxMtx);
+            CHECK(rxCv.wait_for(lock, std::chrono::seconds(3), [&] { return serverReceived.size() >= 2; }));
+            bool hasPad = false, hasMouse = false;
+            for (const auto& packet : serverReceived) {
+                CHECK(packet[0] == 0x23);
+                const size_t offset = packet[9] == 0x26 ? 16 : 12;
+                if (packet.size() <= offset) continue;
+                if (packet[offset] == 12) hasPad = true;
+                if (packet[offset] == 7) hasMouse = true;
+            }
+            CHECK(hasPad && hasMouse);
+        }
+
+        // Verify supportsReconnect == false prevents Xbox reconnect loop, and a dropped peer ends immediately
+        player.requestReconnect();
+        player.tick();
+        CHECK(!player.isReconnecting());
+        CHECK(player.running());
+
+        serverPc->resetCallbacks();
+        serverPc->close();
+        for (int i = 0; i < 300 && player.running(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(!player.isReconnecting());
+        CHECK(!player.running());
+        CHECK(player.endCause() == SessionEndCause::ConnectionLost || player.endCause() == SessionEndCause::Other);
+        CHECK(!player.endReason().empty());
+        CHECK(sig.pollAliveCount.load() == 0);
+
+        player.stop();
+        for (auto& ch : channels) ch->resetCallbacks();
+    }
+
+    // 4. Gate 2: server-offer multi-channel arrival + concurrent input/detach safety
+    {
+        rtc::Configuration cfg;
+        auto serverPc = std::make_shared<rtc::PeerConnection>(cfg);
+        std::mutex m;
+        std::condition_variable cv;
+        bool gathered = false;
+        std::vector<xcloud::IceCandidate> cands;
+        serverPc->onLocalCandidate([&](rtc::Candidate c) {
+            std::lock_guard<std::mutex> lock(m);
+            cands.push_back({std::string(c), c.mid(), 0});
+        });
+        serverPc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState s) {
+            if (s == rtc::PeerConnection::GatheringState::Complete) {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    gathered = true;
+                }
+                cv.notify_all();
+            }
+        });
+
+        auto dcRel = serverPc->createDataChannel("input_channel_v1");
+        auto dcUnrel = serverPc->createDataChannel("input_channel_partially_reliable");
+        auto dcCtrl = serverPc->createDataChannel("control");
+        auto dcMsg = serverPc->createDataChannel("message");
+        (void)dcCtrl;
+        (void)dcMsg;
+        std::atomic<int> receivedPackets{0};
+        auto hookRx = [&](const std::shared_ptr<rtc::DataChannel>& dc) {
+            dc->onMessage([&](rtc::message_variant) { ++receivedPackets; });
+        };
+        hookRx(dcRel);
+        hookRx(dcUnrel);
+
+        rtc::Description::Video v("video", rtc::Description::Direction::SendOnly);
+        v.addH264Codec(96);
+        auto vTrack = serverPc->addTrack(v);
+        rtc::Description::Audio a("audio", rtc::Description::Direction::SendOnly);
+        a.addOpusCodec(111);
+        auto aTrack = serverPc->addTrack(a);
+        (void)vTrack;
+        (void)aTrack;
+
+        serverPc->setLocalDescription(rtc::Description::Type::Offer);
+        {
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return gathered || serverPc->gatheringState() == rtc::PeerConnection::GatheringState::Complete;
+            }));
+        }
+        const std::string offer = std::string(*serverPc->localDescription());
+        MockGfnLoopbackSignaling sig(serverPc, offer, cands);
+        StreamCallbacks cb;
+        StreamSession session(sig, cb, StreamOptions{});
+        std::string err;
+        CHECK(session.start(err));
+        CHECK(session.isOpen());
+
+        std::atomic<bool> stopSend{false};
+        std::thread writer([&] {
+            uint32_t seq = 0;
+            while (!stopSend.load(std::memory_order_acquire)) {
+                GamepadFrame gf;
+                gf.buttons = (seq++ & 1u) ? kA : kB;
+                session.sendGamepad(gf);
+                session.sendMouse(MouseFrame{1, 1, 0, 0, 0});
+                session.sendKeys({KeyFrame{0x41, true}, KeyFrame{0x41, false}});
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        session.close();
+        stopSend.store(true, std::memory_order_release);
+        writer.join();
+        CHECK(receivedPackets.load() >= 1);
+        serverPc->close();
+    }
+
+    // 5. P0: 0x0e handshake echo, delayed trickle ICE (>150 ms), orphaned RTX stripping,
+    //    and rumble + lifecycle callbacks on input_channel_partially_reliable
+    {
+        rtc::Configuration cfg;
+        cfg.disableAutoNegotiation = true;
+        auto serverPc = std::make_shared<rtc::PeerConnection>(cfg);
+        std::mutex m;
+        std::condition_variable cv;
+        bool gathered = false;
+        std::vector<xcloud::IceCandidate> cands;
+        serverPc->onLocalCandidate([&](rtc::Candidate c) {
+            std::lock_guard<std::mutex> lock(m);
+            cands.push_back({std::string(c), c.mid(), 0});
+        });
+        serverPc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState s) {
+            if (s == rtc::PeerConnection::GatheringState::Complete) {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    gathered = true;
+                }
+                cv.notify_all();
+            }
+        });
+
+        // Offer H.264 + H.264-RTX + H.265 + orphaned H.265-RTX + AV1 + orphaned AV1-RTX (with rtx-time)
+        auto dummyDc = serverPc->createDataChannel("bootstrap");
+        (void)dummyDc;
+        auto ctrlDc = serverPc->createDataChannel("control_channel");
+        auto traceDc = serverPc->createDataChannel("remote_trace_channel");
+        rtc::Description::Video v("video", rtc::Description::Direction::SendOnly);
+        v.addH264Codec(96);
+        v.addRtxCodec(97, 96, 90000);
+        v.addH265Codec(98);
+        v.addRtxCodec(99, 98, 90000);
+        v.addAV1Codec(100);
+        rtc::Description::Media::RtpMap av1Rtx("101 rtx/90000");
+        av1Rtx.fmtps.emplace_back("apt=100;rtx-time=3000");
+        v.addRtpMap(av1Rtx);
+        auto vTrack = serverPc->addTrack(v);
+        (void)vTrack;
+        rtc::Description::Audio a("audio", rtc::Description::Direction::SendOnly);
+        a.addOpusCodec(111);
+        a.addRtpMap(rtc::Description::Media::RtpMap("112 red/48000/2"));
+        a.addRtpMap(rtc::Description::Media::RtpMap("113 multiopus/48000/6"));
+        a.addRtpMap(rtc::Description::Media::RtpMap("114 CN/48000"));
+        auto aTrack = serverPc->addTrack(a);
+        (void)aTrack;
+
+        std::vector<uint8_t> echoedHandshake;
+        std::shared_ptr<rtc::DataChannel> srvPartial, srvControlPartial;
+        std::vector<std::shared_ptr<rtc::DataChannel>> srvChans;
+        serverPc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> ch) {
+            {
+                std::lock_guard<std::mutex> lock(m);
+                srvChans.push_back(ch);
+                if (ch->label() == "input_channel_partially_reliable") srvPartial = ch;
+                if (ch->label() == "control_channel_partially_reliable") srvControlPartial = ch;
+            }
+            if (ch->label() == "input_channel_v1") {
+                ch->onMessage([&](rtc::message_variant msg) {
+                    if (auto b = std::get_if<rtc::binary>(&msg)) {
+                        if (b->size() == 4 && static_cast<uint8_t>((*b)[0]) == 0x0eu) {
+                            std::lock_guard<std::mutex> lock(m);
+                            echoedHandshake.assign(reinterpret_cast<const uint8_t*>(b->data()),
+                                                   reinterpret_cast<const uint8_t*>(b->data()) + b->size());
+                            cv.notify_all();
+                        }
+                    }
+                });
+                auto sendHs = [weak = std::weak_ptr<rtc::DataChannel>(ch)] {
+                    const uint8_t hs[] = {0x0eu, 0x02u, 0x03u, 0x01u};
+                    if (auto c = weak.lock()) c->send(reinterpret_cast<const rtc::byte*>(hs), sizeof hs);
+                };
+                ch->onOpen(sendHs);
+                if (ch->isOpen()) sendHs();
+            }
+        });
+
+        serverPc->setLocalDescription(rtc::Description::Type::Offer);
+        {
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return gathered || serverPc->gatheringState() == rtc::PeerConnection::GatheringState::Complete;
+            }));
+        }
+        // Strip inline candidates from offer so trickle ICE is strictly required,
+        // and delay trickle candidates by 250 ms to verify no 50 ms early break.
+        std::string rawOffer = std::string(*serverPc->localDescription());
+        std::string trickleOffer;
+        {
+            std::istringstream iss(rawOffer);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.rfind("a=candidate:", 0) == 0 || line == "a=end-of-candidates") continue;
+                trickleOffer += line + "\r\n";
+            }
+        }
+
+        MockGfnLoopbackSignaling sig(serverPc, trickleOffer, cands);
+        sig.openInputLocally = true;
+        sig.partialReliableMs = 175;
+        sig.delayedIceReadyAtMs = platform::nowMs() + 250u;
+
+        std::vector<Vibration> partialRumbles;
+        std::atomic<bool> closedFired{false};
+        StreamCallbacks cb;
+        cb.vibration = [&](const Vibration& vib) {
+            std::lock_guard<std::mutex> lock(m);
+            partialRumbles.push_back(vib);
+            cv.notify_all();
+        };
+        cb.closed = [&](const std::string&, bool, SessionEndCause) {
+            closedFired.store(true, std::memory_order_release);
+            cv.notify_all();
+        };
+
+        StreamSession session(sig, cb, StreamOptions{});
+        std::string err;
+        CHECK(session.start(err));
+        CHECK(session.isOpen());
+
+        // Verify orphaned RTX payload types (99, 101) and non-H.264 codecs (98, 100) were stripped,
+        // while H.264 (96) and its RTX (97) remain in the SDP answer.
+        CHECK(sig.lastAnswer.find("a=rtpmap:96 H264/90000") != std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:97 RTX/90000") != std::string::npos ||
+              sig.lastAnswer.find("a=rtpmap:97 rtx/90000") != std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:98 ") == std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:99 ") == std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:100 ") == std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:101 ") == std::string::npos);
+        // Verify non-Opus audio payload types (RED, multiopus, CN) were stripped, keeping Opus (111).
+        CHECK(sig.lastAnswer.find("a=rtpmap:111 opus/48000") != std::string::npos ||
+              sig.lastAnswer.find("a=rtpmap:111 OPUS/48000") != std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:112 ") == std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:113 ") == std::string::npos);
+        CHECK(sig.lastAnswer.find("a=rtpmap:114 ") == std::string::npos);
+
+        // Verify server-opened control_channel and remote_trace_channel stay alive when receiving messages.
+        for (int i = 0; i < 100 && (!ctrlDc->isOpen() || !traceDc->isOpen()); ++i) platform::sleepMs(10);
+        CHECK(ctrlDc->isOpen());
+        CHECK(traceDc->isOpen());
+        if (ctrlDc->isOpen()) ctrlDc->send("{\"ping\":1}");
+        if (traceDc->isOpen()) traceDc->send("{\"trace\":1}");
+        platform::sleepMs(50);
+        CHECK(ctrlDc->isOpen());
+        CHECK(traceDc->isOpen());
+        CHECK(!closedFired.load(std::memory_order_acquire));
+
+        // Verify exact 0x0e handshake echo arrived on input_channel_v1
+        {
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(3), [&] { return echoedHandshake.size() == 4; }));
+            CHECK((echoedHandshake == std::vector<uint8_t>{0x0eu, 0x02u, 0x03u, 0x01u}));
+        }
+
+        // Verify rumble delivered over input_channel_partially_reliable invokes cb.vibration
+        std::shared_ptr<rtc::DataChannel> partialSnap, controlSnap;
+        for (int i = 0; i < 100; ++i) {
+            {
+                std::lock_guard<std::mutex> lock(m);
+                partialSnap = srvPartial;
+                controlSnap = srvControlPartial;
+            }
+            if (partialSnap && partialSnap->isOpen() && controlSnap && controlSnap->isOpen()) break;
+            platform::sleepMs(10);
+        }
+        CHECK(partialSnap && partialSnap->isOpen());
+        if (partialSnap && partialSnap->isOpen()) {
+            std::vector<uint8_t> rumble(24, 0);
+            writeLe32(rumble.data() + 0, static_cast<uint32_t>(NvstEventType::Rumble));
+            writeLe16(rumble.data() + 16, 0);
+            writeLe16(rumble.data() + 18, 65535);
+            writeLe16(rumble.data() + 20, 0);
+            writeLe16(rumble.data() + 22, 90);
+            partialSnap->send(reinterpret_cast<const rtc::byte*>(rumble.data()), rumble.size());
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(3), [&] { return !partialRumbles.empty(); }));
+            CHECK(!partialRumbles.empty() && partialRumbles[0].leftMotor == 100 && partialRumbles[0].durationMs == 90);
+            lock.unlock();
+
+            // Both server- and client-opened control channels carry TLV rumble.
+            CHECK(controlSnap && controlSnap->isOpen());
+            if (controlSnap && controlSnap->isOpen()) {
+                CHECK(controlSnap->reliability().unordered);
+                CHECK(controlSnap->reliability().maxPacketLifeTime == std::chrono::milliseconds(175));
+                const uint8_t tlv[] = {0x0b, 1, 10, 0, 1, 0, 6, 0, 1, 0, 0, 0, 0xff, 0xff};
+                for (const auto& channel : {ctrlDc, controlSnap}) {
+                    channel->send(reinterpret_cast<const rtc::byte*>(tlv), sizeof tlv);
+                }
+                lock.lock();
+                CHECK(cv.wait_for(lock, std::chrono::seconds(3), [&] { return partialRumbles.size() == 3; }));
+                if (partialRumbles.size() == 3) {
+                    CHECK(partialRumbles[1].rightMotor == 100 && partialRumbles[2].durationMs == 1000);
+                }
+                lock.unlock();
+                controlSnap->close();
+                platform::sleepMs(50);
+                CHECK(session.isOpen() && !closedFired.load(std::memory_order_acquire));
+            }
+
+            // Closing input_channel_partially_reliable must tear down the stream cleanly
+            partialSnap->close();
+            lock.lock();
+            CHECK(cv.wait_for(lock, std::chrono::seconds(3), [&] { return closedFired.load(std::memory_order_acquire); }));
+        }
+
+        session.close();
+        for (auto& ch : srvChans) ch->resetCallbacks();
+        serverPc->resetCallbacks();
+        serverPc->close();
+    }
+
+    // 6. P0: startServerOffer() periodic keepalive during delayed SDP offer +
+    //    StreamSession::tick() tearing down an active GFN stream on keepalive() failure
+    {
+        rtc::Configuration cfg;
+        cfg.disableAutoNegotiation = true;
+        auto serverPc = std::make_shared<rtc::PeerConnection>(cfg);
+        std::mutex m;
+        std::condition_variable cv;
+        bool gathered = false;
+        std::vector<xcloud::IceCandidate> cands;
+        serverPc->onLocalCandidate([&](rtc::Candidate c) {
+            std::lock_guard<std::mutex> lock(m);
+            cands.push_back({std::string(c), c.mid(), 0});
+        });
+        serverPc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState s) {
+            if (s == rtc::PeerConnection::GatheringState::Complete) {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    gathered = true;
+                }
+                cv.notify_all();
+            }
+        });
+        auto dummyDc = serverPc->createDataChannel("bootstrap");
+        (void)dummyDc;
+        rtc::Description::Video v("video", rtc::Description::Direction::SendOnly);
+        v.addH264Codec(96);
+        auto vTrack = serverPc->addTrack(v);
+        (void)vTrack;
+        rtc::Description::Audio a("audio", rtc::Description::Direction::SendOnly);
+        a.addOpusCodec(111);
+        auto aTrack = serverPc->addTrack(a);
+        (void)aTrack;
+
+        std::vector<std::shared_ptr<rtc::DataChannel>> srvChans;
+        serverPc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> ch) {
+            {
+                std::lock_guard<std::mutex> lock(m);
+                srvChans.push_back(ch);
+            }
+            if (ch->label() == "input_channel_v1") {
+                auto sendHs = [weak = std::weak_ptr<rtc::DataChannel>(ch)] {
+                    const uint8_t hs[] = {0x0eu, 0x02u, 0x03u, 0x00u};
+                    if (auto c = weak.lock()) c->send(reinterpret_cast<const rtc::byte*>(hs), sizeof hs);
+                };
+                ch->onOpen(sendHs);
+                if (ch->isOpen()) sendHs();
+            }
+        });
+        serverPc->setLocalDescription(rtc::Description::Type::Offer);
+        {
+            std::unique_lock<std::mutex> lock(m);
+            CHECK(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return gathered || serverPc->gatheringState() == rtc::PeerConnection::GatheringState::Complete;
+            }));
+        }
+        const std::string offer = std::string(*serverPc->localDescription());
+
+        MockGfnLoopbackSignaling sig(serverPc, offer, cands);
+        sig.openInputLocally = true;
+        sig.delayedOfferReadyAtMs = platform::nowMs() + 140u;
+
+        std::atomic<bool> closedFired{false};
+        std::atomic<bool> closedRecoverable{true};
+        StreamCallbacks cb;
+        cb.closed = [&](const std::string&, bool recoverable, SessionEndCause) {
+            closedRecoverable.store(recoverable, std::memory_order_release);
+            closedFired.store(true, std::memory_order_release);
+            cv.notify_all();
+        };
+
+        StreamOptions opt;
+        opt.keepaliveIntervalMs = 40;
+        StreamSession session(sig, cb, opt);
+        std::string err;
+        CHECK(session.start(err));
+        CHECK(session.isOpen());
+        // Periodic keepalive must have fired while waiting for the delayed SDP offer
+        CHECK(sig.keepaliveCount.load() >= 2);
+
+        // Sequential tick() keepalives must reuse a single worker thread (avoiding thread churn on PS4)
+        sig.recordKeepaliveThreads.store(true, std::memory_order_release);
+        const int beforeReuseCheck = sig.keepaliveCount.load();
+        for (int i = 0; i < 60 && sig.keepaliveCount.load() < beforeReuseCheck + 3; ++i) {
+            session.tick();
+            platform::sleepMs(25);
+        }
+        sig.recordKeepaliveThreads.store(false, std::memory_order_release);
+        const auto threadIds = sig.snapshotKeepaliveThreadIds();
+        CHECK(threadIds.size() >= 2);
+        for (size_t i = 1; i < threadIds.size(); ++i) {
+            CHECK(threadIds[i] == threadIds[0]);
+        }
+
+        // Now fail keepalive -> tick() must close the stream cleanly with recoverable == false
+        sig.failKeepalive.store(true, std::memory_order_release);
+        for (int i = 0; i < 60 && !closedFired.load(std::memory_order_acquire); ++i) {
+            session.tick();
+            platform::sleepMs(20);
+        }
+        CHECK(closedFired.load(std::memory_order_acquire));
+        CHECK(!closedRecoverable.load(std::memory_order_acquire));
+        CHECK(!session.isOpen());
+
+        session.close();
+        for (auto& ch : srvChans) ch->resetCallbacks();
+        serverPc->resetCallbacks();
+        serverPc->close();
+    }
+}
+
+static void testXCloud4StreamQualityAndRepair() {
+    using namespace xc::stream;
+    // 1. SDP b=AS video bandwidth injection (insert, replace, audio untouched)
+    {
+        std::string sdp =
+            "v=0\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 100 101\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=rtpmap:100 H264/90000\r\n"
+            "a=rtpmap:101 H264/90000\r\n";
+        CHECK(patchSdpVideoBandwidth(sdp, 8000));
+        auto info = inspectSdpVideoBandwidth(sdp);
+        CHECK(info.videoSections == 1 && info.asLines == 1 && info.firstAsKbps == 8000);
+        // Audio section must remain untouched
+        const size_t audioPos = sdp.find("m=audio");
+        const size_t videoPos = sdp.find("m=video");
+        CHECK(sdp.substr(audioPos, videoPos - audioPos).find("b=AS:") == std::string::npos);
+        // Replace existing b=AS without duplicating lines
+        CHECK(patchSdpVideoBandwidth(sdp, 12000));
+        info = inspectSdpVideoBandwidth(sdp);
+        CHECK(info.asLines == 1 && info.firstAsKbps == 12000);
+    }
+
+    // 2. Offer RTX + FlexFEC-03 & Answer negotiation parser
+    {
+        std::string offer =
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n"
+            "a=rtpmap:102 H264/90000\r\n"
+            "a=fmtp:102 profile-level-id=42e02a\r\n";
+        RtxFecOffer off;
+        CHECK(patchOfferWithRtxAndFlexFec(offer, off));
+        CHECK(off.mediaPt == 102 && off.rtxPt == 103 && off.fecPt == 49);
+        CHECK(offer.find("a=rtpmap:103 rtx/90000") != std::string::npos);
+        CHECK(offer.find("a=fmtp:103 apt=102") != std::string::npos);
+        CHECK(offer.find("a=rtpmap:49 flexfec-03/90000") != std::string::npos);
+
+        const std::string answer =
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 102 103 49\r\n"
+            "a=rtpmap:102 H264/90000\r\n"
+            "a=rtpmap:103 rtx/90000\r\n"
+            "a=fmtp:103 apt=102\r\n"
+            "a=rtpmap:49 flexfec-03/90000\r\n"
+            "a=ssrc:1111 cname:v\r\n"
+            "a=ssrc:2222 cname:v\r\n"
+            "a=ssrc:3333 cname:v\r\n"
+            "a=ssrc-group:FID 1111 2222\r\n"
+            "a=ssrc-group:FEC-FR 1111 3333\r\n";
+        const auto neg = parseAnswerRtxAndFlexFec(answer);
+        CHECK(neg.rtxAccepted && neg.fecAccepted);
+        CHECK(neg.mediaPt == 102 && neg.rtxPt == 103 && neg.fecPt == 49);
+        CHECK(neg.mediaSsrc == 1111 && neg.rtxSsrc == 2222 && neg.fecSsrc == 3333);
+
+        // 3. RTX unwrap (RFC 4588)
+        VideoRepair repair;
+        repair.configure(neg);
+        CHECK(repair.enabled());
+        const uint8_t rtxPkt[] = {
+            0x80, 0xE7, 0x00, 0x55,  // M=1, PT=103 (rtx), rtxSeq=85
+            0x00, 0x01, 0x02, 0x03,  // timestamp
+            0x00, 0x00, 0x08, 0xAE,  // ssrc=2222
+            0x12, 0x34,              // OSN = 0x1234
+            0x65, 0x88, 0x99, 0xAA   // original H.264 payload
+        };
+        std::vector<uint8_t> unwrapped;
+        CHECK(repair.isRtxPacket(rtxPkt, sizeof(rtxPkt)));
+        CHECK(repair.unwrapRtx(rtxPkt, sizeof(rtxPkt), unwrapped));
+        CHECK(unwrapped.size() == 16);
+        CHECK((unwrapped[1] & 0x7Fu) == 102 && (unwrapped[1] & 0x80u) != 0);
+        CHECK(unwrapped[2] == 0x12 && unwrapped[3] == 0x34);
+        CHECK(unwrapped[11] == static_cast<uint8_t>(1111 & 0xFF));
+        CHECK(unwrapped[12] == 0x65 && unwrapped[15] == 0xAA);
+
+        // 4. FlexFEC-03 1-packet XOR recovery (draft-03, K=1 15-bit mask)
+        auto makeMedia = [](uint16_t seq, uint32_t ts, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+            return std::vector<uint8_t>{
+                0x80, 102, static_cast<uint8_t>(seq >> 8), static_cast<uint8_t>(seq),
+                static_cast<uint8_t>(ts >> 24), static_cast<uint8_t>(ts >> 16),
+                static_cast<uint8_t>(ts >> 8), static_cast<uint8_t>(ts),
+                0x00, 0x00, 0x04, 0x57,  // ssrc = 1111 (0x0457)
+                b0, b1, b2, b3
+            };
+        };
+        const auto p10 = makeMedia(10, 90000, 0x11, 0x22, 0x33, 0x44);
+        const auto p11 = makeMedia(11, 90000, 0x55, 0x66, 0x77, 0x88);  // dropped!
+        std::vector<uint8_t> fecPkt(12 + 20 + 4, 0);
+        fecPkt[0] = 0x80;
+        fecPkt[1] = 49;  // fecPt
+        fecPkt[2] = 0x00; fecPkt[3] = 0x01;
+        fecPkt[8] = 0x00; fecPkt[9] = 0x00; fecPkt[10] = 0x0D; fecPkt[11] = 0x05;  // ssrc = 3333
+        // FlexFEC header (20 bytes) starting at offset 12
+        fecPkt[12] = 0x00;  // R=0, F=0, P/X/CC=0
+        fecPkt[13] = static_cast<uint8_t>(p10[1] ^ p11[1]);
+        fecPkt[14] = 0x00; fecPkt[15] = 0x00;  // lenRecovery = 4 ^ 4 = 0
+        for (int i = 0; i < 4; ++i) fecPkt[16 + i] = static_cast<uint8_t>(p10[4 + i] ^ p11[4 + i]);
+        fecPkt[20] = 0x00; fecPkt[21] = 0x00; fecPkt[22] = 0x04; fecPkt[23] = 0x57;  // protected ssrc = 1111
+        fecPkt[24] = 0x00; fecPkt[25] = 10;  // SN base = 10
+        fecPkt[26] = 0xE0; fecPkt[27] = 0x00;  // K=1, bits for offset 0 (seq 10) and offset 1 (seq 11)
+        for (int i = 0; i < 4; ++i) fecPkt[32 + i] = static_cast<uint8_t>(p10[12 + i] ^ p11[12 + i]);
+
+        std::vector<std::vector<uint8_t>> recovered;
+        repair.onMediaPacket(p10.data(), p10.size(), 100, recovered);
+        CHECK(recovered.empty());
+        CHECK(repair.isFecPacket(fecPkt.data(), fecPkt.size()));
+        CHECK(repair.onFecPacket(fecPkt.data(), fecPkt.size(), 105, recovered));
+        CHECK(recovered.size() == 1);
+        CHECK(recovered[0] == p11);
+        CHECK(repair.fecRecovered() == 1);
+    }
+
+    // 5. KeyframeLimiter coalescing and 4-per-5s sliding cap
+    {
+        KeyframeLimiter lim;
+        CHECK(lim.allowRequest(1000));
+        CHECK(!lim.allowRequest(1100));  // suppressed within 500 ms without new gap
+        lim.observeGap();
+        CHECK(lim.allowRequest(1200));   // allowed because a fresh gap occurred
+        CHECK(lim.allowRequest(2000));
+        CHECK(lim.allowRequest(2600));
+        CHECK(!lim.allowRequest(3000));  // 5s sliding cap of 4 reached
+        CHECK(lim.allowRequest(6100));   // oldest grant expired (>5000 ms)
+    }
+}
+
 void runStreamTests() {
     testInputPacket();
     testTeredo();
@@ -871,4 +2913,10 @@ void runStreamTests() {
     testMicMuteStateTransitions();
     testNetworkHoldAnd21FrameBurstStress();
     testIssue767NonBlockingRttAndTeardown();
+    testWebSocketClient();
+    testGfnControl();
+    testGfnInputEncoder();
+    testGfnSessionClient();
+    testServerOfferWebRtcAndIStreamSignaling();
+    testXCloud4StreamQualityAndRepair();
 }

@@ -132,6 +132,7 @@ private:
     void startGyroCalibration_();
     void finishGyroCalibration_(bool cancelled);
     bool highRefresh_ = false;  // 120 Hz turned on for this stream
+    bool isGfnStream_ = false;  // current active stream is GeForce NOW
     bool mouseKeyboard_ = false;  // the game takes native mouse and keyboard
     bool touchpadMouse_ = false;  // touchpad acts as a mouse (only when enabled in game's profile)
     input::KbmInput kbm_;

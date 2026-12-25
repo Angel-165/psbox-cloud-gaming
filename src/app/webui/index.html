@@ -375,8 +375,8 @@
       
       <!-- Search destination tabs -->
       <div class="search-tabs">
-        <button class="search-tab active" id="tabBtnGamePass" type="button" onclick="setSearchTab('gamepass')">🎮 Game Pass</button>
-        <button class="search-tab" id="tabBtnLibrary" type="button" onclick="setSearchTab('library')">📚 Meus jogos</button>
+        <button class="search-tab active" id="tabBtnGamePass" type="button" onclick="setSearchTab('gamepass')">☁️ Cloud Gaming</button>
+        <button class="search-tab" id="tabBtnLibrary" type="button" onclick="setSearchTab('library')">📚 Jogos próprios</button>
       </div>
 
       <div class="input-group">
@@ -942,6 +942,46 @@
           <div class="ds-svc-actions-row">
             <button type="button" class="btn btn-primary ds-svc-btn" id="btnSvcCatalog" onclick="triggerCompanionAction('refresh_library')">Atualizar Catálogo</button>
             <button type="button" class="btn ds-svc-btn" id="btnSvcConsoles" onclick="triggerCompanionAction('refresh_consoles')">Atualizar Consoles</button>
+          </div>
+        </div>
+
+        <div class="card ds-svc-card ds-svc-card-wide" id="dsAccountsCard">
+          <div class="ds-svc-hdr">
+            <span class="ds-action-svg" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#76b900" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
+            <h3>Central de Contas</h3>
+          </div>
+          <div class="ds-svc-kv"><span>Xbox Cloud</span><strong id="acctXboxStatus">--</strong></div>
+          <div class="ds-svc-actions-row" style="margin-bottom:10px;">
+            <button type="button" class="btn btn-primary ds-svc-btn" id="acctXboxSignin" onclick="postAccountAction('/api/accounts/xbox/signin', {})">Conectar Xbox</button>
+            <button type="button" class="btn ds-svc-btn" id="acctXboxSignout" onclick="postAccountAction('/api/accounts/xbox/signout', {})">Desconectar Xbox</button>
+          </div>
+          <div class="ds-svc-kv"><span>GeForce NOW</span><strong id="acctGfnStatus">--</strong></div>
+          <div class="ds-svc-actions-row" style="margin-bottom:8px;">
+            <button type="button" class="btn btn-primary ds-svc-btn" id="acctGfnSignin" onclick="postAccountAction('/api/accounts/gfn/signin', {})">Conectar GFN</button>
+            <button type="button" class="btn ds-svc-btn" id="acctGfnSignout" onclick="postAccountAction('/api/accounts/gfn/signout', {})">Desconectar GFN</button>
+          </div>
+          <div class="ds-svc-kv" style="gap:8px; margin-bottom:6px;">
+            <label for="acctGfnZone">Região GFN</label>
+            <select id="acctGfnZone" class="form-control" style="max-width:220px; padding:5px 8px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px; color:#fff; font-size:0.82rem;" onchange="saveGfnSettingsFromWeb()">
+              <option value="">Auto</option>
+            </select>
+          </div>
+          <div class="ds-svc-kv" style="gap:8px; margin-bottom:10px;">
+            <label for="acctGfnStore">Loja GFN</label>
+            <select id="acctGfnStore" class="form-control" style="max-width:220px; padding:5px 8px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px; color:#fff; font-size:0.82rem;" onchange="saveGfnSettingsFromWeb()">
+              <option value="">Todas as lojas</option>
+              <option value="STEAM">Steam</option>
+              <option value="EPIC">Epic Games</option>
+              <option value="UBISOFT">Ubisoft</option>
+              <option value="XBOX">Xbox</option>
+              <option value="EA">EA</option>
+              <option value="GOG">GOG</option>
+            </select>
+          </div>
+          <div class="ds-svc-kv"><span>Nome no PSBox Loft</span><strong id="acctPsboxName">--</strong></div>
+          <div class="input-group" id="acctPsboxEdit" style="margin-bottom:0;">
+            <input type="text" id="acctPsboxDisplayName" maxlength="64" placeholder="Nome de exibição no PSBox...">
+            <button type="button" class="btn" onclick="savePsboxNameFromWeb()">Salvar Nome</button>
           </div>
         </div>
       </div>

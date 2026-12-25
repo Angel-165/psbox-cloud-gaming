@@ -3,6 +3,7 @@
 #include "test_harness.h"
 
 #include "app/auto_deband.h"
+#include "app/catalog_composer.h"
 #include "app/crash_guard.h"
 #include "app/gyro_calibration.h"
 #include "app/library.h"
@@ -32,6 +33,7 @@
 #include "input/sdl_mapping.h"
 #include "input/tuning.h"
 #include "input/usb_xray.h"
+#include "gfn/gfn_client.h"
 #include "media/audio_encoder.h"
 #include "media/audio_in.h"
 #include "media/audio_in_common.h"
@@ -69,6 +71,7 @@
 #include "xcloud/catalog.h"
 #include "xcloud/gssv.h"
 #include "xcloud/prices.h"
+#include "xcloud/provider.h"
 #include "xcloud/purchase.h"
 #include "xcloud/regions.h"
 #include "xcloud/titlehub.h"
@@ -317,7 +320,7 @@ static void testSettingsChoiceRoundTrip() {
     CHECK(ui::formatPlaytime(3660) == "1 h 1 min");
     CHECK(ui::formatPlaytime(8100) == "2 h 15 min");
     // Every resolution, both ways ("1440p" from older versions reads as the top tier).
-    for (const char* res : {"1080p", "720p", "best"}) {
+    for (const char* res : {"1080p", "1080p-8m", "1080p-hq", "720p", "best"}) {
         xc::app::Settings r;
         r.resolution = res;
         xc::app::Settings out;
@@ -1854,6 +1857,13 @@ static void testBlock3Features() {
         CHECK(htmlRes.body.find("#107C41") != std::string::npos);
         CHECK(htmlRes.body.find("tabBtnGamePass") != std::string::npos);
         CHECK(htmlRes.body.find("tabBtnLibrary") != std::string::npos);
+        CHECK(htmlRes.body.find("Cloud Gaming") != std::string::npos);
+        CHECK(htmlRes.body.find("Own Games") != std::string::npos);
+        CHECK(htmlRes.body.find("SG_I18N_DICT") != std::string::npos);
+        CHECK(htmlRes.body.find("Juegos propios") != std::string::npos);
+        CHECK(htmlRes.body.find("Jeux possédés") != std::string::npos);
+        CHECK(htmlRes.body.find("Eigene Spiele") != std::string::npos);
+        CHECK(htmlRes.body.find("Giochi posseduti") != std::string::npos);
         CHECK(htmlRes.body.find("filtersGamePass") != std::string::npos);
         CHECK(htmlRes.body.find("filtersLibrary") != std::string::npos);
         CHECK(htmlRes.body.find("chipWishlist") != std::string::npos);
@@ -1999,6 +2009,104 @@ static void testBlock3Features() {
             "keyMap": [87,0,83,0,65,0,68,0,38,0,40,0,37,0,39,0,32,0,67,0,82,0,69,0,81,0,70,0,242,0,241,0,16,0,86,243,9,0,27,0]
         })");
         CHECK(fullSetRes.status == 200);
+
+        // Test POST /api/search with "cloud" / "own" aliases and normalized tab response
+        {
+            auto cloudRes = ws.handleRequest("POST", "/api/search" + authQ, R"({"query":"Cyberpunk","tab":"cloud"})");
+            CHECK(cloudRes.status == 200);
+            auto jCloud = json::parse(cloudRes.body);
+            CHECK(jCloud.has_value() && (*jCloud)["ok"].asBool());
+            CHECK((*jCloud)["tab"].str() == "gamepass");
+
+            auto ownRes = ws.handleRequest("POST", "/api/search" + authQ, R"({"query":"Witcher","tab":"own"})");
+            CHECK(ownRes.status == 200);
+            auto jOwn = json::parse(ownRes.body);
+            CHECK(jOwn.has_value() && (*jOwn)["ok"].asBool());
+            CHECK((*jOwn)["tab"].str() == "library");
+        }
+
+        // Test GET /api/accounts & POST /api/accounts/*
+        {
+            // Without accountAction hook: POST /api/accounts/* returns 501
+            auto unconfRes = ws.handleRequest("POST", "/api/accounts/gfn/signin" + authQ, "{}");
+            CHECK(unconfRes.status == 501);
+
+            std::string lastAction;
+            json::Value lastBody;
+            bool allowAction = true;
+            std::string failMsg = "rejected";
+            app::WebServerHooks hooks;
+            hooks.getAccounts = [](json::Value& out) {
+                json::Value xbox = json::Value::object();
+                xbox.set("connected", true);
+                xbox.set("gamertag", "PilotX");
+                json::Value gfn = json::Value::object();
+                gfn.set("connected", true);
+                gfn.set("tier", "Priority");
+                json::Value psbox = json::Value::object();
+                psbox.set("displayName", "PilotPS");
+                out.set("xbox", std::move(xbox));
+                out.set("gfn", std::move(gfn));
+                out.set("psbox", std::move(psbox));
+            };
+            hooks.accountAction = [&](const std::string& action, const json::Value& bodyJson, std::string& err) {
+                lastAction = action;
+                lastBody = bodyJson;
+                if (!allowAction) {
+                    err = failMsg;
+                    return false;
+                }
+                return true;
+            };
+            app::setWebServerHooks(std::move(hooks));
+
+            auto getAccRes = ws.handleRequest("GET", "/api/accounts" + authQ, "");
+            CHECK(getAccRes.status == 200);
+            auto jAcc = json::parse(getAccRes.body);
+            CHECK(jAcc.has_value() && (*jAcc)["ok"].asBool());
+            CHECK((*jAcc)["xbox"]["gamertag"].str() == "PilotX");
+            CHECK((*jAcc)["gfn"]["tier"].str() == "Priority");
+            CHECK((*jAcc)["psbox"]["displayName"].str() == "PilotPS");
+
+            struct RouteCase {
+                const char* path;
+                const char* body;
+                const char* expectedAction;
+            };
+            const RouteCase cases[] = {
+                {"/api/accounts/xbox/signin", "{}", "xbox_signin"},
+                {"/api/accounts/xbox/signout", "{}", "xbox_signout"},
+                {"/api/accounts/gfn/signin", "{}", "gfn_signin"},
+                {"/api/accounts/gfn/signout", "{}", "gfn_signout"},
+                {"/api/accounts/gfn/settings", R"({"region":"EU-WEST","preferredStore":"STEAM"})", "gfn_settings"},
+                {"/api/accounts/psbox-profile", R"({"displayName":"NewPilot"})", "psbox_profile"},
+            };
+            for (const auto& rc : cases) {
+                auto res = ws.handleRequest("POST", std::string(rc.path) + authQ, rc.body);
+                CHECK(res.status == 200);
+                CHECK(lastAction == rc.expectedAction);
+                auto jOut = json::parse(res.body);
+                CHECK(jOut.has_value() && (*jOut)["ok"].asBool());
+                CHECK((*jOut)["psbox"]["displayName"].str() == "PilotPS");
+            }
+            CHECK(lastBody["displayName"].str() == "NewPilot");
+
+            // Invalid JSON and failed action error handling
+            auto badJsonRes = ws.handleRequest("POST", "/api/accounts/psbox-profile" + authQ, "{not-json");
+            CHECK(badJsonRes.status == 400);
+
+            // Device authorization is completed directly with NVIDIA.
+            CHECK(ws.handleRequest("POST", "/api/accounts/gfn/token" + authQ, "{}").status == 404);
+            CHECK(lastAction == "psbox_profile");
+            allowAction = false;
+            auto failRes = ws.handleRequest("POST", "/api/accounts/gfn/signin" + authQ, "{}");
+            CHECK(failRes.status == 400);
+            auto jFail = json::parse(failRes.body);
+            CHECK(jFail.has_value() && !(*jFail)["ok"].asBool());
+            CHECK((*jFail)["error"].str() == "rejected");
+
+            app::setWebServerHooks({});
+        }
 
         // Test GET /api/log
         auto logRes = ws.handleRequest("GET", "/api/log" + authQ, "");
@@ -3081,7 +3189,18 @@ void testPhase1BugFixesAndPhase2Optimizations() {
         auto evBitrate = ui.handle(ui::NavInput{.accept = true});
         CHECK(evBitrate.action == ui::Action::SettingsChanged);
 
-        while (ui.settingsFocus() != 17) ui.handle(ui::NavInput{.up = true});
+        // CheckSignIn now lives in Account Center (Xbox column, row 13).
+        ui::AccountUiStatus st;
+        st.xboxConnected = true;
+        st.xboxGamertag = "TestTag";
+        ui.setAccountStatus(st);
+        for (int guard = 0; guard < 40 && ui.settingsFocus() != ui::kAccountCenterSetting; ++guard) {
+            ui.handle(ui::NavInput{.up = true});
+        }
+        CHECK(ui.settingsFocus() == ui::kAccountCenterSetting);
+        CHECK(ui.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+        CHECK(ui.screen() == ui::Screen::AccountCenter);
+        for (int i = 0; i < 3; ++i) ui.handle(ui::NavInput{.down = true});  // 10 -> 11 -> 12 -> 13 (CheckSignIn)
         CHECK(ui.handle(ui::NavInput{.accept = true}).action == ui::Action::CheckSignIn);
         ui::SignInCheckState check;
         check.canEnablePreview = true;
@@ -3093,11 +3212,15 @@ void testPhase1BugFixesAndPhase2Optimizations() {
         ui.setSignInCheckState(check);
         CHECK(ui.onMouseDown(500.0f, 750.0f, 1).action == ui::Action::None);
         ui.handle(ui::NavInput{.back = true});
+        CHECK(ui.screen() == ui::Screen::AccountCenter);
         CHECK(ui.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
         check.previewRetryAt = auth::unixNow() - 1;
         ui.setSignInCheckState(check);
         CHECK(ui.onMouseDown(500.0f, 750.0f, 1).action == ui::Action::CheckSignIn);
         ui.handle(ui::NavInput{.back = true});
+        CHECK(ui.screen() == ui::Screen::AccountCenter);
+        ui.handle(ui::NavInput{.back = true});
+        CHECK(ui.screen() == ui::Screen::Settings);
 
         // Right-click in Settings saves and exits to Home
         auto evRightClick = ui.onMouseDown(500.0f, 500.0f, 3);
@@ -4195,6 +4318,328 @@ static void testIssue820DetailSyncAndProductIdNormalization() {
     CHECK(!app.isEffectivePlayable(app.detailTile()));
 }
 
+static void testMultiProviderAccountSwitchingFlows() {
+    using namespace xc;
+    using namespace xc::app;
+    using namespace xc::gfn;
+    using namespace xc::provider;
+    const std::string dir = platform::dataDir();
+    // 1. Settings::useListsOf preserves "gfn:..." prefs across psboxUserId <-> Xbox xuid transitions
+    {
+        Settings s;
+        s.psboxUserId = "psbox-user-1";
+        s.onboardingCompleted = false;
+        s.useListsOf(s.psboxUserId);
+        s.hidden.push_back("gfn:2001");
+        s.favorites.push_back("gfn:2002");
+        s.titlePlaytime["gfn:2002"] = 900;
+        SessionChoices sc = inheritedSession;
+        sc[0] = 1;
+        s.sessionPrefs.games["gfn:2002"] = sc;
+
+        // Add Xbox account later -> switching to xuid retains GFN prefs alongside Xbox prefs
+        s.useListsOf("xbox-xuid-1");
+        s.favorites.push_back("XBOX_P1");
+        CHECK(std::find(s.hidden.begin(), s.hidden.end(), "gfn:2001") != s.hidden.end());
+        CHECK(std::find(s.favorites.begin(), s.favorites.end(), "gfn:2002") != s.favorites.end());
+        CHECK(s.titlePlaytime["gfn:2002"] == 900);
+        CHECK(s.sessionPrefs.games.count("gfn:2002") == 1);
+
+        // Disconnect Xbox -> revert to psboxUserId, keeping GFN prefs intact and Xbox-only favorites scoped
+        s.useListsOf(s.psboxUserId);
+        CHECK(std::find(s.favorites.begin(), s.favorites.end(), "gfn:2002") != s.favorites.end());
+        CHECK(std::find(s.hidden.begin(), s.hidden.end(), "gfn:2001") != s.hidden.end());
+        CHECK(s.titlePlaytime["gfn:2002"] == 900);
+    }
+
+    // 2. Restore provider-specific caches, then add the other account through Settings.
+    {
+        net::setTestTransport([](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url.find("/v2/titles") != std::string::npos) {
+                r.body = R"({"results":[{"titleId":"XBOX_T1","details":{"productId":"XBOX_P1","hasEntitlement":true}}]})";
+            } else if (req.url.find("/sigls/") != std::string::npos) {
+                std::string id = req.url.substr(req.url.find("id=") + 3);
+                id = id.substr(0, id.find('&'));
+                r.body = R"([{"siglId":")" + id + R"(","title":"Xbox Shelf"},{"id":"XBOX_P1"}])";
+            } else if (req.url.find("/v3/products") != std::string::npos) {
+                r.body = R"({"Products":{"XBOX_P1":{"XCloudTitleId":"XBOX_T1","ProductTitle":"Halo Infinite"}}})";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        Library xbox;
+        xbox.setCachePath(dir + "/multi_xbox_lib.json");
+        xcloud::GssvClient gssv;
+        std::string err;
+        CHECK(xbox.load(gssv, "en-US", [] {}, err));
+        xbox.markAsOwned("XBOX_P1", "XBOX_T1", "Halo Infinite");
+        net::setTestTransport(nullptr);
+
+        GfnCatalog gfn;
+        gfn.setTier(GfnTier::Free);
+        GfnGame g1;
+        g1.cmsId = "3001";
+        g1.appId = "9301";
+        g1.title = "Apex Legends";
+        g1.freeToPlay = true;
+        GfnGame g2;
+        g2.cmsId = "3002";
+        g2.appId = "9302";
+        g2.title = "Owned GFN";
+        g2.owned = true;
+        gfn.setGames({g1, g2});
+        gfn.setCachePath(dir + "/multi_gfn_lib.json");
+        CHECK(gfn.saveCache());
+        xbox.saveCache();
+
+        ui::Fonts fonts;
+        CHECK(fonts.load(platform::assetDir() + "/fonts"));
+        ui::ImageCache images([] {}, 2u << 20);
+        for (int mask : {0, 1, 2, 3}) {
+            const bool hasXbox = mask & 1;
+            const bool hasGfn = mask & 2;
+            // Both files exist on disk, even when neither provider is signed in.
+            Library cachedXbox;
+            cachedXbox.setCachePath(dir + "/multi_xbox_lib.json");
+            GfnCatalog cachedGfn;
+            cachedGfn.setCachePath(dir + "/multi_gfn_lib.json");
+            auto comp = CatalogComposer::restoreCached(cachedXbox, cachedGfn, hasXbox, hasGfn);
+            CHECK(comp.hasXbox() == hasXbox);
+            CHECK(comp.hasGfn() == hasGfn);
+            CHECK(cachedGfn.loaded() == hasGfn);
+            CHECK(comp.tile("XBOX_P1").playable == hasXbox);
+            CHECK(comp.tile("gfn:3001").playable == hasGfn);
+            CHECK(comp.gfnAutoplayTile("gfn:3001").playable == hasGfn);
+            CHECK(comp.gfnAutoplayTile("9301").playable == hasGfn);
+            CHECK(comp.gfnAutoplayTile("Apex Legends").playable == hasGfn);
+            CHECK(!comp.gfnAutoplayTile("XBOX_P1").playable);
+            if (mask == 0) {
+                CHECK(comp.rows().empty() && comp.owned().empty());
+                continue;
+            }
+            ui::AppUi app(fonts, images);
+            ui::AccountUiStatus st;
+            st.xboxConnected = hasXbox;
+            st.gfnConnected = hasGfn;
+            st.psboxUserId = "psbox-user-1";
+            auto publish = [&] {
+                st.xboxGamertag = st.xboxConnected ? "XboxUser" : "";
+                st.gfnDisplayName = st.gfnConnected ? "GfnUser" : "";
+                app.setAccountStatus(st);
+                app.setCatalogState(comp.rows(), comp.owned(), comp.purchasable(), comp.ownedKnown(),
+                                    comp.gamePassMember(), comp.gamePassSearchPool(), comp.librarySearchPool());
+                app.showHome();
+                CHECK(app.screen() == ui::Screen::Home);
+                app.showTab(ui::Tab::Library);
+                json::Value state = json::Value::object();
+                app.fillCompanionJson(state);
+                CHECK(state["tab"].str() == "library");
+                CHECK(state["xboxConnected"].asBool() == st.xboxConnected);
+                CHECK(state["gfnConnected"].asBool() == st.gfnConnected);
+                CHECK(state["ownedCount"].asInt() == int(st.xboxConnected) + int(st.gfnConnected));
+                const auto owned = comp.owned();
+                auto contains = [&](const char* id) {
+                    return std::any_of(owned.begin(), owned.end(), [&](const auto& tile) {
+                        return tile.productId == id && tile.playable;
+                    });
+                };
+                CHECK(contains("XBOX_P1") == st.xboxConnected);
+                CHECK(contains("gfn:3002") == st.gfnConnected);
+                app.showTab(ui::Tab::GamePass);
+                CHECK(!comp.rows().empty());
+                if (st.gfnConnected) {
+                    app.showDetails(comp.tile("gfn:3001"));
+                    ui::NavInput play;
+                    play.accept = true;
+                    const auto ev = app.handle(play);
+                    CHECK(ev.action == ui::Action::Play && ev.game.provider == ProviderKind::GeForceNow);
+                    app.showHome();
+                }
+            };
+            publish();
+            if (mask == 3) continue;
+
+            ui::NavInput opts, down, accept;
+            opts.options = true;
+            down.down = true;
+            accept.accept = true;
+            app.handle(opts);
+            CHECK(app.screen() == ui::Screen::Settings);
+            const int steps = ui::settingsRowPosition({}, ui::kAccountCenterSetting, hasXbox);
+            CHECK(steps >= 0);
+            for (int i = 0; i < steps; ++i) app.handle(down);
+            CHECK(app.settingsFocus() == ui::kAccountCenterSetting);
+            app.handle(accept);
+            CHECK(app.screen() == ui::Screen::AccountCenter);
+            if (hasXbox) {
+                ui::NavInput r1;
+                r1.r1 = true;
+                app.handle(r1);  // Jump from Xbox column to GeForce NOW Connect/Reconnect row.
+            }
+            CHECK(app.handle(accept).action == (hasXbox ? ui::Action::SignInGfn : ui::Action::SignInXbox));
+            // Inject the successful provider result without touching a real account.
+            st.xboxConnected = st.gfnConnected = true;
+            comp.setSources(&xbox, &gfn, true, true);
+            publish();
+            st.xboxConnected = hasXbox;
+            st.gfnConnected = hasGfn;
+            comp.setSources(&xbox, &gfn, hasXbox, hasGfn);
+            publish();
+            if (!hasXbox) CHECK(app.effectiveLoftDisplayName() == "GfnUser");
+        }
+        xc::fs::removeFile(dir + "/multi_gfn_lib.json");
+        xc::fs::removeFile(dir + "/multi_xbox_lib.json");
+    }
+
+    // P1: GFN store filter normalization + copy-on-write GfnCatalog update without network reload
+    {
+        CHECK(app::normalizeGfnStore("ALL").empty());
+        CHECK(app::normalizeGfnStore("  all \t").empty());
+        CHECK(app::normalizeGfnStore("Steam") == "steam");
+        CHECK(app::normalizeGfnStore("  EPIC  ") == "epic");
+
+        gfn::GfnCatalog base;
+        gfn::GfnGame steamOnly;
+        steamOnly.cmsId = "4001";
+        steamOnly.appId = "41001";
+        steamOnly.title = "Steam Title";
+        steamOnly.storePlatform = "STEAM";
+        steamOnly.variants.push_back({"41001", "STEAM", "WINDOWS", {"GAMEPAD"}, false, false});
+
+        gfn::GfnGame epicOnly;
+        epicOnly.cmsId = "4002";
+        epicOnly.appId = "41002";
+        epicOnly.title = "Epic Title";
+        epicOnly.storePlatform = "EPIC";
+        epicOnly.variants.push_back({"41002", "EPIC", "WINDOWS", {"GAMEPAD"}, false, false});
+
+        base.setGames({steamOnly, epicOnly});
+        auto snapBefore = std::make_shared<gfn::GfnCatalog>(base);
+        CHECK(snapBefore->searchPool().size() == 2);
+
+        // Copy-on-write filter mutation must not disturb the previous snapshot
+        auto snapFiltered = std::make_shared<gfn::GfnCatalog>(*snapBefore);
+        snapFiltered->setStoreFilter(app::normalizeGfnStore("EPIC"));
+        CHECK(snapBefore->searchPool().size() == 2);
+        CHECK(snapFiltered->searchPool().size() == 1);
+        CHECK(snapFiltered->searchPool()[0].productId == "gfn:4002");
+        CHECK(snapFiltered->searchPool()[0].playable);
+    }
+
+    // Cross-locale GFN shelf localization & Recently Played / Jump back in merge.
+    {
+        const auto savedLang = ui::language();
+        ui::setLanguage(ui::Language::PortugueseBR);
+
+        Library xbLib;
+        GfnCatalog gfnCat;
+        gfnCat.setTier(GfnTier::Free);
+        GfnGame f2p;
+        f2p.cmsId = "5001";
+        f2p.appId = "9501";
+        f2p.title = "GFN Free";
+        f2p.freeToPlay = true;
+        gfnCat.setGames({f2p});
+        gfnCat.recordRecent("5001");
+        CatalogComposer comp(&xbLib, &gfnCat, false, true);
+        const auto gfnRows = comp.rows();
+        bool sawRecentPt = false, sawF2pPt = false, sawPopPt = false;
+        for (const auto& r : gfnRows) {
+            if (r.title == ui::tr(ui::Str::RecentlyPlayed)) sawRecentPt = true;
+            if (r.title == ui::tr(ui::Str::GfnShelfFreeToPlay)) sawF2pPt = true;
+            if (r.title == ui::tr(ui::Str::GfnShelfPopular)) sawPopPt = true;
+        }
+        CHECK(sawRecentPt);
+        CHECK(sawF2pPt);
+        CHECK(sawPopPt);
+
+        // Verify cross-locale merge of Xbox "Jump back in" (English) + GFN "Recently Played" (PT-BR)
+        ui::setLanguage(ui::Language::English);
+        net::setTestTransport([](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url.find("/v2/titles") != std::string::npos) {
+                r.body = R"({"results":[{"titleId":"XBOX_T1","details":{"productId":"XBOX_P1","hasEntitlement":true}}]})";
+            } else if (req.url.find("/sigls/") != std::string::npos) {
+                std::string id = req.url.substr(req.url.find("id=") + 3);
+                id = id.substr(0, id.find('&'));
+                r.body = R"([{"siglId":")" + id + R"(","title":"Xbox Shelf"},{"id":"XBOX_P1"}])";
+            } else if (req.url.find("/v3/products") != std::string::npos) {
+                r.body = R"({"Products":{"XBOX_P1":{"XCloudTitleId":"XBOX_T1","ProductTitle":"Halo Infinite"}}})";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+        Library xbMixed;
+        xcloud::GssvClient gssvMixed;
+        std::string mixedErr;
+        CHECK(xbMixed.load(gssvMixed, "en-US", [] {}, mixedErr));
+        xbMixed.markAsOwned("XBOX_P1", "XBOX_T1", "Halo Infinite");
+        net::setTestTransport(nullptr);
+
+        ui::setLanguage(ui::Language::PortugueseBR);
+        CatalogComposer merged(&xbMixed, &gfnCat, true, true);
+        int recentRowCount = 0;
+        size_t recentTiles = 0;
+        for (const auto& r : merged.rows()) {
+            if (r.title == "Jump back in" || r.title == ui::tr(ui::Str::JumpBackIn) ||
+                r.title == "Recently Played" || r.title == ui::tr(ui::Str::RecentlyPlayed)) {
+                ++recentRowCount;
+                recentTiles = r.tiles.size();
+            }
+        }
+        CHECK(recentRowCount == 1);
+        CHECK(recentTiles == 2);
+
+        // Verify Search Filter::Provider cleanly filters mixed Xbox + GFN catalogs.
+        {
+            ui::Fonts f;
+            CHECK(f.load(platform::assetDir() + "/fonts"));
+            ui::ImageCache ic([] {}, 1u << 20);
+            ui::AppUi searchUi(f, ic);
+            ui::AccountUiStatus dualSt;
+            dualSt.xboxConnected = true;
+            dualSt.gfnConnected = true;
+            dualSt.xboxGamertag = "XbPlayer";
+            dualSt.gfnDisplayName = "GfnPlayer";
+            searchUi.setAccountStatus(dualSt);
+            ui::GameTile xbTile;
+            xbTile.productId = "XB_ONLY";
+            xbTile.titleId = "T_XB";
+            xbTile.name = "Alpha Game";
+            xbTile.playable = true;
+            xbTile.plan = 1;
+            xbTile.provider = ProviderKind::XboxCloud;
+            ui::GameTile gfnTile;
+            gfnTile.productId = "gfn:9001";
+            gfnTile.titleId = "9001";
+            gfnTile.name = "Beta Game";
+            gfnTile.playable = true;
+            gfnTile.provider = ProviderKind::GeForceNow;
+            gfnTile.storePlatform = "EPIC";
+            std::vector<ui::GameTile> pool = {xbTile, gfnTile};
+            searchUi.setCatalogState({}, pool, {}, true, true, pool, pool);
+            searchUi.showHome();
+            searchUi.showTab(ui::Tab::GamePass);
+            searchUi.setSearchQuery("");
+            searchUi.chooseFilter(ui::AppUi::Filter::Provider, 0);
+            CHECK(searchUi.filterSelectedPublic(ui::AppUi::Filter::Provider) == 0);
+            searchUi.chooseFilter(ui::AppUi::Filter::Provider, 1);
+            CHECK(searchUi.filterSelectedPublic(ui::AppUi::Filter::Provider) == 1);
+            searchUi.chooseFilter(ui::AppUi::Filter::Provider, 2);
+            CHECK(searchUi.filterSelectedPublic(ui::AppUi::Filter::Provider) == 2);
+            searchUi.chooseFilter(ui::AppUi::Filter::Provider, 0);
+        }
+
+        ui::setLanguage(savedLang);
+    }
+}
+
 void runAppTests() {
     testVersions();
     testSessionOptions();
@@ -4220,4 +4665,5 @@ void runAppTests() {
     testIssue767StatsQueueAndTextMutexIsolation();
     testLoftMultiplatformDetectionAndPrivacy();
     testIssue820DetailSyncAndProductIdNormalization();
+    testMultiProviderAccountSwitchingFlows();
 }

@@ -1,0 +1,1007 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 RafaelNGP
+#include "auth/gfn_auth.h"
+
+#include "auth/account_seal.h"
+#include "net/http.h"
+#include "net/socket.h"
+#include "platform/platform.h"
+#include "util/json.h"
+#include "util/log.h"
+
+#include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <vector>
+
+namespace xc::auth {
+
+namespace {
+
+constexpr int64_t kGfnRefreshMarginSec = 300;
+constexpr uint64_t kLoopbackWaitMs = 300000;  // 5 minutes
+
+int64_t gfnUnixNow() {
+    return static_cast<int64_t>(std::time(nullptr));
+}
+
+std::string toUpperAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string base64UrlEncode(const uint8_t* data, size_t len) {
+    std::vector<unsigned char> buf(len * 4 / 3 + 8);
+    size_t outLen = 0;
+    if (mbedtls_base64_encode(buf.data(), buf.size(), &outLen, data, len) != 0) return {};
+    std::string s(reinterpret_cast<const char*>(buf.data()), outLen);
+    for (char& c : s) {
+        if (c == '+') c = '-';
+        else if (c == '/') c = '_';
+    }
+    while (!s.empty() && s.back() == '=') s.pop_back();
+    return s;
+}
+
+bool base64UrlDecode(std::string_view in, std::string& out) {
+    std::string b64(in);
+    for (char& c : b64) {
+        if (c == '-') c = '+';
+        else if (c == '_') c = '/';
+    }
+    while (b64.size() % 4 != 0) b64.push_back('=');
+    std::vector<unsigned char> raw(b64.size(), 0);
+    size_t outLen = 0;
+    if (mbedtls_base64_decode(raw.data(), raw.size(), &outLen,
+                              reinterpret_cast<const unsigned char*>(b64.data()), b64.size()) != 0) {
+        return false;
+    }
+    out.assign(reinterpret_cast<const char*>(raw.data()), outLen);
+    return true;
+}
+
+void fillRandomBytes(uint8_t* dst, size_t len) {
+    if (platform::randomBytes(dst, len)) return;
+    uint64_t seed = platform::nowUs() ^ (static_cast<uint64_t>(platform::currentProcessId()) << 32) ^
+                    reinterpret_cast<uintptr_t>(dst);
+    for (size_t i = 0; i < len; ++i) {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        dst[i] = static_cast<uint8_t>((seed * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+}
+
+int64_t tryDecodeJwtExp(const std::string& jwt) {
+    const size_t dot1 = jwt.find('.');
+    if (dot1 == std::string::npos) return 0;
+    const size_t dot2 = jwt.find('.', dot1 + 1);
+    if (dot2 == std::string::npos || dot2 <= dot1 + 1) return 0;
+    std::string payload;
+    if (!base64UrlDecode(std::string_view(jwt).substr(dot1 + 1, dot2 - dot1 - 1), payload)) return 0;
+    auto j = json::parse(payload);
+    if (!j || !j->isObject()) return 0;
+    return (*j)["exp"].asInt(0);
+}
+
+std::string urlDecode(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '+') {
+            out.push_back(' ');
+        } else if (s[i] == '%' && i + 2 < s.size()) {
+            const int hi = hex(s[i + 1]);
+            const int lo = hex(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+            } else {
+                out.push_back(s[i]);
+            }
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+std::string queryParam(std::string_view target, std::string_view key) {
+    const size_t qpos = target.find('?');
+    if (qpos == std::string_view::npos) return {};
+    std::string_view qs = target.substr(qpos + 1);
+    while (!qs.empty()) {
+        const size_t amp = qs.find('&');
+        const std::string_view part = (amp == std::string_view::npos) ? qs : qs.substr(0, amp);
+        const size_t eq = part.find('=');
+        const std::string_view k = (eq == std::string_view::npos) ? part : part.substr(0, eq);
+        if (k == key) {
+            return eq == std::string_view::npos ? std::string() : urlDecode(part.substr(eq + 1));
+        }
+        if (amp == std::string_view::npos) break;
+        qs.remove_prefix(amp + 1);
+    }
+    return {};
+}
+
+std::string describeHttpError(const net::Response& r) {
+    if (r.status == 0) return r.error.empty() ? "network error" : r.error;
+    std::string msg = "HTTP " + std::to_string(r.status);
+    if (auto j = json::parse(r.body); j && j->isObject()) {
+        if (auto e = (*j)["error"].str(); !e.empty()) msg += " " + e;
+        if (auto d = (*j)["error_description"].str(); !d.empty()) msg += ": " + d;
+        else if (auto m = (*j)["message"].str(); !m.empty()) msg += ": " + m;
+    }
+    return msg;
+}
+
+provider::GfnTier parseTierString(const std::string& raw, std::string& outName) {
+    const std::string u = toUpperAscii(raw);
+    if (u.find("ULTIMATE") != std::string::npos || u.find("RTX4080") != std::string::npos ||
+        u.find("RTX_4080") != std::string::npos || u.find("RTX 4080") != std::string::npos) {
+        outName = "Ultimate";
+        return provider::GfnTier::Ultimate;
+    }
+    if (u.find("PRIORITY") != std::string::npos || u.find("PERFORMANCE") != std::string::npos ||
+        u.find("FOUNDERS") != std::string::npos || u.find("RTX3060") != std::string::npos ||
+        u.find("RTX_3060") != std::string::npos) {
+        if (u.find("PERFORMANCE") != std::string::npos) outName = "Performance";
+        else if (u.find("FOUNDERS") != std::string::npos) outName = "Founders";
+        else outName = "Priority";
+        return provider::GfnTier::Priority;
+    }
+    if (u.find("FREE") != std::string::npos || u.find("BASIC") != std::string::npos) {
+        outName = "Free";
+        return provider::GfnTier::Free;
+    }
+    return provider::GfnTier::Unknown;
+}
+
+const char* tierDefaultName(provider::GfnTier tier) {
+    switch (tier) {
+        case provider::GfnTier::Ultimate: return "Ultimate";
+        case provider::GfnTier::Priority: return "Priority";
+        case provider::GfnTier::Free:
+        case provider::GfnTier::Unknown:
+        default:                          return "Free";
+    }
+}
+
+void sendHttpResponse(net::Socket client, int code, const char* statusText, const std::string& htmlBody) {
+    if (!client.valid()) return;
+    std::string resp = "HTTP/1.1 " + std::to_string(code) + " " + statusText +
+                       "\r\nContent-Type: text/html; charset=utf-8"
+                       "\r\nConnection: close"
+                       "\r\nContent-Length: " +
+                       std::to_string(htmlBody.size()) + "\r\n\r\n" + htmlBody;
+    size_t sent = 0;
+    while (sent < resp.size()) {
+        ssize_t n = net::sendNoSignal(client, resp.data() + sent, resp.size() - sent);
+        if (n <= 0) break;
+        sent += static_cast<size_t>(n);
+    }
+}
+
+}  // namespace
+
+GfnAuthManager::GfnAuthManager(std::string filePath, GfnEndpoints endpoints)
+    : filePath_(std::move(filePath)), endpoints_(std::move(endpoints)) {
+    const char* envClient = std::getenv("XC_GFN_CLIENT_ID");
+    if (envClient && *envClient && (endpoints_.clientId.empty() || endpoints_.clientId == GfnEndpoints{}.clientId)) {
+        endpoints_.clientId = envClient;
+    }
+    if (profile_.streamingBaseUrl.empty()) {
+        profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
+    }
+    load();
+}
+
+bool GfnAuthManager::load() {
+    std::string text;
+    if (!platform::readFile(filePath_, text)) {
+        return false;
+    }
+    const bool sealed = isSealedAccount(text);
+    if (sealed) {
+        std::string plain;
+        if (!unsealAccount(text, plain)) {
+            XC_LOGW("gfn auth: saved sign-in was sealed on another device (or altered)");
+            return false;
+        }
+        text = std::move(plain);
+    }
+    auto j = json::parse(text);
+    if (!j || !j->isObject()) {
+        XC_LOGW("gfn auth: ignoring unreadable token store %s", filePath_.c_str());
+        return false;
+    }
+
+    GfnProfile loaded;
+    loaded.userId = (*j)["userId"].str();
+    loaded.displayName = (*j)["displayName"].str();
+    // A partner may supply an email address as preferred_username.
+    // Never publish that as the user's Loft name or WebUI profile.
+    if (loaded.displayName.find('@') != std::string::npos) loaded.displayName.clear();
+    loaded.accessToken = (*j)["accessToken"].str();
+    loaded.refreshToken = (*j)["refreshToken"].str();
+    loaded.idToken = (*j)["idToken"].str();
+    loaded.clientToken = (*j)["clientToken"].str();
+    loaded.deviceId = (*j)["deviceId"].str();
+    if (loaded.deviceId.empty()) platform::readFile(filePath_ + ".device", loaded.deviceId);
+    if (loaded.deviceId.size() != 64 || loaded.deviceId.find_first_not_of("0123456789abcdef") != std::string::npos)
+        loaded.deviceId.clear();
+    loaded.expiresAt = (*j)["expiresAt"].asInt(0);
+
+    int rawTier = static_cast<int>((*j)["tier"].asInt(static_cast<int>(provider::GfnTier::Free)));
+    if (rawTier < static_cast<int>(provider::GfnTier::Unknown) ||
+        rawTier > static_cast<int>(provider::GfnTier::Ultimate)) {
+        rawTier = static_cast<int>(provider::GfnTier::Free);
+    }
+    loaded.tier = static_cast<provider::GfnTier>(rawTier);
+    if (loaded.tier == provider::GfnTier::Unknown) loaded.tier = provider::GfnTier::Free;
+    loaded.subscriptionName = (*j)["subscriptionName"].str(tierDefaultName(loaded.tier));
+    loaded.streamingBaseUrl = (*j)["streamingBaseUrl"].str(endpoints_.cloudMatchBase);
+    if (loaded.streamingBaseUrl.empty()) loaded.streamingBaseUrl = endpoints_.cloudMatchBase;
+    loaded.vpcId = (*j)["vpcId"].str();
+    const int policyMax = provider::policyForTier(loaded.tier).maxSessionSeconds;
+    const int storedMax = static_cast<int>((*j)["maxSessionSeconds"].asInt(policyMax));
+    loaded.maxSessionSeconds = storedMax > 0 ? storedMax : policyMax;
+
+    for (const auto& item : (*j)["linkedStores"].items()) {
+        if (!item.str().empty()) loaded.linkedStores.push_back(item.str());
+    }
+
+    profile_ = std::move(loaded);
+    if (!sealed && hasStoredAccount() && save()) {
+        XC_LOGI("gfn auth: sealed stored sign-in for this device");
+    }
+    return hasStoredAccount();
+}
+
+bool GfnAuthManager::save() const {
+    json::Value v = json::Value::object();
+    v.set("version", 1);
+    v.set("clientId", endpoints_.clientId);
+    v.set("userId", profile_.userId);
+    v.set("displayName", profile_.displayName);
+    v.set("accessToken", profile_.accessToken);
+    v.set("refreshToken", profile_.refreshToken);
+    v.set("idToken", profile_.idToken);
+    v.set("clientToken", profile_.clientToken);
+    v.set("deviceId", profile_.deviceId);
+    v.set("expiresAt", profile_.expiresAt);
+    v.set("tier", static_cast<int>(profile_.tier));
+    v.set("subscriptionName", profile_.subscriptionName);
+    v.set("streamingBaseUrl", profile_.streamingBaseUrl);
+    v.set("vpcId", profile_.vpcId);
+    v.set("maxSessionSeconds", profile_.maxSessionSeconds);
+    json::Value stores = json::Value::array();
+    for (const auto& s : profile_.linkedStores) stores.push(s);
+    v.set("linkedStores", stores);
+
+    const char* plainWanted = std::getenv("XC_ACCOUNT_PLAIN");
+    std::string stored = (plainWanted && *plainWanted == '1') ? std::string() : sealAccount(v.dump());
+    if (plainWanted && *plainWanted == '1') stored = v.dump();
+    if (stored.empty()) { saved_ = false; return false; }
+    if (!platform::writeFileAtomic(filePath_, stored)) {
+        XC_LOGE("gfn auth: could not write token store %s (errno %d)", filePath_.c_str(), errno);
+        saved_ = false;
+        return false;
+    }
+    platform::makePrivate(filePath_);
+    saved_ = true;
+    return true;
+}
+
+bool GfnAuthManager::hasStoredAccount() const {
+    return !profile_.refreshToken.empty() || !profile_.accessToken.empty();
+}
+
+bool GfnAuthManager::signedIn() const {
+    return signedIn_;
+}
+
+bool GfnAuthManager::hasValidToken(int64_t now) const {
+    if (profile_.accessToken.empty()) return false;
+    if (profile_.expiresAt <= 0) return true;
+    return now < profile_.expiresAt;
+}
+
+void GfnAuthManager::submitPendingCode(const std::string& authCode) {
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    pendingCode_ = authCode;
+}
+
+void GfnAuthManager::submitPendingTokens(const std::string& accessToken, const std::string& refreshToken) {
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    pendingAccessToken_ = accessToken;
+    pendingRefreshToken_ = refreshToken;
+}
+
+void GfnAuthManager::clearPendingSubmission() {
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    pendingCode_.clear();
+    pendingAccessToken_.clear();
+    pendingRefreshToken_.clear();
+}
+
+// Resolve the partner at login time. A cached account always keeps the service
+// it was issued for, even if the device has since changed countries.
+bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, const std::string&)>& onCode,
+                                  std::string& err, const std::atomic<bool>* cancel) {
+    auto cancelled = [&] { return cancel && cancel->load(); };
+    net::Request req;
+    req.url = endpoints_.providersUrl;
+    req.headers = {{"Accept", "application/json"}};
+    req.timeoutMs = 12000;
+    auto discovery = net::perform(req);
+    auto response = json::parse(discovery.body);
+    if (!discovery.ok() || !response || !(*response)["gfnServiceInfo"].isObject()) {
+        err = "GFN provider discovery failed: " + describeHttpError(discovery);
+        return false;
+    }
+    const auto& info = (*response)["gfnServiceInfo"];
+    std::vector<std::string> choices;
+    if (info["clientCountryCode"].str() == "BR") choices.emplace_back("ABYA");
+    for (const auto& choice : info["loginPreferredProviders"].items()) choices.push_back(toUpperAscii(choice.str()));
+    choices.push_back(toUpperAscii(info["defaultProvider"].str("NVIDIA")));
+    std::string idp, base;
+    for (const auto& choice : choices) {
+        if (choice.empty()) continue;
+        for (const auto& entry : info["gfnServiceEndpoints"].items()) {
+            if (choice != toUpperAscii(entry["loginProviderCode"].str()) &&
+                choice != toUpperAscii(entry["loginProvider"].str()) &&
+                choice != toUpperAscii(entry["loginProviderDisplayName"].str())) continue;
+            auto url = entry["streamingServiceUrl"].str();
+            net::Url parsed;
+            if (entry["idpId"].str().empty() || !net::Url::parse(url, parsed) || parsed.scheme != "https") continue;
+            while (!url.empty() && url.back() == '/') url.pop_back();
+            idp = entry["idpId"].str();
+            base = url;
+            break;
+        }
+        if (!idp.empty()) break;
+    }
+    if (idp.empty()) {
+        err = "No GeForce NOW provider available for this region";
+        return false;
+    }
+    if (cancelled()) { err = "sign-in cancelled"; return false; }
+    // Random installation ID, independent of the user's Xbox or NVIDIA identity.
+    std::string device;
+    const std::string path = filePath_ + ".device";
+    if (!platform::readFile(path, device) || device.size() != 64 ||
+        device.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        unsigned char bytes[32];
+        if (!platform::randomBytes(bytes, sizeof(bytes))) {
+            err = "Cannot generate GeForce NOW device ID";
+            return false;
+        }
+        device.clear();
+        constexpr char hex[] = "0123456789abcdef";
+        for (unsigned char b : bytes) {
+            device += hex[b >> 4];
+            device += hex[b & 15];
+        }
+        if (!platform::writeFileAtomic(path, device)) {
+            err = "Cannot store GeForce NOW device ID";
+            return false;
+        }
+        platform::makePrivate(path);
+    }
+    req.url = endpoints_.deviceUrl;
+    req.method = "POST";
+    req.reuseConnection = false;
+    req.headers = {{"Content-Type", "application/x-www-form-urlencoded"}, {"Accept", "application/json"},
+                   {"Origin", "https://play.geforcenow.com"}, {"Referer", "https://play.geforcenow.com/"},
+                   {"x-device-id", device}, {"nv-client-id", endpoints_.clientId},
+                   {"nv-client-type", "BROWSER"}, {"nv-client-streamer", "WEBRTC"}};
+    req.body = net::formEncode({{"client_id", endpoints_.clientId}, {"scope", endpoints_.scopes},
+                                {"device_id", device}, {"display_name", "PSBox Cloud Gaming"}, {"idp_id", idp}});
+    auto challenge = net::perform(req);
+    lastStatus_ = challenge.status;
+    auto j = json::parse(challenge.body);
+    if (!challenge.ok() || !j || !j->isObject()) {
+        err = "GFN device authorization failed: " + describeHttpError(challenge);
+        return false;
+    }
+    const std::string code = (*j)["device_code"].str();
+    const std::string display = (*j)["user_code"].str();
+    std::string url = (*j)["verification_uri_complete"].str();
+    if (url.empty()) url = (*j)["verification_uri"].str();
+    if (code.empty() || display.empty() || url.rfind("https://", 0) != 0) {
+        err = "Incomplete GeForce NOW device authorization";
+        return false;
+    }
+    if (cancelled()) { err = "sign-in cancelled"; return false; }
+    const uint64_t deadline = platform::nowMs() + 1000 * std::clamp<int64_t>((*j)["expires_in"].asInt(600), 1, 3600);
+    int interval = static_cast<int>(std::clamp<int64_t>((*j)["interval"].asInt(5), 1, 3600));
+    if (onCode) onCode(display, url);
+    while (!cancelled()) {
+        const auto next = std::min(deadline, platform::nowMs() + 1000 * interval);
+        while (!cancelled() && platform::nowMs() < next) platform::sleepMs(100);
+        if (cancelled()) break;
+        if (platform::nowMs() >= deadline) { err = "GeForce NOW sign-in timed out"; return false; }
+        std::string reason;
+        const auto previous = profile_;
+        if (!exchangeTokenForm({{"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
+                                {"device_code", code}, {"client_id", endpoints_.clientId}}, err, false, &reason)) {
+            if (reason == "slow_down") interval += 5;
+            else if (reason != "authorization_pending") return false;
+            continue;
+        }
+        profile_.streamingBaseUrl = base;
+        profile_.deviceId = device;
+        if (cancelled() || !fetchEntitlements(err) || profile_.userId.empty() || cancelled()) {
+            profile_ = previous;
+            if (err.empty()) err = cancelled() ? "sign-in cancelled" : "Missing NVIDIA user ID";
+            return false;
+        }
+        if (profile_.clientToken.empty() && profile_.refreshToken.empty()) acquireClientToken();
+        if (cancelled() || !save()) {
+            profile_ = previous;
+            err = "Cannot save GeForce NOW account";
+            return false;
+        }
+        signedIn_ = true;
+        err.clear();
+        return true;
+    }
+    err = "sign-in cancelled";
+    return false;
+}
+
+bool GfnAuthManager::signIn(const std::function<void(const std::string& code, const std::string& url)>& onCode,
+                            std::string& err, const std::atomic<bool>* cancel, bool allowLoopback) {
+    clearPendingSubmission();
+    lastStatus_ = 0;
+    lastAuthRejected_ = false;
+
+    if (cancel && cancel->load()) { err = "sign-in cancelled"; return false; }
+    if (endpoints_.authUrl.empty()) return signInDevice(onCode, err, cancel);
+    uint8_t verifierBytes[32]{};
+    fillRandomBytes(verifierBytes, sizeof(verifierBytes));
+    const std::string codeVerifier = base64UrlEncode(verifierBytes, sizeof(verifierBytes));
+
+    uint8_t challengeHash[32]{};
+    mbedtls_sha256(reinterpret_cast<const unsigned char*>(codeVerifier.data()), codeVerifier.size(), challengeHash, 0);
+    const std::string codeChallenge = base64UrlEncode(challengeHash, sizeof(challengeHash));
+
+    uint8_t stateBytes[16]{};
+    fillRandomBytes(stateBytes, sizeof(stateBytes));
+    const std::string state = base64UrlEncode(stateBytes, sizeof(stateBytes));
+
+    std::string pairingHint;
+    for (size_t i = 0; i < 4; ++i) {
+        char buf[3];
+        std::snprintf(buf, sizeof(buf), "%02X", stateBytes[i]);
+        pairingHint += buf;
+    }
+
+    net::Socket listenSock = net::kInvalidSocket;
+    std::string redirectUri = endpoints_.consoleRedirectUri;
+    if (allowLoopback) {
+        net::socketsInit();
+        net::Socket sock = net::createTcpSocket();
+        if (sock.valid()) {
+            net::setReuseOrExclusiveAddr(sock);
+            net::setNonBlocking(sock, true);
+            int boundPort = 0;
+            if (net::bindSocket(sock, "127.0.0.1", 0) && net::listenSocket(sock, 4) &&
+                net::getSocketPort(sock, boundPort) && boundPort > 0) {
+                listenSock = sock;
+                redirectUri = "http://127.0.0.1:" + std::to_string(boundPort) + "/callback";
+                XC_LOGI("gfn auth: loopback callback listening on 127.0.0.1:%d", boundPort);
+            } else {
+                XC_LOGW("gfn auth: loopback bind failed (%s); falling back to pairing/manual flow",
+                        net::formatSocketError(net::lastSocketError()).c_str());
+                net::closeSocket(sock);
+            }
+        }
+    }
+
+    const char sep = endpoints_.authUrl.find('?') == std::string::npos ? '?' : '&';
+    std::string authorizeUrl = endpoints_.authUrl + sep +
+                               "response_type=code"
+                               "&client_id=" + net::urlEncode(endpoints_.clientId) +
+                               "&redirect_uri=" + net::urlEncode(redirectUri) +
+                               "&scope=" + net::urlEncode(endpoints_.scopes) +
+                               "&code_challenge=" + net::urlEncode(codeChallenge) +
+                               "&code_challenge_method=S256"
+                               "&state=" + net::urlEncode(state);
+
+    if (onCode) onCode(pairingHint, authorizeUrl);
+
+    const uint64_t deadline = platform::nowMs() + kLoopbackWaitMs;
+    while (platform::nowMs() < deadline) {
+        if (cancel && cancel->load()) {
+            net::closeSocket(listenSock);
+            err = "sign-in cancelled";
+            return false;
+        }
+
+        // Check WebUI / OSK submitted code or tokens first
+        std::string subCode, subAccess, subRefresh;
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex_);
+            if (!pendingAccessToken_.empty() || !pendingRefreshToken_.empty()) {
+                subAccess = std::move(pendingAccessToken_);
+                subRefresh = std::move(pendingRefreshToken_);
+                pendingAccessToken_.clear();
+                pendingRefreshToken_.clear();
+            } else if (!pendingCode_.empty()) {
+                subCode = std::move(pendingCode_);
+                pendingCode_.clear();
+            }
+        }
+        if (!subAccess.empty() || !subRefresh.empty()) {
+            net::closeSocket(listenSock);
+            return signInWithTokens(subAccess, subRefresh, err);
+        }
+        if (!subCode.empty()) {
+            net::closeSocket(listenSock);
+            return signInWithCode(subCode, codeVerifier, redirectUri, err);
+        }
+
+        if (listenSock.valid()) {
+            net::Socket readArr[1] = {listenSock};
+            const int ready = net::pollSockets(readArr, 1, nullptr, 0, 100);
+            if (ready > 0) {
+                net::Socket client = net::acceptSocket(listenSock);
+                if (client.valid()) {
+                    net::setNonBlocking(client, false);
+                    net::setRecvTimeout(client, 1000);
+                    char buf[8192];
+                    std::string reqData;
+                    for (int chunk = 0; chunk < 4; ++chunk) {
+                        const ssize_t n = net::recvSocket(client, buf, sizeof(buf));
+                        if (n <= 0) break;
+                        reqData.append(buf, static_cast<size_t>(n));
+                        if (reqData.find("\r\n\r\n") != std::string::npos || reqData.size() >= sizeof(buf)) break;
+                    }
+                    const size_t sp1 = reqData.find(' ');
+                    const size_t sp2 = (sp1 != std::string::npos) ? reqData.find(' ', sp1 + 1) : std::string::npos;
+                    const std::string target = (sp1 != std::string::npos && sp2 != std::string::npos && sp2 > sp1 + 1)
+                                                   ? reqData.substr(sp1 + 1, sp2 - sp1 - 1)
+                                                   : std::string();
+
+                    const std::string cbErr = queryParam(target, "error");
+                    const std::string cbCode = queryParam(target, "code");
+                    const std::string cbState = queryParam(target, "state");
+
+                    if (!cbErr.empty()) {
+                        const std::string desc = queryParam(target, "error_description");
+                        sendHttpResponse(client, 200, "OK",
+                                         "<html><body><h2>GeForce NOW sign-in cancelled</h2>"
+                                         "<p>You can close this window and return to PSBox.</p></body></html>");
+                        net::closeSocket(client);
+                        net::closeSocket(listenSock);
+                        err = desc.empty() ? ("sign-in declined: " + cbErr) : (cbErr + ": " + desc);
+                        return false;
+                    }
+
+                    if (!cbCode.empty()) {
+                        if (cbState != state) {
+                            sendHttpResponse(client, 400, "Bad Request",
+                                             "<html><body><h2>Invalid OAuth state</h2></body></html>");
+                            net::closeSocket(client);
+                            continue;
+                        }
+                        sendHttpResponse(client, 200, "OK",
+                                         "<html><body><h2>GeForce NOW sign-in complete</h2>"
+                                         "<p>You can close this window and return to PSBox.</p></body></html>");
+                        net::closeSocket(client);
+                        net::closeSocket(listenSock);
+                        return signInWithCode(cbCode, codeVerifier, redirectUri, err);
+                    }
+
+                    sendHttpResponse(client, 404, "Not Found",
+                                     "<html><body><p>Waiting for OAuth callback.</p></body></html>");
+                    net::closeSocket(client);
+                }
+            }
+        } else {
+            platform::sleepMs(100);
+        }
+    }
+
+    net::closeSocket(listenSock);
+    err = "GeForce NOW sign-in timed out";
+    return false;
+}
+
+bool GfnAuthManager::exchangeTokenForm(const std::vector<std::pair<std::string, std::string>>& fields,
+                                       std::string& err, bool preserveRefreshIfOmitted, std::string* oauthErrorOut) {
+    err.clear();
+    lastStatus_ = 0;
+    lastAuthRejected_ = false;
+
+    net::Request req;
+    req.method = "POST";
+    req.url = endpoints_.tokenUrl;
+    req.headers = {
+        {"Content-Type", "application/x-www-form-urlencoded"},
+        {"Accept", "application/json"},
+    };
+    req.headers.emplace_back("Origin", "https://play.geforcenow.com");
+    req.headers.emplace_back("Referer", "https://play.geforcenow.com/");
+    req.body = net::formEncode(fields);
+    req.reuseConnection = false;
+
+    const net::Response r = net::perform(req);
+    lastStatus_ = r.status;
+
+    auto j = json::parse(r.body);
+    const std::string oauthError = (j && j->isObject()) ? (*j)["error"].str() : std::string();
+
+    if (oauthErrorOut) *oauthErrorOut = oauthError;
+    if (r.status == 401 || (r.status == 400 && (oauthError == "invalid_grant" || oauthError == "unauthorized_client"))) {
+        lastAuthRejected_ = true;
+    }
+
+    if (!r.ok() || !j || !j->isObject()) {
+        err = "GFN token exchange failed: " + describeHttpError(r);
+        return false;
+    }
+
+    const std::string accessToken = (*j)["access_token"].str();
+    if (accessToken.empty()) {
+        err = "GFN token response missing access_token";
+        return false;
+    }
+
+    const std::string refreshToken = (*j)["refresh_token"].str();
+    const std::string idToken = (*j)["id_token"].str();
+    const int64_t expiresIn = (*j)["expires_in"].asInt(3600);
+
+    if (!preserveRefreshIfOmitted) profile_ = GfnProfile{};
+    profile_.accessToken = accessToken;
+    if (!refreshToken.empty()) profile_.refreshToken = refreshToken;
+    if (!idToken.empty() || !preserveRefreshIfOmitted) profile_.idToken = idToken;
+    if (auto clientToken = (*j)["client_token"].str(); !clientToken.empty()) profile_.clientToken = clientToken;
+    profile_.expiresAt = gfnUnixNow() + (expiresIn > 0 ? expiresIn : 3600);
+
+    if (auto uid = (*j)["sub"].str((*j)["user_id"].str()); !uid.empty()) {
+        profile_.userId = uid;
+    }
+    if (profile_.streamingBaseUrl.empty()) {
+        profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
+    }
+    return true;
+}
+
+bool GfnAuthManager::signInWithCode(const std::string& authCode, const std::string& codeVerifier,
+                                    const std::string& redirectUri, std::string& err) {
+    if (authCode.empty()) {
+        err = "authorization code is empty";
+        return false;
+    }
+
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"grant_type", "authorization_code"},
+        {"client_id", endpoints_.clientId},
+        {"code", authCode},
+        {"redirect_uri", redirectUri.empty() ? endpoints_.consoleRedirectUri : redirectUri},
+    };
+    if (!codeVerifier.empty()) {
+        fields.emplace_back("code_verifier", codeVerifier);
+    }
+
+    if (!exchangeTokenForm(fields, err, false)) {
+        return false;
+    }
+
+    const int tokenStatus = lastStatus_;
+    const bool tokenRejected = lastAuthRejected_;
+    std::string entErr;
+    if (!fetchEntitlements(entErr)) {
+        XC_LOGW("gfn auth: entitlements fetch after code exchange failed: %s", entErr.c_str());
+        lastStatus_ = tokenStatus;
+        lastAuthRejected_ = tokenRejected;
+        if (profile_.tier == provider::GfnTier::Unknown) profile_.tier = provider::GfnTier::Free;
+        if (profile_.subscriptionName.empty()) profile_.subscriptionName = tierDefaultName(profile_.tier);
+        profile_.maxSessionSeconds = provider::policyForTier(profile_.tier).maxSessionSeconds;
+    }
+
+    signedIn_ = true;
+    save();
+    return true;
+}
+
+bool GfnAuthManager::signInWithTokens(const std::string& accessToken, const std::string& refreshToken,
+                                      std::string& err) {
+    if (accessToken.empty() && refreshToken.empty()) {
+        err = "GeForce NOW access_token or refresh_token required";
+        return false;
+    }
+
+    lastStatus_ = 0;
+    lastAuthRejected_ = false;
+
+    if (accessToken.empty()) {
+        profile_.refreshToken = refreshToken;
+        return ensureFresh(err, true);
+    }
+
+    const int64_t now = gfnUnixNow();
+    const int64_t jwtExp = tryDecodeJwtExp(accessToken);
+    const int64_t resolvedExp = jwtExp > 0 ? jwtExp : (now + 3600);
+    if (refreshToken.empty() && resolvedExp > 0 && resolvedExp <= now) {
+        lastAuthRejected_ = true;
+        err = "GFN access token is expired and no refresh token was provided";
+        return false;
+    }
+
+    profile_.accessToken = accessToken;
+    if (!refreshToken.empty()) profile_.refreshToken = refreshToken;
+    profile_.expiresAt = resolvedExp;
+    if (profile_.streamingBaseUrl.empty()) profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
+
+    std::string entErr;
+    if (!fetchEntitlements(entErr)) {
+        XC_LOGW("gfn auth: entitlements fetch after token import failed: %s", entErr.c_str());
+        if (lastAuthRejected_) {
+            signedIn_ = false;
+            err = entErr;
+            return false;
+        }
+        lastStatus_ = 200;
+        lastAuthRejected_ = false;
+        if (profile_.tier == provider::GfnTier::Unknown) profile_.tier = provider::GfnTier::Free;
+        if (profile_.subscriptionName.empty()) profile_.subscriptionName = tierDefaultName(profile_.tier);
+        profile_.maxSessionSeconds = provider::policyForTier(profile_.tier).maxSessionSeconds;
+    }
+
+    signedIn_ = true;
+    save();
+    return true;
+}
+
+// The device grant may return no refresh_token. In that case NVIDIA
+// offers a client token that can be exchanged only with the account subject.
+bool GfnAuthManager::acquireClientToken() {
+    if (profile_.accessToken.empty() || profile_.userId.empty() || profile_.deviceId.empty() ||
+        endpoints_.clientTokenUrl.empty()) return false;
+    net::Request req;
+    req.url = endpoints_.clientTokenUrl;
+    req.timeoutMs = 5000;
+    req.headers = {{"Authorization", "Bearer " + profile_.accessToken}, {"Accept", "application/json"},
+                   {"Origin", "https://play.geforcenow.com"}, {"Referer", "https://play.geforcenow.com/"}};
+    auto response = net::perform(req);
+    if (!response.ok()) return false;
+    auto data = json::parse(response.body);
+    if (!data || (*data)["client_token"].str().empty()) return false;
+    profile_.clientToken = (*data)["client_token"].str();
+    return true;
+}
+
+bool GfnAuthManager::ensureFresh(std::string& err, bool forceRefresh) {
+    lastStatus_ = 0;
+    lastAuthRejected_ = false;
+
+    if (!hasStoredAccount()) {
+        err = "not signed in to GeForce NOW";
+        signedIn_ = false;
+        return false;
+    }
+
+    const int64_t now = gfnUnixNow();
+    const bool due = forceRefresh || profile_.accessToken.empty() ||
+                     (profile_.expiresAt > 0 && profile_.expiresAt - now <= kGfnRefreshMarginSec);
+    if (profile_.clientToken.empty() && profile_.refreshToken.empty() && hasValidToken(now) && acquireClientToken())
+        save();
+    if (!due) {
+        signedIn_ = true;
+        return true;
+    }
+
+    if (!profile_.clientToken.empty() && !profile_.userId.empty()) {
+        if (exchangeTokenForm({{"grant_type", "urn:ietf:params:oauth:grant-type:client_token"},
+                               {"client_token", profile_.clientToken}, {"client_id", endpoints_.clientId},
+                               {"sub", profile_.userId}}, err, true)) {
+            acquireClientToken();
+            signedIn_ = true;
+            save();
+            return true;
+        }
+        if (profile_.refreshToken.empty()) {
+            if (!forceRefresh && !lastAuthRejected_ && hasValidToken(now)) {
+                signedIn_ = true;
+                err.clear();
+                return true;
+            }
+            if (lastAuthRejected_) signedIn_ = false;
+            return false;
+        }
+    }
+    if (profile_.refreshToken.empty()) {
+        if (!forceRefresh && hasValidToken(now)) {
+            signedIn_ = true;
+            return true;
+        }
+        lastAuthRejected_ = true;
+        signedIn_ = false;
+        err = "GeForce NOW session expired and no refresh token is available";
+        return false;
+    }
+
+    std::vector<std::pair<std::string, std::string>> fields = {
+        {"grant_type", "refresh_token"},
+        {"client_id", endpoints_.clientId},
+        {"refresh_token", profile_.refreshToken},
+        {"scope", endpoints_.scopes},
+    };
+    if (!exchangeTokenForm(fields, err, true)) {
+        if (lastAuthRejected_) {
+            signedIn_ = false;
+        }
+        return false;
+    }
+
+    signedIn_ = true;
+    save();
+    return true;
+}
+
+// NVIDIA userinfo is the identity endpoint. The regional membership
+// service is authoritative for the plan. Retain the cached tier on outage.
+bool GfnAuthManager::refreshMembership(const std::string& vpcId) {
+    if (profile_.streamingToken().empty() || profile_.userId.empty() ||
+        vpcId.empty() || endpoints_.subscriptionUrl.empty()) return false;
+    net::Request request;
+    request.url = endpoints_.subscriptionUrl + "?serviceName=gfn_pc&languageCode=en_US&vpcId=" +
+                  net::urlEncode(vpcId) + "&userId=" + net::urlEncode(profile_.userId);
+    request.headers = {{"Authorization", endpoints_.authScheme + " " + profile_.streamingToken()},
+                       {"nv-client-id", "ec7e38d4-03af-4b58-b131-cfb0495903ab"},
+                       {"nv-client-type", "NATIVE"}, {"nv-client-streamer", "NVIDIA-CLASSIC"},
+                       {"nv-device-type", "DESKTOP"}, {"nv-client-version", "2.0.87.131"}};
+    request.timeoutMs = 5000;
+    const auto response = net::perform(request);
+    if (!response.ok()) return false;
+    auto data = json::parse(response.body);
+    if (!data) return false;
+    std::string label;
+    auto tier = parseTierString((*data)["membershipTier"].str((*data)["type"].str()), label);
+    if (tier == provider::GfnTier::Unknown) return false;
+    if (profile_.tier != tier || profile_.subscriptionName != label) {
+        profile_.tier = tier;
+        profile_.subscriptionName = label;
+        profile_.maxSessionSeconds = provider::policyForTier(tier).maxSessionSeconds;
+        return save();
+    }
+    return true;
+}
+
+bool GfnAuthManager::fetchEntitlements(std::string& err) {
+    lastStatus_ = 0;
+    lastAuthRejected_ = false;
+
+    if (profile_.accessToken.empty()) {
+        err = "no GeForce NOW access token";
+        return false;
+    }
+
+    net::Request req;
+    req.method = "GET";
+    req.url = endpoints_.userInfoUrl;
+    req.headers = {
+        {"Authorization", "Bearer " + profile_.accessToken},
+        {"Origin", "https://nvfile"},
+        {"Accept", "application/json"},
+    };
+
+    const net::Response r = net::perform(req);
+    lastStatus_ = r.status;
+    if (r.status == 401) {
+        lastAuthRejected_ = true;
+        err = "GFN entitlements rejected: HTTP 401";
+        return false;
+    }
+    auto j = json::parse(r.body);
+    if (!r.ok() || !j || !j->isObject()) {
+        err = "GFN entitlements request failed: " + describeHttpError(r);
+        return false;
+    }
+
+    const auto& root = *j;
+    const auto& userObj = root["user"];
+    const auto& subObj = root["subscription"];
+
+    if (auto uid = root["sub"].str(root["userId"].str(root["id"].str(userObj["id"].str()))); !uid.empty()) {
+        profile_.userId = uid;
+    }
+    if (auto name = root["displayName"].str(root["preferred_username"].str(
+            root["name"].str(root["username"].str(userObj["displayName"].str()))));
+        !name.empty()) {
+        profile_.displayName = name.find('@') == std::string::npos ? name : std::string{};
+    }
+    if (auto vpc = root["vpcId"].str(root["vpc"]["id"].str(root["streaming"]["vpcId"].str())); !vpc.empty()) {
+        profile_.vpcId = vpc;
+    }
+    if (auto base = root["streamingBaseUrl"].str(
+            root["streaming"]["baseUrl"].str(root["endpoints"]["cloudMatch"].str()));
+        !base.empty()) {
+        profile_.streamingBaseUrl = base;
+    } else if (profile_.streamingBaseUrl.empty()) {
+        profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
+    }
+
+    if (root["linkedStores"].isArray() || root["stores"].isArray()) {
+        const auto& arr = root["linkedStores"].isArray() ? root["linkedStores"].items() : root["stores"].items();
+        profile_.linkedStores.clear();
+        for (const auto& item : arr) {
+            std::string store = item.isObject()
+                                    ? item["name"].str(item["platform"].str(item["id"].str()))
+                                    : item.str();
+            if (!store.empty()) profile_.linkedStores.push_back(store);
+        }
+    }
+
+    provider::GfnTier bestTier = provider::GfnTier::Unknown;
+    std::string bestName;
+    auto considerTier = [&](const std::string& candidate) {
+        if (candidate.empty()) return;
+        std::string parsedName;
+        const provider::GfnTier t = parseTierString(candidate, parsedName);
+        if (static_cast<int>(t) > static_cast<int>(bestTier)) {
+            bestTier = t;
+            bestName = parsedName;
+        }
+    };
+
+    considerTier(root["membershipTier"].str());
+    considerTier(root["tier"].str());
+    considerTier(root["subscriptionTier"].str());
+    considerTier(root["subscriptionName"].str());
+    considerTier(root["plan"].str());
+    considerTier(subObj["tier"].str());
+    considerTier(subObj["name"].str());
+    considerTier(subObj["plan"].str());
+
+    for (const auto& ent : root["entitlements"].items()) {
+        if (ent.isString()) {
+            considerTier(ent.str());
+        } else if (ent.isObject()) {
+            const std::string status = toUpperAscii(ent["status"].str());
+            if (!status.empty() && status != "ACTIVE" && status != "VALID" && status != "ENTITLED") continue;
+            considerTier(ent["tier"].str());
+            considerTier(ent["name"].str());
+            considerTier(ent["type"].str());
+            considerTier(ent["productName"].str());
+        }
+    }
+
+    if (bestTier == provider::GfnTier::Unknown) {
+        bestTier = provider::GfnTier::Free;
+        bestName = "Free";
+    }
+    profile_.tier = bestTier;
+    profile_.subscriptionName = bestName.empty() ? tierDefaultName(bestTier) : bestName;
+    profile_.maxSessionSeconds = provider::policyForTier(bestTier).maxSessionSeconds;
+    return true;
+}
+
+void GfnAuthManager::signOut() {
+    clearPendingSubmission();
+    signedIn_ = false;
+    lastStatus_ = 0;
+    lastAuthRejected_ = false;
+    profile_ = GfnProfile{};
+    profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
+    std::remove(filePath_.c_str());
+}
+
+}  // namespace xc::auth

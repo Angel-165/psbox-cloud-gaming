@@ -706,6 +706,55 @@ bool GssvClient::keepalive(std::string& err) {
     return true;
 }
 
+stream::StreamTransportConfig GssvClient::transportConfig() const {
+    stream::StreamTransportConfig cfg;
+    switch (resolution_) {
+        case Resolution::P1440:
+            cfg.resolutionAlias = "1440";
+            cfg.defaultMaxBitrate = 40000000u;
+            break;
+        case Resolution::P1080HQ:
+            cfg.resolutionAlias = "1080HQ";
+            cfg.defaultMaxBitrate = 30000000u;
+            break;
+        case Resolution::P1080:
+            cfg.resolutionAlias = "1080";
+            cfg.defaultMaxBitrate = 20000000u;
+            break;
+        case Resolution::P720:
+            cfg.resolutionAlias = "720HQ";
+            cfg.defaultMaxBitrate = 10000000u;
+            break;
+    }
+    cfg.remoteOffersFirst = false;
+    cfg.requiresXboxHandshake = true;
+    cfg.supportsReconnect = true;
+    cfg.regionName = region_.name;
+    return cfg;
+}
+
+bool GssvClient::pollSessionAlive(bool& shouldWait, std::string& err) {
+    shouldWait = false;
+    SessionStatus status;
+    if (!sessionState(status, err)) {
+        return false;
+    }
+    if (status.state == SessionState::Provisioning || status.state == SessionState::WaitingForResources) {
+        shouldWait = true;
+        err = status.raw;
+        return true;
+    }
+    if (status.state == SessionState::Provisioned || status.state == SessionState::ReadyToConnect) {
+        shouldWait = false;
+        return true;
+    }
+    err = "the session ended on the server while reconnecting (" + status.raw + ")";
+    if (!status.errorCode.empty()) {
+        err += " [" + status.errorCode + "]";
+    }
+    return false;
+}
+
 void GssvClient::stopSession() {
     if (sessionPath_.empty()) return;
     auto req = authed(resolution_, previewFeatures_, login_, "DELETE", sessionUrl(""));

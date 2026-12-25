@@ -38,7 +38,7 @@ struct GameProfile {
     int sharpness = 2;           // 0 off, 1..3 low, medium (FSR RCAS), high
     int deband = 3;              // 0 off, 1 low, 2 high, 3 auto
     int upscaler = 2;            // 0 FSR 1, 1 Anime4K, 2 FSR + clean, 3 Anime4K + clean
-    int resolution = 0;          // 0 1080p, 1 720p, 2 1440p
+    int resolution = 0;          // 0 1080p, 1 720p, 2 1440p/best, 3 1080p-8m, 4 1080p-hq
     int videoDecoder = 0;        // 0 Hardware, 1 Software
     int fpsLimit = 0;            // 0 Unlimited, 30, 60, 120
     // Controller: dead zone (percent), triggers, confirm button
@@ -91,12 +91,15 @@ inline std::string gameProfileKey(const std::string& productId, const std::strin
     return !productId.empty() ? productId : titleId;
 }
 
+// Normalizes a GFN store filter token (lowercase; "all" -> "").
+std::string normalizeGfnStore(const std::string& raw);
+
 struct Settings {
     std::string language = "en";     // ui::languageCode()
     int uiScale = 0;                 // 0: Normal (1.0), 1: Large (1.15), 2: Extra Large (1.30)
     int safeArea = 0;                // TV overscan safe area: 0 = 0%, 1 = 2.5%, 2 = 5%
     int streamAspect = 0;            // 0: 16:9, 1: Stretch (fill), 2: Zoom (crop sides)
-    std::string resolution = "1080p";  // "1080p", "720p" or "1440p" (experimental)
+    std::string resolution = "1080p";  // "1080p", "1080p-8m", "1080p-hq", "720p", "1440p" or "best"
     std::string region;                // gssv region name; empty = automatic
     // "Sign in as another country" (xcloud::loginCountryAddress): "" off.
     std::string loginCountry;
@@ -188,6 +191,18 @@ struct Settings {
     bool previewFeatures = true; // xCloud preview client identification & ad-supported F2P streaming
     bool syncTrophies = false;   // Xbox achievement to PlayStation trophy conversion
     bool frameInterpolation = false;  // macOS 26+ beta: 30 fps streams shown at 60
+
+    // PSBox Loft non-Xbox identity (R4)
+    std::string psboxDisplayName;   // User-editable PSBox display name
+    std::string psboxUserId;        // Auto-generated once via platform::randomBytes ("psbox-<12hex>") & persisted
+
+    // Provider preferences & GFN settings (R1, R2)
+    bool onboardingCompleted = false; // Auto-migrated true if account.json or gfn_account.json exists
+    std::string gfnRegion;            // Partner's streaming region ("" = auto)
+    std::string gfnPreferredStore;    // "" / "all" / "steam" / "epic" / "ubisoft" / "xbox"
+
+    bool ensurePsboxUserId();
+    bool migrateOnboardingIfAccountExists(bool hasExistingAccount);
     // `hidden`, `favorites`, `titlePlaytime` and `sessionPrefs` belong to the Xbox account signed in, not to the
     // console's user: another account signed in on the same user starts with its own (empty)
     // lists and the first one finds its own again. The live ones are `listsAccount`'s (its

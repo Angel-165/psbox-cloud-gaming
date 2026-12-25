@@ -85,14 +85,33 @@ void AppUi::handleHome(const NavInput& in, UiEvent& ev, std::function<void()>& o
         if (in.scrollCards) steps(in.scrollCards, false);
         return;
     }
-    if (in.l1 || in.r1) {
-        if (settings_.loftEnabled && ((tab_ == Tab::Consoles && in.r1) || (tab_ == Tab::GamePass && in.l1))) {
+    // Master Tab switching (L2 / R2): Xbox <-> GeForce NOW <-> Loft (when enabled)
+    // Preserve legacy Tab::Library L2/R2 section-jump only when accountStatus_ is uninitialized.
+    const bool legacyLibSectionJump = !accountStatusInitialized_ && tab_ == Tab::Library && !searching_;
+    if ((in.l2 || in.r2) && !searching_ && !legacyLibSectionJump) {
+        const int masterCount = settings_.loftEnabled ? 3 : 2;
+        int cur = static_cast<int>(masterTab_);
+        int next = (cur + (in.r2 ? 1 : masterCount - 1)) % masterCount;
+        if (next == 2) {
             openLoftLocked("", outNudge);
             return;
         }
-        // Game Pass, Your games, My consoles, round.
-        int n = static_cast<int>(tab_) + (in.r1 ? 1 : 2);
-        tab_ = static_cast<Tab>(n % 3);
+        masterTab_ = static_cast<MasterTab>(next);
+        masterTabUserPicked_ = true;
+        if (masterTab_ == MasterTab::GeForceNow && tab_ == Tab::Consoles) tab_ = Tab::GamePass;
+        searching_ = false;
+        rebuild(false);
+        dirty_ = true;
+        return;
+    }
+    if (in.l1 || in.r1) {
+        // Sub-tabs within active Master Tab:
+        //   Xbox: Cloud Gaming (0) <-> Own Games (1) <-> My Consoles (2)
+        //   GeForce NOW: Catalog (0) <-> My Library (1)
+        const int subCount = (masterTab_ == MasterTab::GeForceNow) ? 2 : 3;
+        int cur = static_cast<int>(tab_) % subCount;
+        int next = (cur + (in.r1 ? 1 : subCount - 1)) % subCount;
+        tab_ = static_cast<Tab>(next);
         searching_ = false;
         dirty_ = true;
         if (tab_ == Tab::Consoles) ev.action = Action::ConsolesShown;
@@ -151,8 +170,24 @@ void AppUi::handleHome(const NavInput& in, UiEvent& ev, std::function<void()>& o
             openDetails(results_[static_cast<size_t>(resultFocus_)]);
         return;
     }
+    if (!searching_ && isActiveMasterDisconnectedLocked()) {
+        if (in.accept) {
+            ev.action = (masterTab_ == MasterTab::GeForceNow) ? Action::SignInGfn : Action::SignInXbox;
+        }
+        return;
+    }
     switch (tab_) {
         case Tab::Consoles: {
+            if (consoles_.empty() && !xboxConnectedForUiLocked()) {
+                if (in.accept) {
+                    accountCenterReturnScreen_ = Screen::Home;
+                    screen_ = Screen::AccountCenter;
+                    accountCenterFocus_ = 0;
+                    accountCenterScrollY_ = 0.0f;
+                    dirty_ = true;
+                }
+                break;
+            }
             int n = static_cast<int>(consoles_.size());
             // Search again: Cross with none listed, Triangle otherwise.
             if (consolesKnown_ && ((n == 0 && in.accept) || in.triangle)) {
@@ -176,7 +211,26 @@ void AppUi::handleHome(const NavInput& in, UiEvent& ev, std::function<void()>& o
             break;
         }
         case Tab::GamePass: {
-            if (rows_.empty()) break;
+            if (rows_.empty()) {
+                if (!accountStatus_.xboxConnected && !accountStatus_.gfnConnected && !loading_) {
+                    if (in.left || in.right) {
+                        emptyHomeFocus_ = settings_.loftEnabled ? (1 - emptyHomeFocus_) : 0;
+                        dirty_ = true;
+                    }
+                    if (in.accept) {
+                        if (emptyHomeFocus_ == 0 || !settings_.loftEnabled) {
+                            accountCenterReturnScreen_ = Screen::Home;
+                            screen_ = Screen::AccountCenter;
+                            accountCenterFocus_ = 0;
+                            accountCenterScrollY_ = 0.0f;
+                            dirty_ = true;
+                        } else {
+                            openLoftLocked("", outNudge);
+                        }
+                    }
+                }
+                break;
+            }
             int rows = static_cast<int>(rows_.size());
             const GameRow& curRow = rows_[static_cast<size_t>(focusRow_)];
             int& col = focusCol_[static_cast<size_t>(focusRow_)];
@@ -318,6 +372,44 @@ UiEvent AppUi::onMouseMove(float x, float y) {
         }
         return ev;
     }
+    if (oskMode_ != OskMode::None) {
+        auto hit = [&](const Rect& r) {
+            return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        };
+        for (int r = 0; r < kOskCharRows; ++r) {
+            for (int col = 0; col < kOskCharCols; ++col) {
+                if (hit(oskCharRect(r, col))) {
+                    if (oskKeyRow_ != r || oskKeyCol_ != col) {
+                        oskKeyRow_ = r;
+                        oskKeyCol_ = col;
+                        dirty_ = true;
+                    }
+                    return ev;
+                }
+            }
+        }
+        for (int col = 0; col < kOskActionCols; ++col) {
+            if (hit(oskActionRect(col))) {
+                if (oskKeyRow_ != kOskCharRows || oskKeyCol_ != col) {
+                    oskKeyRow_ = kOskCharRows;
+                    oskKeyCol_ = col;
+                    dirty_ = true;
+                }
+                return ev;
+            }
+        }
+        return ev;
+    }
+    if (screen_ == Screen::Onboarding) {
+        const float tY = std::clamp(y / static_cast<float>(kH - 1), 0.0f, 1.0f);
+        const float splitX = onboardingSplitTopX_ + (onboardingSplitBotX_ - onboardingSplitTopX_) * tY;
+        const int targetFocus = (x < splitX) ? 0 : 1;
+        if (targetFocus != onboardingFocus_) {
+            onboardingFocus_ = targetFocus;
+            dirty_ = true;
+        }
+        return ev;
+    }
     if (screen_ == Screen::Home && quitPrompt_) {
         constexpr int kButtonW = 300, kButtonH = 72, kPanelW = 2 * kButtonW + 24 + 112, kPanelH = 250;
         Rect panel{(kW - kPanelW) / 2, (kH - kPanelH) / 2 - 30, kPanelW, kPanelH};
@@ -407,7 +499,7 @@ UiEvent AppUi::onMouseMove(float x, float y) {
         const int groupGap = settingsGroupGap(settings_.uiScale);
         const int clipBottom = settingsClipBottom(settings_.uiScale);
         int curY = kSettingsListTop - static_cast<int>(std::lround(settingsScrollY_));
-        for (const auto& [i, groupStart] : visibleSettingsRows(caps_)) {
+        for (const auto& [i, groupStart] : visibleSettingsRows(caps_, xboxConnectedForUiLocked())) {
             if (groupStart) curY += groupGap;
             if (x >= kMargin && x < kMargin + kSettingsRowW && y >= curY && y < curY + rowH &&
                 y >= kSettingsClipTop && y < clipBottom) {
@@ -455,16 +547,21 @@ UiEvent AppUi::onMouseMove(float x, float y) {
             return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         };
         Rect play = playRect_.w > 0 ? playRect_ : Rect{kMargin, 620, 300, 76};
+        const bool isGfnDetail = (detail_.provider == provider::ProviderKind::GeForceNow);
+        const bool hasAchievements = !isGfnDetail && !detail_.xboxTitleId.empty();
+        const bool hasMultiStore = isGfnDetail && detail_.storeVariants.size() > 1;
+        const int favFocusIdx = (hasAchievements || hasMultiStore) ? 2 : 1;
+        const int setFocusIdx = favFocusIdx + 1;
         if (inRect(play) || inRect(claimRect_)) {
-            if (detailButtonFocus_ != 0) {
-                detailButtonFocus_ = 0;
-                dirty_ = true;
-            }
-        } else if (inRect(achRect_)) {
-            if (detailButtonFocus_ != 1) {
-                detailButtonFocus_ = 1;
-                dirty_ = true;
-            }
+            if (detailButtonFocus_ != 0) { detailButtonFocus_ = 0; dirty_ = true; }
+        } else if (hasMultiStore && inRect(detailStoreRect_)) {
+            if (detailButtonFocus_ != 1) { detailButtonFocus_ = 1; dirty_ = true; }
+        } else if (hasAchievements && inRect(achRect_)) {
+            if (detailButtonFocus_ != 1) { detailButtonFocus_ = 1; dirty_ = true; }
+        } else if (inRect(detailFavRect_)) {
+            if (detailButtonFocus_ != favFocusIdx) { detailButtonFocus_ = favFocusIdx; dirty_ = true; }
+        } else if (inRect(detailSettingsRect_)) {
+            if (detailButtonFocus_ != setFocusIdx) { detailButtonFocus_ = setFocusIdx; dirty_ = true; }
         }
     }
     return ev;
@@ -539,6 +636,16 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     }
     if (button == 3) {
         // Right click: Back
+        if (oskMode_ != OskMode::None) {
+            oskMode_ = OskMode::None;
+            dirty_ = true;
+            return ev;
+        }
+        if (screen_ == Screen::AccountCenter) {
+            screen_ = accountCenterReturnScreen_;
+            dirty_ = true;
+            return ev;
+        }
         if (reportOpen_) {
             reportOpen_ = false;
             dirty_ = true;
@@ -559,7 +666,17 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             dirty_ = true;
             return ev;
         }
-        if (screen_ == Screen::Home && quitPrompt_) {
+        if (screen_ == Screen::Onboarding) {
+        const float tY = std::clamp(y / static_cast<float>(kH - 1), 0.0f, 1.0f);
+        const float splitX = onboardingSplitTopX_ + (onboardingSplitBotX_ - onboardingSplitTopX_) * tY;
+        const int targetFocus = (x < splitX) ? 0 : 1;
+        if (targetFocus != onboardingFocus_) {
+            onboardingFocus_ = targetFocus;
+            dirty_ = true;
+        }
+        return ev;
+    }
+    if (screen_ == Screen::Home && quitPrompt_) {
             quitPrompt_ = false;
             dirty_ = true;
             return ev;
@@ -623,6 +740,35 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     }
     if (button != 1) return ev;
 
+    if (oskMode_ != OskMode::None) {
+        auto hit = [&](const Rect& r) {
+            return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        };
+        for (int r = 0; r < kOskCharRows; ++r) {
+            for (int col = 0; col < kOskCharCols; ++col) {
+                if (hit(oskCharRect(r, col))) {
+                    oskKeyRow_ = r;
+                    oskKeyCol_ = col;
+                    NavInput sim;
+                    sim.accept = true;
+                    handleOskModal(sim, ev);
+                    return ev;
+                }
+            }
+        }
+        for (int col = 0; col < kOskActionCols; ++col) {
+            if (hit(oskActionRect(col))) {
+                oskKeyRow_ = kOskCharRows;
+                oskKeyCol_ = col;
+                NavInput sim;
+                sim.accept = true;
+                handleOskModal(sim, ev);
+                return ev;
+            }
+        }
+        return ev;
+    }
+
     // Check bottom-bar action hints across all screens
     if (y >= kH - 90) {
         for (const auto& [hintIcon, r] : hintRects_) {
@@ -645,25 +791,90 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
         }
     }
 
-    if (screen_ == Screen::SignIn && !code_.empty()) {
-        constexpr int left = 180;
-        int panelW = std::max(400, static_cast<int>(code_.size()) * 82 + 64);
-        if (x >= left && x < left + panelW && y >= 600 && y < 830) {
-            ev.action = Action::CopyClipboard;
-            ev.clipboardText = code_;
+    if (screen_ == Screen::Onboarding) {
+        const float tY = std::clamp(y / static_cast<float>(kH - 1), 0.0f, 1.0f);
+        const float splitX = onboardingSplitTopX_ + (onboardingSplitBotX_ - onboardingSplitTopX_) * tY;
+        const int picked = (x < splitX) ? 0 : 1;
+        onboardingFocus_ = picked;
+        ev.action = (picked == 0) ? Action::SignInXbox : Action::SignInGfn;
+        dirty_ = true;
+        return ev;
+    }
+
+    if (screen_ == Screen::AccountCenter) {
+        if (accountCenterBackBtn_.w > 0 &&
+            x >= accountCenterBackBtn_.x && x < accountCenterBackBtn_.x + accountCenterBackBtn_.w &&
+            y >= accountCenterBackBtn_.y && y < accountCenterBackBtn_.y + accountCenterBackBtn_.h) {
+            screen_ = accountCenterReturnScreen_;
+            dirty_ = true;
             return ev;
         }
-        if (platform::hasTouchscreen()) {
-            Rect btnBox{1180, 480, 560, 124};
-            if (x >= btnBox.x && x < btnBox.x + btnBox.w && y >= btnBox.y && y < btnBox.y + btnBox.h) {
-                ev.action = Action::OpenUrl;
+        const auto vis = visibleAccountCenterRowsLocked();
+        for (const auto& [rowId, r] : accountCenterRects_) {
+            if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                for (size_t idx = 0; idx < vis.size(); ++idx) {
+                    if (vis[idx] == rowId) {
+                        accountCenterFocus_ = static_cast<int>(idx);
+                        break;
+                    }
+                }
+                NavInput sim;
+                sim.accept = true;
+                handleAccountCenter(sim, ev);
+                return ev;
+            }
+        }
+        return ev;
+    }
+
+    if (screen_ == Screen::Home && !searching_ &&
+        ((tab_ == Tab::GamePass && rows_.empty() && !accountStatus_.xboxConnected && !accountStatus_.gfnConnected && !loading_) ||
+         (tab_ == Tab::Consoles && consoles_.empty() && !xboxConnectedForUiLocked()))) {
+        if (x >= emptyHomeCenterBtn_.x && x < emptyHomeCenterBtn_.x + emptyHomeCenterBtn_.w &&
+            y >= emptyHomeCenterBtn_.y && y < emptyHomeCenterBtn_.y + emptyHomeCenterBtn_.h) {
+            accountCenterReturnScreen_ = Screen::Home;
+            screen_ = Screen::AccountCenter;
+            accountCenterFocus_ = 0;
+            accountCenterScrollY_ = 0.0f;
+            dirty_ = true;
+            return ev;
+        }
+        if (settings_.loftEnabled && tab_ == Tab::GamePass &&
+            x >= emptyHomeLoftBtn_.x && x < emptyHomeLoftBtn_.x + emptyHomeLoftBtn_.w &&
+            y >= emptyHomeLoftBtn_.y && y < emptyHomeLoftBtn_.y + emptyHomeLoftBtn_.h) {
+            std::function<void()> nudge;
+            openLoftLocked("", nudge);
+            lock.unlock();
+            if (nudge) nudge();
+            return ev;
+        }
+    }
+
+    if (screen_ == Screen::SignIn) {
+        const bool isGfn = (signInProvider_ == provider::ProviderKind::GeForceNow);
+        if ((caps_.openUrl || platform::hasTouchscreen()) &&
+            signInBrowserBtn_.w > 0 && signInBrowserBtn_.h > 0 &&
+            x >= signInBrowserBtn_.x && x < signInBrowserBtn_.x + signInBrowserBtn_.w &&
+            y >= signInBrowserBtn_.y && y < signInBrowserBtn_.y + signInBrowserBtn_.h) {
+            ev.action = Action::OpenUrl;
+            if (isGfn) {
+                ev.url = codeUrl_;
+            } else {
                 ev.url = codeUrl_.empty() ? "https://www.microsoft.com/link" : codeUrl_;
                 if (!code_.empty() && ev.url.find("otc=") == std::string::npos) {
                     ev.url += (ev.url.find('?') == std::string::npos ? "?otc=" : "&otc=") + code_;
                 }
-                return ev;
             }
+            return ev;
         }
+        if (!code_.empty() && signInCodeRect_.w > 0 && signInCodeRect_.h > 0 &&
+            x >= signInCodeRect_.x && x < signInCodeRect_.x + signInCodeRect_.w &&
+            y >= signInCodeRect_.y && y < signInCodeRect_.y + signInCodeRect_.h) {
+            ev.action = Action::CopyClipboard;
+            ev.clipboardText = code_;
+            return ev;
+        }
+        return ev;
     }
 
     if (reportOpen_) {
@@ -691,6 +902,18 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             reportOpen_ = false;
             dirty_ = true;
             return ev;
+        }
+        return ev;
+    }
+
+    if (screen_ == Screen::Launching) {
+        if (canEnterQueueLoft() && launchingLoftRect_.w > 0 && launchingLoftRect_.h > 0 &&
+            x >= launchingLoftRect_.x && x < launchingLoftRect_.x + launchingLoftRect_.w &&
+            y >= launchingLoftRect_.y && y < launchingLoftRect_.y + launchingLoftRect_.h) {
+            std::function<void()> nudge;
+            enterQueueLoftLocked(nudge);
+            lock.unlock();
+            if (nudge) nudge();
         }
         return ev;
     }
@@ -741,6 +964,18 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     }
 
     if (countryPickerOpen_) {
+        return ev;
+    }
+
+    if (screen_ == Screen::Launching) {
+        if (canEnterQueueLoft() && launchingLoftRect_.w > 0 && launchingLoftRect_.h > 0 &&
+            x >= launchingLoftRect_.x && x < launchingLoftRect_.x + launchingLoftRect_.w &&
+            y >= launchingLoftRect_.y && y < launchingLoftRect_.y + launchingLoftRect_.h) {
+            std::function<void()> nudge;
+            enterQueueLoftLocked(nudge);
+            lock.unlock();
+            if (nudge) nudge();
+        }
         return ev;
     }
 
@@ -818,24 +1053,37 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             if (nudge) nudge();
             return ev;
         }
-        const char* labels[4] = {tr(Str::TabGamePass), tr(Str::YourGames), tr(Str::TabConsoles), "Loft"};
-        constexpr int kPx = 22, kPad = 26, kGap = 12;
-        const int tabCount = settings_.loftEnabled ? 4 : 3;
-        int widths[4], total = 0;
-        for (int i = 0; i < tabCount; ++i) {
-            widths[i] = fonts_.semibold.measure(labels[i], kPx) + 2 * kPad;
-            total += widths[i] + (i ? kGap : 0);
+        const auto hitR = [&](const Rect& r) {
+            return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        };
+        if (isActiveMasterDisconnectedLocked() && hitR(masterConnectBtn_)) {
+            ev.action = (masterTab_ == MasterTab::GeForceNow) ? Action::SignInGfn : Action::SignInXbox;
+            return ev;
         }
-        int tabX = (kW - total) / 2;
-        for (int i = 0; i < tabCount; ++i) {
-            if (x >= tabX - 8 && x < tabX + widths[i] + 8) {
-                if (i == 3) {
+        const int masterCount = settings_.loftEnabled ? 3 : 2;
+        for (int i = 0; i < masterCount; ++i) {
+            if (hitR(masterTabRects_[i])) {
+                if (i == 2) {
                     std::function<void()> nudge;
                     openLoftLocked("", nudge);
                     lock.unlock();
                     if (nudge) nudge();
                     return ev;
                 }
+                masterTab_ = static_cast<MasterTab>(i);
+                masterTabUserPicked_ = true;
+                if (masterTab_ == MasterTab::GeForceNow && tab_ == Tab::Consoles) tab_ = Tab::GamePass;
+                searching_ = false;
+                searchOnKeys_ = false;
+                query_.clear();
+                rebuild(false);
+                dirty_ = true;
+                return ev;
+            }
+        }
+        const int subCount = (masterTab_ == MasterTab::GeForceNow) ? 2 : 3;
+        for (int i = 0; i < subCount; ++i) {
+            if (hitR(subTabRects_[i])) {
                 tab_ = static_cast<Tab>(i);
                 searching_ = false;
                 searchOnKeys_ = false;
@@ -844,7 +1092,6 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                 if (tab_ == Tab::Consoles) ev.action = Action::ConsolesShown;
                 return ev;
             }
-            tabX += widths[i] + kGap;
         }
     }
 
@@ -866,8 +1113,8 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             if (openRow >= 0) {
                 const int gap = kChipGap, fh = 48;
                 const int fy0 = kKeysY + (kKeyRows + 1) * (kKeyH + kKeyGap) + 8;
-                constexpr int kCols = 3;
-                const int chipW = (kKeysW - gap * (kCols - 1)) / kCols;
+                const int cols = std::max(3, static_cast<int>(filterRow(openRow).size()));
+                const int chipW = (kKeysW - gap * (cols - 1)) / cols;
                 int openChipX = kMargin + openCol * (chipW + gap);
                 int openChipY = fy0 + openRow * (fh + 8);
                 auto options = filterOptions(f);
@@ -929,11 +1176,11 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
         // Filter chips
         const int gap = kChipGap, fh = 48;
         const int fy0 = kKeysY + (kKeyRows + 1) * (kKeyH + kKeyGap) + 8;
-        constexpr int kCols = 3;
-        const int chipW = (kKeysW - gap * (kCols - 1)) / kCols;
         for (int row = 0; row < 3; ++row) {
             auto chips = filterRow(row);
             if (chips.empty()) continue;
+            const int cols = std::max(3, static_cast<int>(chips.size()));
+            const int chipW = (kKeysW - gap * (cols - 1)) / cols;
             int fy = fy0 + row * (fh + 8);
             for (size_t k = 0; k < chips.size(); ++k) {
                 Rect chip{kMargin + static_cast<int>(k) * (chipW + gap), fy, chipW, fh};
@@ -1115,6 +1362,11 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                 return ev;
             }
         } else if (effectivePlayable) {
+            const bool isGfnDetail = (detail_.provider == provider::ProviderKind::GeForceNow);
+            const bool hasAchievements = !isGfnDetail && !detail_.xboxTitleId.empty();
+            const bool hasMultiStore = isGfnDetail && detail_.storeVariants.size() > 1;
+            const int favFocusIdx = (hasAchievements || hasMultiStore) ? 2 : 1;
+            const int setFocusIdx = favFocusIdx + 1;
             Rect play = playRect_.w > 0 ? playRect_ : Rect{kMargin, 620, 300, 76};
             if (inRect(play)) {
                 detailButtonFocus_ = 0;
@@ -1122,9 +1374,25 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                 ev.game = detail_;
                 return ev;
             }
-            if (inRect(achRect_) && !detail_.xboxTitleId.empty()) {
+            if (hasMultiStore && inRect(detailStoreRect_)) {
+                detailButtonFocus_ = 1;
+                cycleDetailStoreVariantLocked(1);
+                return ev;
+            }
+            if (hasAchievements && inRect(achRect_)) {
                 detailButtonFocus_ = 1;
                 openAchievements();
+                return ev;
+            }
+            if (inRect(detailFavRect_)) {
+                detailButtonFocus_ = favFocusIdx;
+                toggleFavorite(detail_, ev);
+                return ev;
+            }
+            if (inRect(detailSettingsRect_)) {
+                detailButtonFocus_ = setFocusIdx;
+                openGameSettings();
+                dirty_ = true;
                 return ev;
             }
         }
@@ -1196,7 +1464,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             int visible = std::min(n, kSettingsDropdownVisible);
             Rect panel{kMargin + kSettingsRowW - kListW, 184, kListW, visible * kItemH + 16};
             int curY = kSettingsListTop - static_cast<int>(std::lround(settingsScrollY_));
-            for (const auto& [i, groupStart] : visibleSettingsRows(caps_)) {
+            for (const auto& [i, groupStart] : visibleSettingsRows(caps_, xboxConnectedForUiLocked())) {
                 if (groupStart) curY += groupGap;
                 if (i == settingsRow_) {
                     panel.y = curY + rowH + 8;
@@ -1232,7 +1500,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             }
         }
         int curY = kSettingsListTop - static_cast<int>(std::lround(settingsScrollY_));
-        for (const auto& [i, groupStart] : visibleSettingsRows(caps_)) {
+        for (const auto& [i, groupStart] : visibleSettingsRows(caps_, xboxConnectedForUiLocked())) {
             if (groupStart) curY += groupGap;
             if (x >= kMargin && x < kMargin + kSettingsRowW && y >= curY && y < curY + rowH &&
                 y >= kSettingsClipTop && y < clipBottom) {
@@ -1286,6 +1554,13 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     if (n > 0) applySetting(10, (settingSelected(10) + 1) % n);
                     ev.action = Action::SettingsChanged;
                     ev.settings = settings_;
+                    dirty_ = true;
+                    return ev;
+                } else if (i == kAccountCenterSetting) {
+                    accountCenterReturnScreen_ = Screen::Settings;
+                    screen_ = Screen::AccountCenter;
+                    accountCenterFocus_ = 0;
+                    accountCenterScrollY_ = 0.0f;
                     dirty_ = true;
                     return ev;
                 } else if (i == 23) {
@@ -1410,8 +1685,12 @@ UiEvent AppUi::onMouseWheel(float dx, float dy) {
         achScroll_ = std::max(0, achScroll_ - static_cast<int>(dy * 3));
         dirty_ = true;
     } else if (screen_ == Screen::Settings && !dropdownOpen_ && tester_ == Tester::None && !pickerOpen_ && !trophyDisclaimerOpen_) {
-        float maxScroll = settingsMaxScroll(caps_, settings_.uiScale);
+        float maxScroll = settingsMaxScroll(caps_, settings_.uiScale, xboxConnectedForUiLocked());
         settingsScrollY_ = std::clamp(settingsScrollY_ - dy * 120.0f, 0.0f, maxScroll);
+        dirty_ = true;
+    } else if (screen_ == Screen::AccountCenter && oskMode_ == OskMode::None) {
+        float maxScroll = accountCenterMaxScrollLocked();
+        accountCenterScrollY_ = std::clamp(accountCenterScrollY_ - dy * 120.0f, 0.0f, maxScroll);
         dirty_ = true;
     }
     return ev;
@@ -1531,8 +1810,12 @@ UiEvent AppUi::onTouch(const app::shell::TouchEvent& ev) {
             } else if (screen_ == Screen::Details && achievementsOpen_) {
                 achScroll_ = std::max(0, achScroll_ - static_cast<int>(dy));
                 dirty_ = true;
+            } else if (screen_ == Screen::AccountCenter && oskMode_ == OskMode::None) {
+                float maxScroll = accountCenterMaxScrollLocked();
+                accountCenterScrollY_ = std::clamp(accountCenterScrollY_ - dy, 0.0f, maxScroll);
+                dirty_ = true;
             } else if (screen_ == Screen::Settings && !dropdownOpen_ && tester_ == Tester::None && !pickerOpen_ && !trophyDisclaimerOpen_) {
-                float maxScroll = settingsMaxScroll(caps_, settings_.uiScale);
+                float maxScroll = settingsMaxScroll(caps_, settings_.uiScale, xboxConnectedForUiLocked());
                 settingsScrollY_ = std::clamp(settingsScrollY_ - dy, 0.0f, maxScroll);
                 dirty_ = true;
 
@@ -1541,7 +1824,7 @@ UiEvent AppUi::onTouch(const app::shell::TouchEvent& ev) {
                 const int gap = settingsGap(settings_.uiScale);
                 const int groupGap = settingsGroupGap(settings_.uiScale);
                 int curY = kSettingsListTop - static_cast<int>(std::lround(settingsScrollY_));
-                auto rows = visibleSettingsRows(caps_);
+                auto rows = visibleSettingsRows(caps_, xboxConnectedForUiLocked());
                 for (const auto& [i, groupStart] : rows) {
                     if (groupStart) curY += groupGap;
                     if (ev.y >= curY && ev.y < curY + rowH) {
@@ -1594,8 +1877,12 @@ UiEvent AppUi::onTouch(const app::shell::TouchEvent& ev) {
                         animating_ = true;
                         dirty_ = true;
                     }
+                } else if (screen_ == Screen::AccountCenter && oskMode_ == OskMode::None) {
+                    float maxScroll = accountCenterMaxScrollLocked();
+                    accountCenterScrollY_ = std::clamp(accountCenterScrollY_ - flingDelta, 0.0f, maxScroll);
+                    dirty_ = true;
                 } else if (screen_ == Screen::Settings && !dropdownOpen_ && tester_ == Tester::None && !pickerOpen_ && !trophyDisclaimerOpen_) {
-                    float maxScroll = settingsMaxScroll(caps_, settings_.uiScale);
+                    float maxScroll = settingsMaxScroll(caps_, settings_.uiScale, xboxConnectedForUiLocked());
                     settingsScrollY_ = std::clamp(settingsScrollY_ - flingDelta, 0.0f, maxScroll);
                     dirty_ = true;
                 }
@@ -1623,7 +1910,7 @@ UiEvent AppUi::onTouch(const app::shell::TouchEvent& ev) {
                 const int gap = settingsGap(settings_.uiScale);
                 const int groupGap = settingsGroupGap(settings_.uiScale);
                 const int clipBottom = settingsClipBottom(settings_.uiScale);
-                auto rows = visibleSettingsRows(caps_);
+                auto rows = visibleSettingsRows(caps_, xboxConnectedForUiLocked());
                 int curY = kSettingsListTop - static_cast<int>(std::lround(settingsScrollY_));
                 int focusedY = -1;
                 int firstVisibleRow = -1;
@@ -1774,6 +2061,10 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
         if (in.accept || in.back) countryPickerOpen_ = false, dirty_ = true;
         return ev;
     }
+    if (oskMode_ != OskMode::None) {
+        handleOskModal(in, ev);
+        return ev;
+    }
     switch (screen_) {
         case Screen::Home:
             if (quitPrompt_) {  // two buttons, Close / Cancel: left / right picks, Cross presses, Circle cancels
@@ -1794,7 +2085,34 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
             }
             handleHome(in, ev, outNudge);
             break;
+        case Screen::Onboarding:
+            handleOnboarding(in, ev);
+            break;
+        case Screen::AccountCenter:
+            if (oskMode_ != OskMode::None) {
+                handleOskModal(in, ev);
+                break;
+            }
+            handleAccountCenter(in, ev);
+            break;
         case Screen::SignIn:
+            if (oskMode_ != OskMode::None) {
+                handleOskModal(in, ev);
+                break;
+            }
+            if (signInProvider_ == provider::ProviderKind::GeForceNow) {
+                if (in.accept && caps_.openUrl && !codeUrl_.empty()) {
+                    ev.action = Action::OpenUrl;
+                    ev.url = codeUrl_;
+                } else if (in.back) {
+                    ev.action = Action::CancelSignIn;
+                    screen_ = (accountStatus_.xboxConnected || accountStatus_.gfnConnected)
+                                  ? Screen::AccountCenter
+                                  : Screen::Onboarding;
+                    dirty_ = true;
+                }
+                break;
+            }
             // Desktop or touchscreen Android: Cross/A opens the sign-in page in the browser.
             if (in.accept && (caps_.openUrl || platform::hasTouchscreen())) {
                 ev.action = Action::OpenUrl;
@@ -1802,6 +2120,12 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                 if (!code_.empty() && ev.url.find("otc=") == std::string::npos) {
                     ev.url += (ev.url.find('?') == std::string::npos ? "?otc=" : "&otc=") + code_;
                 }
+            } else if (in.back) {
+                ev.action = Action::CancelSignIn;
+                screen_ = (accountStatus_.xboxConnected || accountStatus_.gfnConnected)
+                              ? Screen::AccountCenter
+                              : Screen::Onboarding;
+                dirty_ = true;
             }
             break;
         case Screen::Settings:
@@ -1858,6 +2182,10 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
             if (tester_ == Tester::SignInCheck) {
                 if (in.back) {
                     tester_ = Tester::None;
+                    if (signInCheckFromAccountCenter_) {
+                        signInCheckFromAccountCenter_ = false;
+                        screen_ = Screen::AccountCenter;
+                    }
                     dirty_ = true;
                 } else if (in.accept) {
                     requestSignInCheck(ev, true);
@@ -1917,7 +2245,7 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                 dirty_ = true;
                 break;
             }
-            if (auto rows = visibleSettingsRows(caps_); !rows.empty()) {  // the rows on screen, in their order
+            if (auto rows = visibleSettingsRows(caps_, xboxConnectedForUiLocked()); !rows.empty()) {  // the rows on screen, in their order
                 const int n = static_cast<int>(rows.size());
                 int pos = posOf(rows, settingsRow_);
                 if (pos < 0) pos = 0;
@@ -1948,7 +2276,7 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                     unscaledY += rowH + gap;
                 }
                 if (focusedY >= 0) {
-                    float maxScroll = settingsMaxScroll(caps_, settings_.uiScale);
+                    float maxScroll = settingsMaxScroll(caps_, settings_.uiScale, xboxConnectedForUiLocked());
                     float rowScreenY = static_cast<float>(focusedY) - settingsScrollY_;
                     if (rowScreenY < static_cast<float>(kSettingsClipTop + 10)) {
                         settingsScrollY_ = std::clamp(static_cast<float>(focusedY - (kSettingsClipTop + 10)), 0.0f, maxScroll);
@@ -2056,6 +2384,12 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                     ev.settings = settings_;
                     dirty_ = true;
                 }
+            } else if (in.accept && settingsRow_ == kAccountCenterSetting) {
+                accountCenterReturnScreen_ = Screen::Settings;
+                screen_ = Screen::AccountCenter;
+                accountCenterFocus_ = 0;
+                accountCenterScrollY_ = 0.0f;
+                dirty_ = true;
             } else if (in.accept && settingsRow_ == 23) {
                 // Handled via hold
             } else if (in.accept) {
@@ -2106,22 +2440,33 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                 break;
             }
             {
-                bool isF2P = isFreeGameLocked(detail_);
-                bool effectivePlayable = isEffectivePlayableLocked(detail_);
-                bool hasAchievements = effectivePlayable && !detail_.xboxTitleId.empty();
-                if (!hasAchievements && detailButtonFocus_ == 1) {
-                    detailButtonFocus_ = 0;
-                }
-                if (in.right && hasAchievements && detailButtonFocus_ == 0) {
-                    detailButtonFocus_ = 1;
+                const bool isF2P = isFreeGameLocked(detail_);
+                const bool effectivePlayable = isEffectivePlayableLocked(detail_);
+                const bool isGfnDetail = (detail_.provider == provider::ProviderKind::GeForceNow);
+                const bool hasAchievements = effectivePlayable && !isGfnDetail && !detail_.xboxTitleId.empty();
+                const bool hasMultiStore = effectivePlayable && isGfnDetail && detail_.storeVariants.size() > 1;
+                const bool hasMiddle = hasAchievements || hasMultiStore;
+                const int favFocusIdx = hasMiddle ? 2 : 1;
+                const int setFocusIdx = favFocusIdx + 1;
+                const int maxFocus = effectivePlayable ? setFocusIdx : 0;
+                detailButtonFocus_ = std::clamp(detailButtonFocus_, 0, maxFocus);
+                if (in.right && detailButtonFocus_ < maxFocus) {
+                    ++detailButtonFocus_;
                     dirty_ = true;
-                } else if (in.left && detailButtonFocus_ == 1) {
-                    detailButtonFocus_ = 0;
+                } else if (in.left && detailButtonFocus_ > 0) {
+                    --detailButtonFocus_;
                     dirty_ = true;
                 }
                 if (in.accept) {
-                    if (detailButtonFocus_ == 1 && hasAchievements) {
+                    if (effectivePlayable && detailButtonFocus_ == 1 && hasMultiStore) {
+                        cycleDetailStoreVariantLocked(1);
+                    } else if (effectivePlayable && detailButtonFocus_ == 1 && hasAchievements) {
                         openAchievements();
+                    } else if (effectivePlayable && detailButtonFocus_ == favFocusIdx) {
+                        toggleFavorite(detail_, ev);
+                    } else if (effectivePlayable && detailButtonFocus_ == setFocusIdx) {
+                        openGameSettings();
+                        dirty_ = true;
                     } else if (!effectivePlayable && isF2P && !detail_.playable) {
                         ev.action = Action::ClaimFreeGame;
                         ev.game = detail_;
@@ -2235,6 +2580,345 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
         }
     }
     return ev;
+}
+
+bool AppUi::wantsModalTextInput() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return wantsOskTextInputLocked();
+}
+
+UiEvent AppUi::typeModalText(std::string_view utf8) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    UiEvent ev;
+    typeOskTextLocked(utf8, &ev);
+    return ev;
+}
+
+void AppUi::openOskDisplayName() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!gamertag_.empty()) return;
+    oskMode_ = OskMode::DisplayName;
+    oskBuffer_ = accountStatus_.psboxDisplayName;
+    if (oskBuffer_.empty()) oskBuffer_ = effectiveLoftDisplayNameLocked();
+    oskKeyRow_ = 1;
+    oskKeyCol_ = 0;
+    oskShift_ = false;
+    dirty_ = true;
+}
+
+bool AppUi::wantsOskTextInputLocked() const {
+    return oskMode_ != OskMode::None;
+}
+
+void AppUi::commitOskModalLocked(UiEvent* outEv) {
+    if (oskMode_ == OskMode::None) return;
+    std::string trimmed = oskBuffer_;
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
+    if (oskMode_ == OskMode::DisplayName) {
+        accountStatus_.psboxDisplayName = trimmed;
+        if (loft_ && loft_->isOpened()) loft_->map().wallet().gamertag = effectiveLoftDisplayNameLocked();
+        if (outEv) {
+            outEv->action = Action::SavePsboxDisplayName;
+            outEv->textInput = trimmed;
+        }
+    }
+    oskMode_ = OskMode::None;
+    dirty_ = true;
+}
+
+void AppUi::typeOskTextLocked(std::string_view utf8, UiEvent* outEv) {
+    if (oskMode_ == OskMode::None) return;
+    constexpr size_t maxLen = 64;
+    for (char ch : utf8) {
+        if (ch == '\b') {
+            while (!oskBuffer_.empty() && (static_cast<unsigned char>(oskBuffer_.back()) & 0xC0) == 0x80) {
+                oskBuffer_.pop_back();
+            }
+            if (!oskBuffer_.empty()) oskBuffer_.pop_back();
+        } else if (ch == '\n' || ch == '\r') {
+            commitOskModalLocked(outEv);
+            return;
+        } else if (static_cast<unsigned char>(ch) >= 0x20 && oskBuffer_.size() < maxLen) {
+            oskBuffer_ += ch;
+        }
+    }
+    dirty_ = true;
+}
+
+void AppUi::handleOnboarding(const NavInput& in, UiEvent& ev) {
+    if (in.left) {
+        if (onboardingFocus_ != 0) {
+            onboardingFocus_ = 0;
+            dirty_ = true;
+        }
+    } else if (in.right) {
+        if (onboardingFocus_ != 1) {
+            onboardingFocus_ = 1;
+            dirty_ = true;
+        }
+    } else if (in.accept) {
+        ev.action = (onboardingFocus_ == 0) ? Action::SignInXbox : Action::SignInGfn;
+    }
+}
+
+void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
+    const auto leftRows = accountCenterLeftRowsLocked();
+    const auto rightRows = accountCenterRightRowsLocked();
+    const auto rows = visibleAccountCenterRowsLocked();
+    const bool hasBottom = gamertag_.empty();
+    if (rows.empty()) {
+        if (in.back) {
+            screen_ = accountCenterReturnScreen_;
+            dirty_ = true;
+        }
+        return;
+    }
+    accountCenterFocus_ = std::clamp(accountCenterFocus_, 0, static_cast<int>(rows.size()) - 1);
+    const int rowId = rows[static_cast<size_t>(accountCenterFocus_)];
+
+    auto indexIn = [&](const std::vector<int>& v, int id) -> int {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i] == id) return static_cast<int>(i);
+        return -1;
+    };
+    auto setFocusRow = [&](int targetRowId) {
+        const int idx = indexIn(rows, targetRowId);
+        if (idx >= 0) {
+            accountCenterFocus_ = idx;
+            ensureAccountCenterFocusVisibleLocked();
+            dirty_ = true;
+        }
+    };
+
+    const int leftIdx = indexIn(leftRows, rowId);
+    const int rightIdx = indexIn(rightRows, rowId);
+    const bool onLeft = leftIdx >= 0;
+    const bool onRight = rightIdx >= 0;
+    const bool onBottom = (rowId == 7);
+
+    if (in.back || in.options) {
+        screen_ = accountCenterReturnScreen_;
+        dirty_ = true;
+        return;
+    }
+
+    if (in.down) {
+        if (onLeft) {
+            if (leftIdx + 1 < static_cast<int>(leftRows.size())) setFocusRow(leftRows[static_cast<size_t>(leftIdx + 1)]);
+            else if (hasBottom) setFocusRow(7);
+            else if (!leftRows.empty()) setFocusRow(leftRows.front());
+        } else if (onRight) {
+            if (rightIdx + 1 < static_cast<int>(rightRows.size())) setFocusRow(rightRows[static_cast<size_t>(rightIdx + 1)]);
+            else if (hasBottom) setFocusRow(7);
+            else if (!rightRows.empty()) setFocusRow(rightRows.front());
+        } else if (onBottom && !leftRows.empty()) {
+            setFocusRow(leftRows.front());
+        }
+        return;
+    }
+
+    if (in.up) {
+        if (onLeft) {
+            if (leftIdx > 0) setFocusRow(leftRows[static_cast<size_t>(leftIdx - 1)]);
+            else if (hasBottom) setFocusRow(7);
+            else if (!leftRows.empty()) setFocusRow(leftRows.back());
+        } else if (onRight) {
+            if (rightIdx > 0) setFocusRow(rightRows[static_cast<size_t>(rightIdx - 1)]);
+            else if (hasBottom) setFocusRow(7);
+            else if (!rightRows.empty()) setFocusRow(rightRows.back());
+        } else if (onBottom && !leftRows.empty()) {
+            setFocusRow(leftRows.back());
+        }
+        return;
+    }
+
+    auto switchColumn = [&]() {
+        if (onLeft && !rightRows.empty()) {
+            const int targetIdx = std::min(leftIdx, static_cast<int>(rightRows.size()) - 1);
+            setFocusRow(rightRows[static_cast<size_t>(targetIdx)]);
+        } else if (onRight && !leftRows.empty()) {
+            const int targetIdx = std::min(rightIdx, static_cast<int>(leftRows.size()) - 1);
+            setFocusRow(leftRows[static_cast<size_t>(targetIdx)]);
+        }
+    };
+
+    if (in.l1 || in.r1) {
+        if (onLeft && (in.r1 || compact43_)) {
+            switchColumn();
+        } else if (onRight && (in.l1 || compact43_)) {
+            switchColumn();
+        } else if (onLeft || onRight) {
+            switchColumn();
+        }
+        return;
+    }
+
+    auto cycleXboxSetting = [&](int settingRow, int delta) {
+        const auto opts = settingOptions(settingRow);
+        const int n = static_cast<int>(opts.size());
+        if (n <= 0) return;
+        const int next = (settingSelected(settingRow) + delta + n) % n;
+        applySetting(settingRow, next);
+        ev.action = (settingRow == 8 && settings_.loginCountry != settingsCountry_)
+                        ? Action::LoginCountry
+                        : Action::SettingsChanged;
+        ev.settings = settings_;
+        dirty_ = true;
+    };
+
+    const bool isCycleable = (rowId == 10 || rowId == 11 || rowId == 12 || rowId == 3 || rowId == 4);
+    if (isCycleable && (in.left || in.right || in.accept)) {
+        const int delta = in.left ? -1 : 1;
+        if (rowId == 10) { cycleXboxSetting(2, delta); return; }
+        if (rowId == 11) { cycleXboxSetting(8, delta); return; }
+        if (rowId == 12) { cycleXboxSetting(27, delta); return; }
+        if (rowId == 3) {
+            const int n = static_cast<int>(gfnZones_.size());
+            if (n <= 1 && gfnRegion_.empty()) return;
+            int idx = 0;
+            for (int i = 0; i < n; ++i) {
+                if (gfnRegion_ == gfnZones_[static_cast<size_t>(i)]) { idx = i; break; }
+            }
+            idx = (idx + delta + n) % n;
+            gfnRegion_ = gfnZones_[static_cast<size_t>(idx)];
+            ev.action = Action::SaveGfnSettings;
+            ev.gfnRegion = gfnRegion_;
+            ev.gfnPreferredStore = gfnPreferredStore_;
+            dirty_ = true;
+            return;
+        }
+        if (rowId == 4) {
+            const int n = static_cast<int>(std::size(kGfnStores));
+            int idx = 0;
+            for (int i = 0; i < n; ++i) {
+                if (gfnPreferredStore_ == kGfnStores[i]) { idx = i; break; }
+            }
+            idx = (idx + delta + n) % n;
+            gfnPreferredStore_ = kGfnStores[idx];
+            ev.action = Action::SaveGfnSettings;
+            ev.gfnRegion = gfnRegion_;
+            ev.gfnPreferredStore = gfnPreferredStore_;
+            dirty_ = true;
+            return;
+        }
+    }
+
+    // Non-cycleable rows: Left/Right jumps cleanly between Xbox and GFN columns
+    if (!isCycleable && ((onLeft && in.right) || (onRight && in.left))) {
+        switchColumn();
+        return;
+    }
+
+    if (!in.accept) return;
+    switch (rowId) {
+        case 0:
+            ev.action = Action::SignInXbox;
+            break;
+        case 13:
+            signInCheckFromAccountCenter_ = true;
+            screen_ = Screen::Settings;
+            openTester(Tester::SignInCheck);
+            requestSignInCheck(ev, false);
+            break;
+        case 1:
+            ev.action = Action::SignOutXbox;
+            break;
+        case 2:
+            ev.action = Action::SignInGfn;
+            break;
+        case 5:
+            ev.action = Action::RefreshGfnLibrary;
+            break;
+        case 6:
+            ev.action = Action::SignOutGfn;
+            break;
+        case 7:
+            oskMode_ = OskMode::DisplayName;
+            oskBuffer_ = accountStatus_.psboxDisplayName;
+            if (oskBuffer_.empty()) oskBuffer_ = effectiveLoftDisplayNameLocked();
+            oskKeyRow_ = 1;
+            oskKeyCol_ = 0;
+            oskShift_ = false;
+            dirty_ = true;
+            break;
+        default:
+            break;
+    }
+}
+
+void AppUi::handleOskModal(const NavInput& in, UiEvent& ev) {
+    if (oskMode_ == OskMode::None) return;
+    const int colsInRow = (oskKeyRow_ == kOskCharRows) ? kOskActionCols : kOskCharCols;
+    if (in.up) {
+        oskKeyRow_ = (oskKeyRow_ + kOskCharRows) % (kOskCharRows + 1);
+        const int maxCol = (oskKeyRow_ == kOskCharRows) ? kOskActionCols : kOskCharCols;
+        oskKeyCol_ = std::clamp(oskKeyCol_, 0, maxCol - 1);
+        dirty_ = true;
+        return;
+    }
+    if (in.down) {
+        oskKeyRow_ = (oskKeyRow_ + 1) % (kOskCharRows + 1);
+        const int maxCol = (oskKeyRow_ == kOskCharRows) ? kOskActionCols : kOskCharCols;
+        oskKeyCol_ = std::clamp(oskKeyCol_, 0, maxCol - 1);
+        dirty_ = true;
+        return;
+    }
+    if (in.left) {
+        oskKeyCol_ = (oskKeyCol_ + colsInRow - 1) % colsInRow;
+        dirty_ = true;
+        return;
+    }
+    if (in.right) {
+        oskKeyCol_ = (oskKeyCol_ + 1) % colsInRow;
+        dirty_ = true;
+        return;
+    }
+    if (in.square) {
+        typeOskTextLocked("\b");
+        return;
+    }
+    if (in.triangle) {
+        oskShift_ = !oskShift_;
+        dirty_ = true;
+        return;
+    }
+    if (in.back) {
+        oskMode_ = OskMode::None;
+        dirty_ = true;
+        return;
+    }
+    if (!in.accept) return;
+
+    if (oskKeyRow_ < kOskCharRows) {
+        typeOskTextLocked(oskCharAt(oskKeyRow_, oskKeyCol_, oskShift_));
+        return;
+    }
+    switch (oskKeyCol_) {
+        case 0:  // Space
+            if (oskMode_ != OskMode::DisplayName || !oskBuffer_.empty()) typeOskTextLocked(" ");
+            break;
+        case 1:  // Delete
+            typeOskTextLocked("\b");
+            break;
+        case 2:  // Clear
+            oskBuffer_.clear();
+            dirty_ = true;
+            break;
+        case 3:  // Save
+            commitOskModalLocked(&ev);
+            break;
+        case 4:  // Cancel
+            oskMode_ = OskMode::None;
+            dirty_ = true;
+            break;
+        case 5:  // Shift (ABC / abc)
+            oskShift_ = !oskShift_;
+            dirty_ = true;
+            break;
+        default:
+            break;
+    }
 }
 
 // --- Rendering -----------------------------------------------------------------

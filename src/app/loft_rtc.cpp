@@ -19,6 +19,7 @@
 #include "input/kbm.h"
 #include "input/keyboard_nav.h"
 #include "loft/loft_screen.h"
+#include "loft/minigames/kart/kart_room.h"
 #include "media/audio_out.h"
 #include "media/decoder.h"
 #include "media/loft_music.h"
@@ -40,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -903,7 +905,7 @@ void Room::exchangeState(uint64_t now) {
         }
     }
     const bool sync = now >= nextRoomSync_;
-    if (sync) nextRoomSync_ = now + 150;
+    if (sync) nextRoomSync_ = now + (loft->needsFastRoomSync() ? 50 : 150);
     const auto preview = loft->takeMatchPreview();
     auto exchange = [&](Link& link, int role) {
         RoomInbox inbox;
@@ -1347,6 +1349,307 @@ bool Room::drawGuest(const ui::Fonts& fonts) {
 
 } // namespace
 
+struct KartOnlineP2pSession {
+    struct HostLink {
+        std::string xuid;
+        int seat = -1;
+        std::shared_ptr<stream::LoftPeer> peer;
+        bool offerSent = false;
+        bool answerApplied = false;
+    };
+    std::mutex mutex;
+    bool active = false;
+    bool isHost = false;
+    int mySeat = 0;
+    std::string matchId;
+    uint64_t gen = 0;
+    uint64_t lastTickMs = 0;
+    uint64_t lastSyncMs = 0;
+    uint64_t lastSignalMs = 0;
+    int64_t hostRev = 0;
+    loft::kart::KartEngine hostEngine;
+    std::array<loft::kart::KartInput, loft::kart::kMaxRacers> hostInputs{};
+    std::vector<HostLink> hostLinks;
+    std::shared_ptr<stream::LoftPeer> guestPeer;
+    bool offerApplied = false;
+    bool answerSent = false;
+    bool signalInFlight = false;
+    std::string pendingSnapshotJson;
+    bool hasPendingSnapshot = false;
+    std::array<std::optional<loft::kart::KartInput>, loft::kart::kMaxRacers> rxInputs{};
+    loft::kart::KartInput localGuestInput{};
+
+    void stop() {
+        std::lock_guard<std::mutex> lock(mutex);
+        active = false;
+        ++gen;
+        hostLinks.clear();
+        guestPeer.reset();
+        pendingSnapshotJson.clear();
+        hasPendingSnapshot = false;
+        signalInFlight = false;
+        offerApplied = false;
+        answerSent = false;
+        rxInputs.fill(std::nullopt);
+        hostInputs.fill(loft::kart::KartInput{});
+    }
+};
+
+KartOnlineP2pSession g_kartP2p;
+
+void sendKartSignalAsync(loft::LoftScreen* loft, json::Value payload, std::function<void(json::Value)> onReply) {
+    if (!loft || (!loft->kartSettlementWriter && !loft->onlineWriter)) return;
+    auto writer = loft->kartSettlementWriter ? loft->kartSettlementWriter : loft->onlineWriter;
+    auto req = json::Value::object();
+    req.set("kartOnline", std::move(payload));
+    try {
+        std::thread([writer = std::move(writer), req = std::move(req), cb = std::move(onReply)]() mutable {
+            json::Value reply;
+            try { reply = writer(std::move(req)); } catch (...) {}
+            if (cb) cb(std::move(reply));
+        }).detach();
+    } catch (...) {}
+}
+
+void bindAndTickKartOnlineP2p(loft::LoftScreen* loft, uint64_t nowMs) {
+    if (!loft) {
+        if (g_kartP2p.active) g_kartP2p.stop();
+        return;
+    }
+    if (!loft->kartOnlineP2pStart) {
+        loft->kartOnlineP2pStart = [loft](const std::string& matchId, bool isHost, int mySeat,
+                                          const std::vector<std::pair<std::string, std::string>>& racers,
+                                          const loft::kart::KartRaceConfig& cfg) {
+            g_kartP2p.stop();
+            std::lock_guard<std::mutex> lock(g_kartP2p.mutex);
+            g_kartP2p.active = true;
+            g_kartP2p.isHost = isHost;
+            g_kartP2p.mySeat = mySeat;
+            g_kartP2p.matchId = matchId;
+            g_kartP2p.lastTickMs = platform::nowMs();
+            g_kartP2p.lastSyncMs = 0;
+            g_kartP2p.lastSignalMs = 0;
+            g_kartP2p.hostRev = 0;
+            const uint64_t gen = g_kartP2p.gen;
+            if (isHost) {
+                g_kartP2p.hostEngine.startNewRace(cfg);
+                for (size_t i = 0; i < racers.size() && i < static_cast<size_t>(loft::kart::kMaxRacers); ++i) {
+                    const int seat = static_cast<int>(i);
+                    if (seat == mySeat) continue;
+                    KartOnlineP2pSession::HostLink link;
+                    link.xuid = racers[i].first;
+                    link.seat = seat;
+                    stream::LoftPeerCallbacks cbs;
+                    cbs.input = [gen, seat](const uint8_t* data, size_t size) {
+                        if (!data || !size || size > 1024) return;
+                        auto parsed = json::parse(std::string_view(reinterpret_cast<const char*>(data), size));
+                        if (!parsed || !parsed->isObject()) return;
+                        loft::kart::KartInput in;
+                        in.steer = std::clamp(static_cast<float>((*parsed)["st"].asInt(0)) * 0.01f, -1.0f, 1.0f);
+                        const int fl = static_cast<int>((*parsed)["fl"].asInt(0));
+                        in.accelerate = (fl & 1) != 0;
+                        in.brakeOrReverse = (fl & 2) != 0;
+                        in.drift = (fl & 4) != 0;
+                        in.useItem = (fl & 8) != 0;
+                        std::lock_guard<std::mutex> lk(g_kartP2p.mutex);
+                        if (g_kartP2p.active && g_kartP2p.gen == gen && seat >= 0 && seat < loft::kart::kMaxRacers) {
+                            g_kartP2p.rxInputs[static_cast<size_t>(seat)] = in;
+                        }
+                    };
+                    link.peer = std::make_shared<stream::LoftPeer>(true, std::move(cbs));
+                    link.peer->startOffer();
+                    g_kartP2p.hostLinks.push_back(std::move(link));
+                }
+            } else {
+                stream::LoftPeerCallbacks cbs;
+                cbs.input = [gen](const uint8_t* data, size_t size) {
+                    if (!data || !size || size > 32768) return;
+                    std::lock_guard<std::mutex> lk(g_kartP2p.mutex);
+                    if (g_kartP2p.active && g_kartP2p.gen == gen) {
+                        g_kartP2p.pendingSnapshotJson.assign(reinterpret_cast<const char*>(data), size);
+                        g_kartP2p.hasPendingSnapshot = true;
+                    }
+                };
+                g_kartP2p.guestPeer = std::make_shared<stream::LoftPeer>(false, std::move(cbs));
+            }
+            (void)loft;
+        };
+        loft->kartOnlineP2pInput = [](const loft::kart::KartInput& in) {
+            std::lock_guard<std::mutex> lock(g_kartP2p.mutex);
+            if (!g_kartP2p.active) return;
+            if (g_kartP2p.isHost) {
+                if (g_kartP2p.mySeat >= 0 && g_kartP2p.mySeat < loft::kart::kMaxRacers) {
+                    g_kartP2p.hostInputs[static_cast<size_t>(g_kartP2p.mySeat)] = in;
+                }
+            } else {
+                g_kartP2p.localGuestInput = in;
+            }
+        };
+        loft->kartOnlineP2pStop = []() {
+            g_kartP2p.stop();
+        };
+    }
+
+    if (!g_kartP2p.active) return;
+    if (loft->mode() != loft::LoftScreen::Mode::KartGame) {
+        g_kartP2p.stop();
+        return;
+    }
+
+    std::string snapToApply;
+    int seatForSnap = 0;
+    std::string matchId;
+    uint64_t gen = 0;
+    bool isHost = false;
+    bool needSignalPoll = false;
+    std::vector<std::pair<std::string, std::string>> offersToSend;
+    std::string answerToSend;
+    std::vector<std::shared_ptr<stream::LoftPeer>> sendTargets;
+    std::string broadcastJson;
+    std::shared_ptr<stream::LoftPeer> guestSendPeer;
+    std::string guestInputJson;
+
+    {
+        std::lock_guard<std::mutex> lock(g_kartP2p.mutex);
+        if (!g_kartP2p.active) return;
+        isHost = g_kartP2p.isHost;
+        matchId = g_kartP2p.matchId;
+        gen = g_kartP2p.gen;
+        seatForSnap = g_kartP2p.mySeat;
+
+        if (isHost) {
+            const float dt = g_kartP2p.lastTickMs > 0
+                                 ? std::min(0.05f, static_cast<float>(nowMs - g_kartP2p.lastTickMs) * 0.001f)
+                                 : 0.016f;
+            g_kartP2p.lastTickMs = nowMs;
+            for (int s = 0; s < loft::kart::kMaxRacers; ++s) {
+                if (g_kartP2p.rxInputs[static_cast<size_t>(s)]) {
+                    g_kartP2p.hostInputs[static_cast<size_t>(s)] = *g_kartP2p.rxInputs[static_cast<size_t>(s)];
+                    g_kartP2p.rxInputs[static_cast<size_t>(s)].reset();
+                }
+            }
+            if (!g_kartP2p.hostEngine.isFinished()) {
+                g_kartP2p.hostEngine.step(dt, g_kartP2p.hostInputs);
+            }
+            if (nowMs - g_kartP2p.lastSyncMs >= 50) {
+                g_kartP2p.lastSyncMs = nowMs;
+                broadcastJson = loft::kart::KartRoom::project(g_kartP2p.hostEngine, ++g_kartP2p.hostRev, -1).dump();
+                snapToApply = broadcastJson;
+                for (auto& lk : g_kartP2p.hostLinks) {
+                    if (lk.peer && lk.peer->connected()) sendTargets.push_back(lk.peer);
+                }
+            }
+            for (auto& lk : g_kartP2p.hostLinks) {
+                if (!lk.offerSent && lk.peer) {
+                    const auto sdp = lk.peer->localDescription();
+                    if (!sdp.empty()) {
+                        lk.offerSent = true;
+                        offersToSend.emplace_back(lk.xuid, sdp);
+                    }
+                }
+                if (!lk.answerApplied) needSignalPoll = true;
+            }
+        } else {
+            if (g_kartP2p.hasPendingSnapshot) {
+                snapToApply = std::move(g_kartP2p.pendingSnapshotJson);
+                g_kartP2p.hasPendingSnapshot = false;
+            }
+            if (g_kartP2p.guestPeer && g_kartP2p.offerApplied && !g_kartP2p.answerSent) {
+                const auto sdp = g_kartP2p.guestPeer->localDescription();
+                if (!sdp.empty()) {
+                    g_kartP2p.answerSent = true;
+                    answerToSend = sdp;
+                }
+            }
+            if (!g_kartP2p.offerApplied) needSignalPoll = true;
+            if (g_kartP2p.guestPeer && g_kartP2p.guestPeer->connected() && nowMs - g_kartP2p.lastSyncMs >= 50) {
+                g_kartP2p.lastSyncMs = nowMs;
+                auto inObj = json::Value::object();
+                const auto& in = g_kartP2p.localGuestInput;
+                inObj.set("st", static_cast<int>(std::lround(std::clamp(in.steer, -1.0f, 1.0f) * 100.0f)));
+                const int fl = (in.accelerate ? 1 : 0) | (in.brakeOrReverse ? 2 : 0) |
+                               (in.drift ? 4 : 0) | (in.useItem ? 8 : 0);
+                inObj.set("fl", fl);
+                guestInputJson = inObj.dump();
+                guestSendPeer = g_kartP2p.guestPeer;
+            }
+        }
+
+        if (needSignalPoll && !g_kartP2p.signalInFlight && nowMs - g_kartP2p.lastSignalMs >= 500) {
+            g_kartP2p.lastSignalMs = nowMs;
+            g_kartP2p.signalInFlight = true;
+        } else {
+            needSignalPoll = false;
+        }
+    }
+
+    // Out-of-lock network sends & UI snapshot apply
+    for (const auto& [toXuid, sdp] : offersToSend) {
+        auto req = json::Value::object();
+        req.set("op", "rtc_offer");
+        req.set("matchId", matchId);
+        req.set("toXuid", toXuid);
+        req.set("sdp", sdp);
+        sendKartSignalAsync(loft, std::move(req), nullptr);
+    }
+    if (!answerToSend.empty()) {
+        auto req = json::Value::object();
+        req.set("op", "rtc_answer");
+        req.set("matchId", matchId);
+        req.set("sdp", answerToSend);
+        sendKartSignalAsync(loft, std::move(req), nullptr);
+    }
+    if (needSignalPoll) {
+        auto req = json::Value::object();
+        req.set("op", "rtc_poll");
+        req.set("matchId", matchId);
+        sendKartSignalAsync(loft, std::move(req), [gen](json::Value reply) {
+            std::lock_guard<std::mutex> lk(g_kartP2p.mutex);
+            if (!g_kartP2p.active || g_kartP2p.gen != gen) return;
+            g_kartP2p.signalInFlight = false;
+            if (g_kartP2p.isHost) {
+                if (reply["rtcAnswers"].isObject()) {
+                    for (auto& link : g_kartP2p.hostLinks) {
+                        if (link.answerApplied || !link.peer) continue;
+                        const auto& ans = reply["rtcAnswers"][link.xuid];
+                        if (ans.isObject() && ans["sdp"].isString()) {
+                            try {
+                                link.peer->acceptAnswer(ans["sdp"].str());
+                                link.answerApplied = true;
+                            } catch (...) {}
+                        }
+                    }
+                }
+            } else if (!g_kartP2p.offerApplied && g_kartP2p.guestPeer) {
+                const auto& off = reply["rtcOffer"];
+                if (off.isObject() && off["sdp"].isString()) {
+                    try {
+                        g_kartP2p.guestPeer->acceptOffer(off["sdp"].str());
+                        g_kartP2p.offerApplied = true;
+                    } catch (...) {}
+                }
+            }
+        });
+    }
+    if (!broadcastJson.empty()) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(broadcastJson.data());
+        for (const auto& peer : sendTargets) {
+            try { peer->sendInput(bytes, broadcastJson.size()); } catch (...) {}
+        }
+    }
+    if (guestSendPeer && !guestInputJson.empty()) {
+        try {
+            guestSendPeer->sendInput(reinterpret_cast<const uint8_t*>(guestInputJson.data()), guestInputJson.size());
+        } catch (...) {}
+    }
+    if (!snapToApply.empty()) {
+        auto parsed = json::parse(snapToApply);
+        if (parsed && parsed->isObject()) {
+            loft->applyKartOnlineSnapshot(*parsed, seatForSnap);
+        }
+    }
+}
+
 void tickLoftRtc() {
     enum class Command { None, Create, Join, JoinFriend, Close, Watch };
     static Command command = Command::None;
@@ -1389,11 +1692,8 @@ void tickLoftRtc() {
         };
     }
     const auto now = platform::nowMs();
-    std::string xuid;
-    {
-        std::lock_guard lock(g_argMutex);
-        xuid = g_xuid;
-    }
+    const std::string xuid = activeLoftAccountId();
+    const bool xboxFriends = !xuid.empty() && xuid.rfind("gfn-", 0) != 0;
     if (xuid != friends.account && !friends.worker.joinable()) {
         if (!friends.account.empty()) rtc.close();
         friends.account = xuid;
@@ -1427,7 +1727,7 @@ void tickLoftRtc() {
         }
         friends.reply = {};
     }
-    if (loft && !friends.worker.joinable() && now >= friends.retryAt && !xuid.empty() && loftRtcAccountReady()) {
+    if (loft && !friends.worker.joinable() && now >= friends.retryAt && xboxFriends && loftRtcAccountReady()) {
         json::Value payload = json::Value::object();
         std::string action;
         if (friends.requested.has_value() || !friends.allowed.has_value()) {
@@ -1463,12 +1763,13 @@ void tickLoftRtc() {
             case Command::Watch: rtc.watch(); break;
         }
     }
-    if (loft && rtc.idle() && command == Command::None && now >= friends.listenAt &&
+    if (loft && xboxFriends && rtc.idle() && command == Command::None && now >= friends.listenAt &&
         friends.requested.value_or(friends.allowed.value_or(false)) && loftRtcAccountReady()) {
         friends.listenAt = now + 5000;
         rtc.create({}, true);
     }
     rtc.tick();
+    bindAndTickKartOnlineP2p(loft, now);
 }
 
 bool drawLoftRtcGuest(const ui::Fonts& fonts) { return room().drawGuest(fonts); }

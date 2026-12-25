@@ -1532,6 +1532,14 @@ WebServer::HttpResponse WebServer::handleRequest(const HttpRequest& req) {
             out.set("results", std::move(results));
             return {200, "application/json; charset=utf-8", "", out.dump()};
         }
+        if (path == "/api/accounts") {
+            json::Value out = json::Value::object();
+            out.set("ok", true);
+            if (s_hooks.getAccounts) {
+                s_hooks.getAccounts(out);
+            }
+            return {200, "application/json", "", out.dump()};
+        }
         if (path == "/api/stream") {
             json::Value menu = json::Value::object();
             if (s_hooks.getStreamMenuState) {
@@ -1640,6 +1648,8 @@ WebServer::HttpResponse WebServer::handleRequest(const HttpRequest& req) {
                 }
                 if ((*j).has("tab") && (*j)["tab"].isString()) {
                     tab = (*j)["tab"].str();
+                    if (tab == "cloud") tab = "gamepass";
+                    else if (tab == "own") tab = "library";
                     hasTab = true;
                 }
                 if ((*j).has("filters") && (*j)["filters"].isObject()) {
@@ -1659,6 +1669,8 @@ WebServer::HttpResponse WebServer::handleRequest(const HttpRequest& req) {
                 hasQuery = !q.empty() || body.find("query=") != std::string::npos;
                 std::string t = extractJsonField(body, "tab");
                 if (!t.empty()) {
+                    if (t == "cloud") t = "gamepass";
+                    else if (t == "own") t = "library";
                     tab = t;
                     hasTab = true;
                 }
@@ -1720,6 +1732,40 @@ WebServer::HttpResponse WebServer::handleRequest(const HttpRequest& req) {
                 return {409, "application/json", "", "{\"ok\":false,\"error\":\"busy\"}"};
             }
             return {400, "application/json", "", "{\"ok\":false,\"error\":\"invalid action\"}"};
+        }
+        if (path == "/api/accounts/xbox/signin" || path == "/api/accounts/xbox/signout" ||
+            path == "/api/accounts/gfn/signin" ||
+            path == "/api/accounts/gfn/signout" || path == "/api/accounts/psbox-profile" ||
+            path == "/api/accounts/gfn/settings") {
+            json::Value payload = json::Value::object();
+            if (!body.empty()) {
+                auto j = json::parse(body);
+                if (!j || !j->isObject()) {
+                    return {400, "application/json", "", "{\"ok\":false,\"error\":\"invalid json\"}"};
+                }
+                payload = std::move(*j);
+            }
+            std::string action;
+            if (path == "/api/accounts/xbox/signin") action = "xbox_signin";
+            else if (path == "/api/accounts/xbox/signout") action = "xbox_signout";
+            else if (path == "/api/accounts/gfn/signin") action = "gfn_signin";
+            else if (path == "/api/accounts/gfn/signout") action = "gfn_signout";
+            else if (path == "/api/accounts/gfn/settings") action = "gfn_settings";
+            else if (path == "/api/accounts/psbox-profile") action = "psbox_profile";
+            if (!s_hooks.accountAction) {
+                return {501, "application/json", "", "{\"ok\":false,\"error\":\"not configured\"}"};
+            }
+            std::string err;
+            if (!s_hooks.accountAction(action, payload, err)) {
+                json::Value res = json::Value::object();
+                res.set("ok", false);
+                res.set("error", err.empty() ? std::string("action failed") : err);
+                return {400, "application/json", "", res.dump()};
+            }
+            json::Value out = json::Value::object();
+            out.set("ok", true);
+            if (s_hooks.getAccounts) s_hooks.getAccounts(out);
+            return {200, "application/json", "", out.dump()};
         }
         if (path == "/api/stream") {
             auto j = json::parse(body);

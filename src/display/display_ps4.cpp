@@ -3,6 +3,9 @@
 #include <cstdint>
 #include "display/display.h"
 #include "platform/ps4/video_color_ps4.h"
+extern "C" {
+#include "platform/ps4/xcloud4/gpu_convert.h"
+}
 #include "platform/platform.h"
 #include "util/log.h"
 
@@ -30,6 +33,11 @@ uint64_t sceKernelGetProcessTime(void);
 int sceKernelUsleep(unsigned int microseconds);
 int sceKernelMapNamedFlexibleMemory(void** address, size_t length, int protection, int flags, const char* name);
 int sceKernelMunmap(void* address, size_t length);
+// Unused lab-only verification hooks referenced by XCloud4's gpu_quality_ref.c.
+int x4_video_pipeline_gpu_reference_rows(const X4VideoNv12Layout*, const uint8_t*, size_t, uint32_t*, size_t,
+                                         unsigned, unsigned, const X4VideoPipelineColor*) { return -1; }
+int x4_video_pipeline_gpu_reference_720_rows(const X4VideoNv12Layout*, const uint8_t*, size_t, uint32_t*, size_t,
+                                             unsigned, unsigned, const X4VideoPipelineColor*) { return -1; }
 }
 
 namespace xc::display {
@@ -64,6 +72,9 @@ std::atomic<uint64_t> g_shownId{0};
 std::atomic<uint64_t> g_shownAtUs{0};
 std::recursive_mutex g_frameMutex;
 std::atomic<int> g_sharpness{0};
+X4GpuConvert* g_gpuConvert = nullptr;
+bool g_gpuConvertTried = false;
+bool g_gpuConvertLogged = false;
 
 struct SubmittedFlip {
     int64_t marker = 0;
@@ -647,6 +658,13 @@ bool init(bool /*preferGpu*/) {
 }
 
 void shutdown() {
+    if (g_gpuConvert) {
+        if (!x4_gpu_convert_close(&g_gpuConvert, sceKernelGetProcessTime())) {
+            XC_LOGW("display: GPU NV12 converter kept live (pending EOP)");
+        }
+    }
+    g_gpuConvertTried = false;
+    g_gpuConvertLogged = false;
     g_rowPool.reset();
     if (g_videoHandle >= 0) {
         waitPendingFlip();
@@ -861,6 +879,81 @@ bool drawNv12(const uint8_t* y, const uint8_t* uv, int strideY, int strideUV,
     {
         std::lock_guard<std::mutex> lock(g_overlayMutex);
         activeOverlay = g_overlay;
+    }
+
+    // Phase 3 (XCloud4): run NV12 -> A8B8G8R8 conversion on the PS4 GPU compute
+    // queue whenever there is no CPU overlay covering the frame (zero WC readback)
+    // and the source matches the contiguous 1080p/720p NV12 direct-memory layout.
+    if (!activeOverlay && g_isDirectMemory && (is1080p || is720p) && (strideY % 4 == 0) && strideUV == strideY) {
+        const size_t storageH = is1080p ? 1088u : 720u;
+        const ptrdiff_t uvOff = uv - y;
+        if (uvOff > 0 && static_cast<size_t>(uvOff) == static_cast<size_t>(strideY) * storageH) {
+            if (!g_gpuConvertTried) {
+                g_gpuConvertTried = true;
+                g_gpuConvert = x4_gpu_convert_open();
+                if (!g_gpuConvert || x4_gpu_convert_disabled(g_gpuConvert)) {
+                    XC_LOGW("display: GPU NV12->RGBA disabled (%s); using CPU SSE2",
+                            g_gpuConvert ? x4_gpu_convert_reason(g_gpuConvert) : "alloc_failed");
+                } else {
+                    XC_LOGI("display: GPU NV12->RGBA compute converter initialized (XCloud4)");
+                }
+            }
+            if (g_gpuConvert && !x4_gpu_convert_disabled(g_gpuConvert)) {
+                X4GpuConvertFrame gf{};
+                gf.layout.visible_width = static_cast<unsigned>(width);
+                gf.layout.visible_height = static_cast<unsigned>(height);
+                gf.layout.coded_width = static_cast<unsigned>(width);
+                gf.layout.coded_height = static_cast<unsigned>(storageH);
+                gf.layout.storage_height = static_cast<unsigned>(storageH);
+                gf.layout.pitch = static_cast<unsigned>(strideY);
+                gf.layout.y_bytes = static_cast<size_t>(strideY) * storageH;
+                gf.layout.uv_bytes = gf.layout.y_bytes / 2;
+                gf.layout.uv_plane_offset = gf.layout.y_bytes;
+                gf.layout.visible_y_offset = 0;
+                gf.layout.visible_uv_offset = gf.layout.y_bytes;
+                gf.layout.total_nv12_bytes = gf.layout.y_bytes + gf.layout.uv_bytes;
+                gf.layout.rgb_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+                gf.layout.rgb_bytes = gf.layout.rgb_pixels * 4;
+                gf.format = X4_VIDEO_FORMAT_NV12;
+                const int cs = g_colorSet.load(std::memory_order_relaxed);
+                gf.color.matrix_coefficients = (cs & 1) ? 5u : 1u;  // 1=BT.709, 5=BT.601
+                gf.color.full_range = (cs & 2) != 0;
+                gf.color.convert_mode = X4_CONVERT_SMOOTH;
+                const int sharp = g_sharpness.load(std::memory_order_relaxed);
+                gf.color.sharpness = static_cast<unsigned char>(sharp > 128 ? X4_SHARPNESS_MED : sharp > 0 ? X4_SHARPNESS_LOW : X4_SHARPNESS_OFF);
+                gf.source = y;
+                gf.source_bytes = gf.layout.total_nv12_bytes;
+                gf.destination = dst;
+                gf.destination_bytes = kFramePitch * kHeight;
+                gf.destination_pitch = static_cast<unsigned>(kWidth);
+                gf.quality_word = 0;
+
+                const uint64_t nowUs = sceKernelGetProcessTime();
+                const int startRc = x4_gpu_convert_start(g_gpuConvert, &gf, nowUs);
+                if (startRc == X4_GPU_CONVERT_ACCEPTED) {
+                    uint64_t elapsedUs = 0;
+                    X4GpuConvertPoll poll = X4_GPU_CONVERT_WAIT;
+                    while (poll == X4_GPU_CONVERT_WAIT) {
+                        poll = x4_gpu_convert_poll(g_gpuConvert, sceKernelGetProcessTime(), &elapsedUs);
+                        if (poll == X4_GPU_CONVERT_WAIT) sceKernelUsleep(250);
+                    }
+                    if (poll == X4_GPU_CONVERT_DONE) {
+                        if (!g_gpuConvertLogged) {
+                            g_gpuConvertLogged = true;
+                            XC_LOGI("display: GPU NV12->RGBA active (%dx%d, first frame %.2f ms)",
+                                    width, height, elapsedUs / 1000.0);
+                        }
+                        return true;
+                    }
+                    XC_LOGW("display: GPU NV12->RGBA poll=%d reason=%s; falling back to CPU SSE2",
+                            static_cast<int>(poll), x4_gpu_convert_reason(g_gpuConvert));
+                } else if (!g_gpuConvertLogged && x4_gpu_convert_disabled(g_gpuConvert)) {
+                    g_gpuConvertLogged = true;
+                    XC_LOGW("display: GPU NV12->RGBA disabled (%s); falling back to CPU SSE2",
+                            x4_gpu_convert_reason(g_gpuConvert));
+                }
+            }
+        }
     }
 
     const ColorK k = makeColorK(g_colorSet.load(std::memory_order_relaxed));

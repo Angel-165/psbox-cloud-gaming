@@ -8,6 +8,7 @@
 #include "platform/platform.h"
 #include "xcloud/gssv.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -33,6 +34,21 @@ extern std::string g_xuid;
 extern std::string g_subscription;
 
 bool keepSignedIn(auth::AuthManager& am, xcloud::GssvClient& gssv, std::string& err, bool force = false);
+
+constexpr uint32_t gfnMaxBitrateBps(int mbps, uint32_t deviceCapBps = 0) {
+    if (mbps == -1 || mbps >= 100) return 75000000u;
+    if (mbps > 0) return static_cast<uint32_t>(std::clamp(mbps, 5, 75)) * 1000000u;
+    return (deviceCapBps > 0) ? std::min(40000000u, deviceCapBps) : 40000000u;
+}
+
+inline bool gfnAccountLinked(const ui::GameTile& game) {
+    // A purchase on another store does not imply ownership of the selected app.
+    for (const auto& variant : game.storeVariants) {
+        if (variant.appId == game.titleId) return variant.owned;
+    }
+    return !game.purchasable && !game.freeToPlay;
+}
+
 std::string play(auth::AuthManager& am, xcloud::GssvClient& gssv, const ui::GameTile& game, bool& failed,
                  const std::string& overrideRegion = {});
 void loadLibrary(auth::AuthManager& am, xcloud::GssvClient& gssv, bool forceRefresh = false);

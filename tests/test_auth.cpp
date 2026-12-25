@@ -2,6 +2,7 @@
 // Copyright (C) 2026 RafaelNGP
 #include "test_harness.h"
 
+#include "app/app_state.h"
 #include "app/auto_deband.h"
 #include "app/crash_guard.h"
 #include "app/gyro_calibration.h"
@@ -16,6 +17,7 @@
 #include "app/web_server.h"
 #include "auth/account_seal.h"
 #include "auth/auth_manager.h"
+#include "auth/gfn_auth.h"
 #include "auth/msa.h"
 #include "auth/xbox_live.h"
 #include "display/display.h"
@@ -65,12 +67,17 @@
 #include "xcloud/catalog.h"
 #include "xcloud/gssv.h"
 #include "xcloud/prices.h"
+#include "xcloud/provider.h"
 #include "xcloud/purchase.h"
 #include "xcloud/regions.h"
 #include "xcloud/titlehub.h"
 
+#include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -81,6 +88,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace xc;
@@ -834,6 +842,749 @@ static void testDeviceCodeRenewalOnCodeUsed() {
     xc::fs::removeTree(dir);
 }
 
+static void testProviderPolicy() {
+    using namespace xc::provider;
+    struct TierExpectation {
+        GfnTier tier;
+        GfnTier expectedTier;
+        int maxSec;
+        int maxW;
+        int maxH;
+        int maxFps;
+        bool priorityQueue;
+        bool paidFeatures;
+    };
+    const TierExpectation cases[] = {
+        {GfnTier::Free,     GfnTier::Free,     3600,  1920, 1080, 60,  false, false},
+        {GfnTier::Unknown,  GfnTier::Unknown,  3600,  1920, 1080, 60,  false, false},
+        {GfnTier::Priority, GfnTier::Priority, 21600, 2560, 1440, 60,  true,  true},
+        {GfnTier::Ultimate, GfnTier::Ultimate, 28800, 3840, 2160, 120, true,  true},
+    };
+    for (const auto& c : cases) {
+        const GfnTierPolicy p = policyForTier(c.tier);
+        CHECK(p.tier == c.expectedTier);
+        CHECK(p.maxSessionSeconds == c.maxSec);
+        CHECK(p.maxWidth == c.maxW);
+        CHECK(p.maxHeight == c.maxH);
+        CHECK(p.maxFps == c.maxFps);
+        CHECK(p.priorityQueue == c.priorityQueue);
+        CHECK(p.supportsPaidFeatures == c.paidFeatures);
+    }
+    CHECK(std::string(providerId(ProviderKind::XboxCloud)) == "xcloud");
+    CHECK(std::string(providerId(ProviderKind::XboxHome)) == "xhome");
+    CHECK(std::string(providerId(ProviderKind::GeForceNow)) == "gfn");
+    CHECK(std::string(providerDisplayName(ProviderKind::XboxCloud)) == "Xbox Cloud");
+    CHECK(std::string(providerDisplayName(ProviderKind::XboxHome)) == "Xbox Console");
+    CHECK(std::string(providerDisplayName(ProviderKind::GeForceNow)) == "GeForce NOW");
+}
+
+static std::string gfnBase64UrlSha256(const std::string& input) {
+    uint8_t hash[32]{};
+    mbedtls_sha256(reinterpret_cast<const unsigned char*>(input.data()), input.size(), hash, 0);
+    unsigned char out[64]{};
+    size_t outLen = 0;
+    if (mbedtls_base64_encode(out, sizeof(out), &outLen, hash, sizeof(hash)) != 0) return {};
+    std::string s(reinterpret_cast<const char*>(out), outLen);
+    for (char& c : s) {
+        if (c == '+') c = '-';
+        else if (c == '/') c = '_';
+    }
+    while (!s.empty() && s.back() == '=') s.pop_back();
+    return s;
+}
+
+static std::string gfnQueryParam(const std::string& url, const std::string& key) {
+    const size_t q = url.find('?');
+    if (q == std::string::npos) return {};
+    std::string qs = url.substr(q + 1);
+    size_t pos = 0;
+    while (pos < qs.size()) {
+        const size_t amp = qs.find('&', pos);
+        const std::string part = (amp == std::string::npos) ? qs.substr(pos) : qs.substr(pos, amp - pos);
+        const size_t eq = part.find('=');
+        if (eq != std::string::npos && part.substr(0, eq) == key) {
+            // Decode minimal %XX used in net::urlEncode
+            std::string raw = part.substr(eq + 1);
+            std::string dec;
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (raw[i] == '%' && i + 2 < raw.size()) {
+                    unsigned int v = 0;
+                    if (std::sscanf(raw.c_str() + i + 1, "%2x", &v) == 1) {
+                        dec.push_back(static_cast<char>(v));
+                        i += 2;
+                        continue;
+                    }
+                } else if (raw[i] == '+') {
+                    dec.push_back(' ');
+                    continue;
+                }
+                dec.push_back(raw[i]);
+            }
+            return dec;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return {};
+}
+
+static void testGfnAuthManager() {
+    using namespace xc::auth;
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    const std::string dir = "/tmp/xcloud-gfn-auth-test-" + std::to_string(platform::currentProcessId());
+    struct DirGuard {
+        std::string path;
+        ~DirGuard() { xc::fs::removeTree(path); }
+    } dirGuard{dir};
+    xc::fs::removeTree(dir);
+    xc::fs::makeDirs(dir);
+
+    GfnEndpoints ep;
+    ep.clientId = "test-gfn-client";
+    ep.tokenUrl = "https://gfn.test/oauth/token";
+    ep.userInfoUrl = "https://gfn.test/user/entitlements";
+    ep.authUrl = "https://gfn.test/oauth/authorize";
+    ep.cloudMatchBase = "https://cloudmatch.test";
+
+    // Production device flow. Brazil prefers ABYA, otherwise follow the
+    // region supplied by NVIDIA. Tokens cannot cross the userinfo/GFN boundary.
+    for (bool brazil : {true, false}) {
+        GfnEndpoints device;
+        const auto file = dir + (brazil ? "/br.json" : "/partner.json");
+        int polls = 0;
+        bool shown = false;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url == device.providersUrl) {
+                r.body = std::string(R"({"gfnServiceInfo":{"clientCountryCode":")") +
+                    (brazil ? "BR" : "TW") +
+                    R"(","defaultProvider":"NVIDIA","loginPreferredProviders":["Twm"],"gfnServiceEndpoints":[
+                      {"loginProvider":"ABYA","idpId":"br","streamingServiceUrl":"https://br.test/"},
+                      {"loginProviderCode":"TWM","idpId":"tw","streamingServiceUrl":"https://tw.test/"}
+                    ]}})";
+            } else if (req.url == device.deviceUrl) {
+                CHECK(req.body.find(brazil ? "idp_id=br" : "idp_id=tw") != std::string::npos);
+                CHECK(req.body.find("device_id=") != std::string::npos);
+                r.body = R"({"user_code":"ABCD-1234","device_code":"private","verification_uri_complete":"https://example.test/link?c=1234","interval":1,"expires_in":30})";
+            } else if (req.url.find(device.subscriptionUrl + "?") == 0) {
+                CHECK(req.url.find("vpcId=regional&userId=player") != std::string::npos);
+                r.body = brazil ? R"({"membershipTier":"FREE"})" : R"({"membershipTier":"PERFORMANCE"})";
+            } else if (req.url == device.clientTokenUrl) {
+                r.body = R"({"client_token":"renewal"})";
+            } else if (req.url == device.tokenUrl && req.body.find("client_token=renewal") != std::string::npos) {
+                CHECK(req.body.find("sub=player") != std::string::npos);
+                r.body = R"({"access_token":"access2","id_token":"gfn2","expires_in":3600})";
+            } else if (req.url == device.tokenUrl) {
+                CHECK(req.body.find("device_code=private") != std::string::npos);
+                if (++polls == 1) {
+                    r.status = 400;
+                    r.body = R"({"error":"authorization_pending"})";
+                } else r.body = R"({"access_token":"access","id_token":"gfn","expires_in":3600})";
+            } else if (req.url == device.userInfoUrl) {
+                bool authorized = false;
+                for (const auto& h : req.headers) if (h.first == "Authorization") authorized = h.second == "Bearer access";
+                CHECK(authorized);
+                r.body = R"({"sub":"player","preferred_username":"private@example.test"})";
+            } else r.status = 404;
+            return r;
+        });
+        std::string error;
+        GfnAuthManager am(file, device);
+        CHECK(am.signIn([&](const std::string& code, const std::string& url) {
+            shown = code == "ABCD-1234" && url == "https://example.test/link?c=1234";
+        }, error));
+        CHECK(shown && polls == 2 && error.empty() && am.signedIn());
+        GfnAuthManager restored(file, device);
+        CHECK(restored.profile().userId == "player" && restored.profile().streamingToken() == "gfn");
+        CHECK(restored.profile().displayName.empty());
+        CHECK(restored.refreshMembership("regional"));
+        CHECK(restored.profile().tier == (brazil ? provider::GfnTier::Free : provider::GfnTier::Priority));
+        CHECK(restored.ensureFresh(error, true));
+        CHECK(restored.profile().streamingToken() == "gfn2");
+        CHECK(restored.profile().streamingBaseUrl == (brazil ? "https://br.test" : "https://tw.test"));
+        std::atomic<bool> cancel{false};
+        CHECK(!restored.signIn([&](const auto&, const auto&) { cancel = true; }, error, &cancel));
+        CHECK(restored.profile().userId == "player" && polls == 2);
+    }
+
+    // 1. signInWithCode (PKCE token exchange + entitlements) + sealed storage + load roundtrip
+    {
+        const std::string store = dir + "/gfn_code.json";
+        std::string seenTokenBody;
+        std::string seenAuthHeader;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.url == ep.tokenUrl) {
+                seenTokenBody = req.body;
+                r.status = 200;
+                r.body = R"({"access_token":"gfn_at_1","refresh_token":"gfn_rt_1","id_token":"gfn_id_1","expires_in":3600,"sub":"gfn-sub-1"})";
+            } else if (req.url == ep.userInfoUrl) {
+                for (const auto& h : req.headers) {
+                    if (h.first == "Authorization") seenAuthHeader = h.second;
+                }
+                r.status = 200;
+                r.body = R"({
+                    "userId":"nv-user-42",
+                    "displayName":"CloudPlayer",
+                    "membershipTier":"FREE",
+                    "vpcId":"NP-SAO-01",
+                    "streamingBaseUrl":"https://sao.cloudmatch.test",
+                    "linkedStores":["steam","epic"]
+                })";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        GfnAuthManager am(store, ep);
+        std::string err;
+        CHECK(!am.hasStoredAccount() && !am.signedIn());
+        CHECK(!am.signInWithCode("", "v", "http://localhost/cb", err));
+        CHECK(am.signInWithCode("auth-code-xyz", "pkce-verifier-abc", "http://localhost/cb", err));
+        CHECK(am.signedIn() && am.hasStoredAccount());
+        CHECK(am.hasValidToken(static_cast<int64_t>(std::time(nullptr))));
+        CHECK(seenTokenBody.find("grant_type=authorization_code") != std::string::npos);
+        CHECK(seenTokenBody.find("code=auth-code-xyz") != std::string::npos);
+        CHECK(seenTokenBody.find("code_verifier=pkce-verifier-abc") != std::string::npos);
+        CHECK(seenTokenBody.find("client_id=test-gfn-client") != std::string::npos);
+        CHECK(seenAuthHeader == "Bearer gfn_at_1");
+
+        const auto& p = am.profile();
+        CHECK(p.userId == "nv-user-42");
+        CHECK(p.displayName == "CloudPlayer");
+        CHECK(p.tier == provider::GfnTier::Free);
+        CHECK(p.maxSessionSeconds == 3600);
+        CHECK(p.vpcId == "NP-SAO-01");
+        CHECK(p.streamingBaseUrl == "https://sao.cloudmatch.test");
+        CHECK(p.linkedStores == (std::vector<std::string>{"steam", "epic"}));
+
+        std::string raw;
+        CHECK(platform::readFile(store, raw));
+        CHECK(isSealedAccount(raw));
+        CHECK(raw.find("gfn_at_1") == std::string::npos);
+        CHECK(raw.find("gfn_rt_1") == std::string::npos);
+        std::string unsealed;
+        CHECK(unsealAccount(raw, unsealed));
+        CHECK(unsealed.find("gfn_rt_1") != std::string::npos);
+
+        // Reload in a fresh instance
+        GfnAuthManager reloaded(store, ep);
+        CHECK(reloaded.hasStoredAccount());
+        CHECK(reloaded.load());
+        CHECK(reloaded.profile().userId == "nv-user-42");
+        CHECK(reloaded.profile().displayName == "CloudPlayer");
+        CHECK(reloaded.profile().accessToken == "gfn_at_1");
+        CHECK(reloaded.profile().refreshToken == "gfn_rt_1");
+        CHECK(reloaded.profile().idToken == "gfn_id_1");
+        CHECK(reloaded.profile().vpcId == "NP-SAO-01");
+        CHECK(reloaded.profile().streamingBaseUrl == "https://sao.cloudmatch.test");
+        CHECK(reloaded.profile().maxSessionSeconds == 3600);
+        CHECK(reloaded.profile().linkedStores == (std::vector<std::string>{"steam", "epic"}));
+
+        // P1: token refresh omitting id_token must preserve existing profile_.idToken
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url == ep.tokenUrl) {
+                r.body = R"({"access_token":"gfn_at_2","expires_in":3600})";
+            } else {
+                r.body = R"({})";
+            }
+            return r;
+        });
+        CHECK(reloaded.ensureFresh(err, /*force=*/true));
+        CHECK(reloaded.profile().accessToken == "gfn_at_2");
+        CHECK(reloaded.profile().refreshToken == "gfn_rt_1");
+        CHECK(reloaded.profile().idToken == "gfn_id_1");
+        CHECK(reloaded.profile().streamingToken() == "gfn_id_1");
+    }
+
+    // 2. signInWithTokens + save/load + 401 rejection + transient 5xx fallback
+    {
+        const std::string store = dir + "/gfn_tokens.json";
+        std::string err;
+        {
+            GfnAuthManager am(store, ep);
+            CHECK(!am.signInWithTokens("", "", err));
+
+            net::setTestTransport([&](const net::Request& req) {
+                net::Response r;
+                if (req.url == ep.userInfoUrl) {
+                    r.status = 401;
+                    r.body = R"({"error":"invalid_token"})";
+                }
+                return r;
+            });
+            CHECK(!am.signInWithTokens("bad_at", "bad_rt", err));
+            CHECK(am.lastAuthRejected() && !am.signedIn());
+        }
+        {
+            GfnAuthManager am(store, ep);
+            net::setTestTransport([&](const net::Request& req) {
+                net::Response r;
+                if (req.url == ep.userInfoUrl) {
+                    r.status = 503;
+                    r.body = "Service Unavailable";
+                }
+                return r;
+            });
+            // Transient 5xx during entitlements still imports tokens with Free fallback
+            CHECK(am.signInWithTokens("imp_at", "imp_rt", err));
+            CHECK(am.signedIn() && !am.lastAuthRejected());
+            CHECK(am.profile().tier == provider::GfnTier::Free);
+            CHECK(am.profile().maxSessionSeconds == 3600);
+            CHECK(am.save());
+
+            GfnAuthManager back(store, ep);
+            CHECK(back.hasStoredAccount());
+            CHECK(back.profile().accessToken == "imp_at");
+            CHECK(back.profile().refreshToken == "imp_rt");
+        }
+        {
+            // Refresh-token-only import exchanges for an access token
+            GfnAuthManager am(dir + "/gfn_rt_only.json", ep);
+            net::setTestTransport([&](const net::Request& req) {
+                net::Response r;
+                if (req.url == ep.tokenUrl) {
+                    r.status = 200;
+                    r.body = R"({"access_token":"exchanged_at","expires_in":1800})";
+                }
+                return r;
+            });
+            CHECK(am.signInWithTokens("", "seed_rt", err));
+            CHECK(am.signedIn() && am.profile().accessToken == "exchanged_at");
+            CHECK(am.profile().refreshToken == "seed_rt");
+        }
+    }
+
+    // 3. signIn flow: onCode + cancel abort, submitPendingCode (verifying PKCE S256), submitPendingTokens
+    {
+        const std::string store = dir + "/gfn_signin_flow.json";
+        // 3a. Atomic cancel abort
+        {
+            GfnAuthManager am(store, ep);
+            std::atomic<bool> cancel{false};
+            std::string capturedCode, capturedUrl, err;
+            bool ok = am.signIn(
+                [&](const std::string& code, const std::string& url) {
+                    capturedCode = code;
+                    capturedUrl = url;
+                    cancel.store(true);
+                },
+                err, &cancel, /*allowLoopback=*/false);
+            CHECK(!ok);
+            CHECK(capturedCode.size() == 8);
+            CHECK(capturedUrl.find(ep.authUrl) == 0);
+            CHECK(gfnQueryParam(capturedUrl, "response_type") == "code");
+            CHECK(gfnQueryParam(capturedUrl, "code_challenge_method") == "S256");
+            CHECK(!gfnQueryParam(capturedUrl, "code_challenge").empty());
+            CHECK(!gfnQueryParam(capturedUrl, "state").empty());
+            CHECK(gfnQueryParam(capturedUrl, "client_id") == ep.clientId);
+            CHECK(err == "sign-in cancelled");
+            CHECK(!am.signedIn());
+        }
+
+        // 3b. submitPendingCode completes signIn and matches S256 PKCE challenge
+        {
+            GfnAuthManager am(store, ep);
+            std::string seenChallenge, seenVerifier, seenCode, err;
+            net::setTestTransport([&](const net::Request& req) {
+                net::Response r;
+                if (req.url == ep.tokenUrl) {
+                    seenCode = gfnQueryParam("?" + req.body, "code");
+                    seenVerifier = gfnQueryParam("?" + req.body, "code_verifier");
+                    r.status = 200;
+                    r.body = R"({"access_token":"pkce_at","refresh_token":"pkce_rt","expires_in":3600})";
+                } else if (req.url == ep.userInfoUrl) {
+                    r.status = 200;
+                    r.body = R"({"userId":"pkce-user","displayName":"PkceUser","membershipTier":"FREE"})";
+                }
+                return r;
+            });
+
+            std::thread submitter;
+            std::atomic<bool> cancel{false};
+            bool ok = am.signIn(
+                [&](const std::string&, const std::string& url) {
+                    seenChallenge = gfnQueryParam(url, "code_challenge");
+                    submitter = std::thread([&] { am.submitPendingCode("manual-code-99"); });
+                },
+                err, &cancel, /*allowLoopback=*/false);
+            if (submitter.joinable()) submitter.join();
+            CHECK(ok && am.signedIn());
+            CHECK(seenCode == "manual-code-99");
+            CHECK(!seenVerifier.empty() && gfnBase64UrlSha256(seenVerifier) == seenChallenge);
+            CHECK(am.profile().userId == "pkce-user");
+        }
+
+        // 3c. submitPendingTokens completes signIn
+        {
+            GfnAuthManager am(dir + "/gfn_pending_tokens.json", ep);
+            net::setTestTransport([&](const net::Request& req) {
+                net::Response r;
+                if (req.url == ep.userInfoUrl) {
+                    r.status = 200;
+                    r.body = R"({"userId":"tok-user","displayName":"TokUser","membershipTier":"PRIORITY"})";
+                }
+                return r;
+            });
+            std::thread submitter;
+            std::atomic<bool> cancel{false};
+            std::string err;
+            bool ok = am.signIn(
+                [&](const std::string&, const std::string&) {
+                    submitter = std::thread([&] { am.submitPendingTokens("sub-at-1", "sub-rt-1"); });
+                },
+                err, &cancel, /*allowLoopback=*/false);
+            if (submitter.joinable()) submitter.join();
+            CHECK(ok && am.signedIn());
+            CHECK(am.profile().tier == provider::GfnTier::Priority);
+            CHECK(am.profile().maxSessionSeconds == 21600);
+        }
+    }
+
+    // 4. fetchEntitlements: Free, Priority/Performance, Ultimate, linkedStores, vpcId, streamingBaseUrl
+    {
+        struct EntCase {
+            const char* jsonBody;
+            provider::GfnTier expectedTier;
+            int expectedMaxSec;
+            bool expectedPaid;
+            const char* expectedVpc;
+            const char* expectedBase;
+            std::vector<std::string> expectedStores;
+        };
+        const EntCase cases[] = {
+            {
+                R"({"sub":"u1","preferred_username":"FreeUser","vpc":{"id":"NP-US-1"},"streaming":{"baseUrl":"https://us.gfn.test"}})",
+                provider::GfnTier::Free,
+                3600,
+                false,
+                "NP-US-1",
+                "https://us.gfn.test",
+                {},
+            },
+            {
+                R"({"userId":"u2","displayName":"PerfUser","subscription":{"tier":"PERFORMANCE"},"vpcId":"NP-EU-2","endpoints":{"cloudMatch":"https://eu.gfn.test"},"stores":[{"name":"steam"},{"platform":"ubisoft"}]})",
+                provider::GfnTier::Priority,
+                21600,
+                true,
+                "NP-EU-2",
+                "https://eu.gfn.test",
+                {"steam", "ubisoft"},
+            },
+            {
+                R"({"userId":"u3","displayName":"UltUser","entitlements":[{"name":"ULTIMATE","status":"EXPIRED"},{"tier":"PRIORITY","status":"ACTIVE"},{"productName":"GFN_RTX4080_ULTIMATE","status":"ENTITLED"}],"vpcId":"NP-TYO-1","streamingBaseUrl":"https://tyo.gfn.test","linkedStores":["steam","xbox","epic"]})",
+                provider::GfnTier::Ultimate,
+                28800,
+                true,
+                "NP-TYO-1",
+                "https://tyo.gfn.test",
+                {"steam", "xbox", "epic"},
+            },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const auto& c = cases[i];
+            GfnAuthManager am(dir + "/gfn_ent_" + std::to_string(i) + ".json", ep);
+            std::string err;
+            net::setTestTransport([&](const net::Request& req) {
+                net::Response r;
+                if (req.url == ep.userInfoUrl) {
+                    r.status = 200;
+                    r.body = c.jsonBody;
+                }
+                return r;
+            });
+            CHECK(am.signInWithTokens("ent_at", "ent_rt", err));
+            CHECK(am.profile().tier == c.expectedTier);
+            CHECK(am.profile().maxSessionSeconds == c.expectedMaxSec);
+            CHECK(provider::policyForTier(am.profile().tier).supportsPaidFeatures == c.expectedPaid);
+            CHECK(am.profile().vpcId == c.expectedVpc);
+            CHECK(am.profile().streamingBaseUrl == c.expectedBase);
+            CHECK(am.profile().linkedStores == c.expectedStores);
+        }
+    }
+
+    // 5. ensureFresh: cached skips refresh, expired refreshes cleanly, invalid_grant/401 sets lastAuthRejected, 5xx/offline preserves tokens
+    {
+        const std::string store = dir + "/gfn_fresh.json";
+        int tokenHits = 0;
+        int64_t nextExpiresIn = 3600;
+        int tokenStatus = 200;
+        std::string tokenBody;
+
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.url == ep.tokenUrl) {
+                ++tokenHits;
+                r.status = tokenStatus;
+                if (!tokenBody.empty()) {
+                    r.body = tokenBody;
+                } else {
+                    r.body = R"({"access_token":"fresh_at_)" + std::to_string(tokenHits) +
+                             R"(","refresh_token":"fresh_rt_)" + std::to_string(tokenHits) +
+                             R"(","expires_in":)" + std::to_string(nextExpiresIn) + "}";
+                }
+            } else if (req.url == ep.userInfoUrl) {
+                r.status = 200;
+                r.body = R"({"userId":"u-fresh","displayName":"Fresh","membershipTier":"FREE"})";
+            }
+            return r;
+        });
+
+        GfnAuthManager am(store, ep);
+        std::string err;
+        CHECK(!am.ensureFresh(err) && !am.signedIn());  // not signed in
+
+        CHECK(am.signInWithCode("c1", "v1", "http://localhost/cb", err));
+        CHECK(tokenHits == 1);
+
+        // Valid cached token (> 300s remaining) skips network refresh
+        tokenHits = 0;
+        CHECK(am.ensureFresh(err) && tokenHits == 0 && am.signedIn());
+
+        // Force short-lived token (within 300s margin), then ensureFresh refreshes cleanly
+        nextExpiresIn = 120;
+        CHECK(am.ensureFresh(err, /*forceRefresh=*/true) && tokenHits == 1);
+        nextExpiresIn = 3600;
+        tokenHits = 0;
+        CHECK(am.ensureFresh(err) && tokenHits == 1);
+        CHECK(am.profile().accessToken == "fresh_at_1");
+        CHECK(am.profile().refreshToken == "fresh_rt_1");
+
+        // Transient 5xx preserves stored tokens and does not set lastAuthRejected
+        tokenStatus = 502;
+        tokenBody = "Bad Gateway";
+        CHECK(!am.ensureFresh(err, /*forceRefresh=*/true));
+        CHECK(!am.lastAuthRejected());
+        CHECK(am.hasStoredAccount());
+        CHECK(am.profile().accessToken == "fresh_at_1");
+        CHECK(am.profile().refreshToken == "fresh_rt_1");
+
+        // Offline network error (status 0) preserves stored tokens and does not set lastAuthRejected
+        net::setTestTransport([&](const net::Request&) {
+            net::Response r;
+            r.status = 0;
+            r.error = "network unreachable";
+            return r;
+        });
+        CHECK(!am.ensureFresh(err, /*forceRefresh=*/true));
+        CHECK(!am.lastAuthRejected());
+        CHECK(am.hasStoredAccount());
+        CHECK(am.profile().refreshToken == "fresh_rt_1");
+
+        // invalid_grant (400) sets lastAuthRejected() == true and signedIn() == false
+        net::setTestTransport([&](const net::Request&) {
+            net::Response r;
+            r.status = 400;
+            r.body = R"({"error":"invalid_grant"})";
+            return r;
+        });
+        CHECK(!am.ensureFresh(err, /*forceRefresh=*/true));
+        CHECK(am.lastAuthRejected() && !am.signedIn());
+
+        // 401 also sets lastAuthRejected() == true
+        net::setTestTransport([&](const net::Request&) {
+            net::Response r;
+            r.status = 401;
+            r.body = R"({"error":"unauthorized"})";
+            return r;
+        });
+        CHECK(!am.ensureFresh(err, /*forceRefresh=*/true));
+        CHECK(am.lastAuthRejected() && !am.signedIn());
+
+        // 6. signOut clears memory and removes sealed file
+        CHECK(platform::readFile(store, tokenBody));
+        am.signOut();
+        CHECK(!am.signedIn());
+        CHECK(!am.hasStoredAccount());
+        CHECK(am.profile().accessToken.empty());
+        CHECK(am.profile().refreshToken.empty());
+        CHECK(!am.lastAuthRejected());
+        CHECK(!fs::exists(store));
+
+        // 7. signInWithTokens rejects an already-expired JWT when refreshToken is empty (and does not persist)
+        {
+            GfnAuthManager expMgr(dir + "/gfn_expired_jwt.json", ep);
+            fs::removeFile(dir + "/gfn_expired_jwt.json");
+            // {"alg":"none"}.{"exp":1000}.sig
+            const std::string expiredJwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig";
+            std::string jwtErr;
+            CHECK(!expMgr.signInWithTokens(expiredJwt, "", jwtErr));
+            CHECK(expMgr.lastAuthRejected());
+            CHECK(!expMgr.signedIn());
+            CHECK(!expMgr.hasStoredAccount());
+            CHECK(!fs::exists(dir + "/gfn_expired_jwt.json"));
+        }
+    }
+}
+
+static void testGfnSettingsAndIdentity() {
+    using xc::app::Settings;
+    using xc::app::AccountStatusSnapshot;
+
+    const std::string dir = "/tmp/xcloud-gfn-settings-test-" + std::to_string(platform::currentProcessId());
+    struct DirGuard {
+        std::string path;
+        ~DirGuard() { xc::fs::removeTree(path); }
+    } dirGuard{dir};
+    xc::fs::removeTree(dir);
+    xc::fs::makeDirs(dir);
+
+    // 1. psboxUserId auto-generation ("psbox-<12hex>"), idempotence, and GFN settings persistence
+    {
+        Settings s;
+        CHECK(s.psboxUserId.empty());
+        CHECK(s.ensurePsboxUserId());
+        const std::string generated = s.psboxUserId;
+        CHECK(generated.rfind("psbox-", 0) == 0 && generated.size() == 18);
+        for (size_t i = 6; i < generated.size(); ++i) {
+            CHECK(std::isxdigit(static_cast<unsigned char>(generated[i])));
+        }
+        CHECK(!s.ensurePsboxUserId());
+        CHECK(s.psboxUserId == generated);
+
+        s.psboxDisplayName = "LoftExplorer";
+        s.gfnRegion = "NP-SAO-01";
+        s.gfnPreferredStore = "STEAM";
+        s.onboardingCompleted = true;
+
+        const std::string path = dir + "/settings.json";
+        CHECK(s.save(path));
+
+        Settings back;
+        CHECK(back.load(path));
+        CHECK(back.psboxUserId == generated);
+        CHECK(back.psboxDisplayName == "LoftExplorer");
+        CHECK(back.gfnRegion == "NP-SAO-01");
+        CHECK(back.gfnPreferredStore == "steam");
+        CHECK(back.onboardingCompleted);
+        CHECK(app::normalizeGfnStore("ALL").empty());
+        CHECK(app::normalizeGfnStore("all").empty());
+        CHECK(app::normalizeGfnStore("EPIC") == "epic");
+
+        // Missing psboxUserId in JSON auto-generates on load
+        platform::writeFileAtomic(path, R"({"language":"en"})");
+        Settings migratedId;
+        CHECK(migratedId.load(path));
+        CHECK(migratedId.psboxUserId.rfind("psbox-", 0) == 0 && migratedId.psboxUserId.size() == 18);
+        CHECK(!migratedId.onboardingCompleted);
+    }
+
+    // 2. onboardingCompleted auto-migration when account.json or gfn_account.json exists
+    {
+        Settings direct;
+        CHECK(!direct.migrateOnboardingIfAccountExists(false) && !direct.onboardingCompleted);
+        CHECK(direct.migrateOnboardingIfAccountExists(true) && direct.onboardingCompleted);
+        CHECK(!direct.migrateOnboardingIfAccountExists(true));
+
+        const std::string gfnDir = dir + "/mig_gfn";
+        fs::makeDirs(gfnDir);
+        const std::string gfnSettings = gfnDir + "/settings.json";
+        platform::writeFileAtomic(gfnSettings, R"({"language":"en"})");
+        platform::writeFileAtomic(gfnDir + "/gfn_account.json", "{}");
+        Settings fromGfn;
+        CHECK(fromGfn.load(gfnSettings) && fromGfn.onboardingCompleted);
+
+        // Explicit onboardingCompleted: false is respected even when an account file exists
+        platform::writeFileAtomic(gfnSettings, R"({"language":"en","onboardingCompleted":false})");
+        Settings explicitFalse;
+        CHECK(explicitFalse.load(gfnSettings) && !explicitFalse.onboardingCompleted);
+
+        const std::string xboxDir = dir + "/mig_xbox";
+        fs::makeDirs(xboxDir);
+        const std::string xboxSettings = xboxDir + "/settings.json";
+        platform::writeFileAtomic(xboxSettings, R"({"language":"en"})");
+        platform::writeFileAtomic(xboxDir + "/account.json", "{}");
+        Settings fromXbox;
+        CHECK(fromXbox.load(xboxSettings) && fromXbox.onboardingCompleted);
+    }
+
+    // 3. Settings::useListsOf preserves "gfn:..." entries across psboxUserId <-> Xbox xuid transitions
+    {
+        Settings s;
+        s.ensurePsboxUserId();
+        const std::string psboxId = s.psboxUserId;
+        const std::string xboxXuid = "2535412345678901";
+
+        s.hidden = {"gfn:1001", "xbox-hide-psbox"};
+        s.favorites = {"gfn:2002", "xbox-fav-psbox"};
+        s.titlePlaytime["gfn:1001"] = 450;
+        s.titlePlaytime["xbox-pt-psbox"] = 90;
+        s.sessionPrefs.games["gfn:1001"] = app::inheritedSession;
+        s.sessionPrefs.games["gfn:1001"][app::ClockSize] = 2;
+        s.sessionPrefs.games["xbox-game-psbox"] = app::inheritedSession;
+        s.sessionPrefs.games["xbox-game-psbox"][app::Reconnect] = 1;
+
+        CHECK(s.useListsOf(psboxId) == Settings::ListsSwitch::Adopted);
+        CHECK(s.listsAccount == psboxId);
+
+        // Switch to Xbox XUID: "gfn:..." entries must remain live; non-gfn entries stay in psboxId bucket
+        CHECK(s.useListsOf(xboxXuid) == Settings::ListsSwitch::Changed);
+        CHECK(s.listsAccount == xboxXuid);
+        CHECK(s.hidden == (std::vector<std::string>{"gfn:1001"}));
+        CHECK(s.favorites == (std::vector<std::string>{"gfn:2002"}));
+        CHECK(s.titlePlaytime.size() == 1 && s.titlePlaytime["gfn:1001"] == 450);
+        CHECK(s.sessionPrefs.games.count("gfn:1001") == 1 && s.sessionPrefs.games["gfn:1001"][app::ClockSize] == 2);
+        CHECK(s.sessionPrefs.games.count("xbox-game-psbox") == 0);
+
+        // Add Xbox-specific items and update GFN playtime while Xbox is active
+        s.hidden.push_back("xbox-hide-1");
+        s.favorites.push_back("xbox-fav-1");
+        s.titlePlaytime["xbox-pt-1"] = 300;
+        s.titlePlaytime["gfn:1001"] = 600;
+
+        // Save/load roundtrip before disconnecting Xbox
+        const std::string path = dir + "/lists_switch.json";
+        CHECK(s.save(path));
+        Settings back;
+        CHECK(back.load(path));
+
+        // Disconnect Xbox -> switch back to psboxUserId
+        CHECK(back.useListsOf(psboxId) == Settings::ListsSwitch::Changed);
+        CHECK(back.listsAccount == psboxId);
+        CHECK(std::find(back.hidden.begin(), back.hidden.end(), "gfn:1001") != back.hidden.end());
+        CHECK(std::find(back.hidden.begin(), back.hidden.end(), "xbox-hide-psbox") != back.hidden.end());
+        CHECK(std::find(back.hidden.begin(), back.hidden.end(), "xbox-hide-1") == back.hidden.end());
+        CHECK(std::find(back.favorites.begin(), back.favorites.end(), "gfn:2002") != back.favorites.end());
+        CHECK(std::find(back.favorites.begin(), back.favorites.end(), "xbox-fav-psbox") != back.favorites.end());
+        CHECK(std::find(back.favorites.begin(), back.favorites.end(), "xbox-fav-1") == back.favorites.end());
+        CHECK(back.titlePlaytime["gfn:1001"] == 600);
+        CHECK(back.titlePlaytime["xbox-pt-psbox"] == 90);
+        CHECK(back.titlePlaytime.count("xbox-pt-1") == 0);
+        CHECK(back.sessionPrefs.games["gfn:1001"][app::ClockSize] == 2);
+        CHECK(back.sessionPrefs.games["xbox-game-psbox"][app::Reconnect] == 1);
+
+        // Reconnect Xbox -> Xbox entries restored and GFN entries still present
+        CHECK(back.useListsOf(xboxXuid) == Settings::ListsSwitch::Changed);
+        CHECK(std::find(back.hidden.begin(), back.hidden.end(), "gfn:1001") != back.hidden.end());
+        CHECK(std::find(back.hidden.begin(), back.hidden.end(), "xbox-hide-1") != back.hidden.end());
+        CHECK(std::find(back.favorites.begin(), back.favorites.end(), "gfn:2002") != back.favorites.end());
+        CHECK(std::find(back.favorites.begin(), back.favorites.end(), "xbox-fav-1") != back.favorites.end());
+        CHECK(back.titlePlaytime["gfn:1001"] == 600);
+        CHECK(back.titlePlaytime["xbox-pt-1"] == 300);
+    }
+
+    // 4. AccountStatusSnapshot defaults and state fields
+    {
+        AccountStatusSnapshot snap;
+        CHECK(!snap.xboxConnected && !snap.xboxNeedsReauth);
+        CHECK(!snap.gfnConnected && !snap.gfnNeedsReauth);
+        CHECK(snap.gfnMaxSessionSeconds == 3600);
+        snap.gfnConnected = true;
+        snap.gfnDisplayName = "GfnPlayer";
+        snap.gfnTier = "Free";
+        snap.psboxDisplayName = "LoftExplorer";
+        snap.psboxUserId = "psbox-0123456789ab";
+        CHECK(snap.gfnConnected && snap.gfnTier == "Free" && snap.psboxUserId == "psbox-0123456789ab");
+    }
+}
+
 void runAuthTests() {
     testLoginCountry();
     testPlaytimeLimit();
@@ -845,4 +1596,7 @@ void runAuthTests() {
     testLoginRetry();
     testAccountSeal();
     testFreeAccountPlayability();
+    testProviderPolicy();
+    testGfnAuthManager();
+    testGfnSettingsAndIdentity();
 }

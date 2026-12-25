@@ -322,9 +322,11 @@ static void testStreamMenu() {
     press([](xc::ui::NavInput& n) { n.right = true; });  // -> auto
     CHECK(menu.deband() == 3);
     press([](xc::ui::NavInput& n) { n.down = true; });
-    press([](xc::ui::NavInput& n) { n.left = true; });  // 1080p -> 720p
+    press([](xc::ui::NavInput& n) { n.left = true; });  // 1080p (0) -> 1080p-8m (3)
+    CHECK(menu.resolution() == 3);
+    press([](xc::ui::NavInput& n) { n.left = true; });  // -> 720p (1)
     CHECK(menu.resolution() == 1);
-    press([](xc::ui::NavInput& n) { n.left = true; });  // wraps to 1440p
+    press([](xc::ui::NavInput& n) { n.left = true; });  // wraps to Best (2)
     CHECK(menu.resolution() == 2);
     CHECK(press([](xc::ui::NavInput& n) { n.accept = true; }) == MenuAction::Resolution);
     press([](xc::ui::NavInput& n) { n.down = true; }); // VideoDecoderItem
@@ -382,16 +384,20 @@ static void testStreamMenu() {
     CHECK(!menu.isOpen());
     menu.open(1, true);
     CHECK(press([](xc::ui::NavInput& n) { n.back = true; }) == MenuAction::Close);
-    // Best (Auto) offered as resolution 2; cycling is 720p (1) -> 1080p (0) -> Best (2).
+    // Best (Auto) offered as resolution 2; cycling is 720p (1) -> 1080p-8m (3) -> 1080p (0) -> 1080p-hq (4) -> Best (2).
     menu.open(2, false, 0, 1, 0, false, false);
     CHECK(menu.resolution() == 2);
     for (int i = 0; i < 5; ++i) press([](xc::ui::NavInput& n) { n.down = true; });  // to the resolution (Xbox -> Stats -> Upscaler -> Sharpness -> Deband -> Resolution)
     press([](xc::ui::NavInput& n) { n.right = true; });
     CHECK(menu.resolution() == 1);  // Best (2) -> wraps to 720p (1)
     press([](xc::ui::NavInput& n) { n.right = true; });
-    CHECK(menu.resolution() == 0);  // 720p -> 1080p
+    CHECK(menu.resolution() == 3);  // 720p -> 1080p-8m
     press([](xc::ui::NavInput& n) { n.right = true; });
-    CHECK(menu.resolution() == 2);  // 1080p -> Best (2)
+    CHECK(menu.resolution() == 0);  // 1080p-8m -> 1080p
+    press([](xc::ui::NavInput& n) { n.right = true; });
+    CHECK(menu.resolution() == 4);  // 1080p -> 1080p-hq
+    press([](xc::ui::NavInput& n) { n.right = true; });
+    CHECK(menu.resolution() == 2);  // 1080p-hq -> Best (2)
 
     // Test stats indicator customization
     menu.open(0, true);
@@ -767,21 +773,29 @@ static void testVisibleSettingsRows() {
     };
     const ui::UiCaps ps5;
     auto all = ui::visibleSettingsRows(ps5);
-    CHECK((ids(all) == std::vector<int>{0, 28, 2, 8, 27, 17, 18, 29, 24, 25, ui::kAutoReconnectSetting, 22, 1, 20, 9, 26, 10, 14, 12, 3, 15, 4, 21, 5, 6, 16, 19, 7, 23}));
-    CHECK((groups(all) == std::vector<bool>{false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, true}));
+    CHECK((ids(all) == std::vector<int>{0, 28, ui::kAccountCenterSetting, 18, 29, 24, 25, ui::kAutoReconnectSetting, 22, 1, 20, 9, 26, 10, 14, 12, 3, 15, 4, 21, 5, 6, 16, 19, 7, 23}));
+    CHECK((groups(all) == std::vector<bool>{false, false, false, false, false, false, false, false, false, true, false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, true}));
     ui::UiCaps pc;
     pc.lightBar = pc.triggerRumble = pc.adaptiveTriggers = pc.gyro = pc.touchpad = false;
     pc.upscalers = pc.sharpen = pc.deband = pc.highRefresh = pc.console = pc.selfUpdate = pc.trophies = false;
     pc.openUrl = true;
     auto desk = ui::visibleSettingsRows(pc);
-    CHECK((ids(desk) == std::vector<int>{0, 28, 2, 8, 27, 17, 18, 29, ui::kAutoReconnectSetting, 22, 1, 20, 26, 10, 14, 12, 3, 5, 16, 19, 7, 23}));
-    CHECK((groups(desk) == std::vector<bool>{false, false, false, false, false, false, false, false, false, false, true, false, false, false, true, false, false, false, false, true, false, true}));
+    CHECK((ids(desk) == std::vector<int>{0, 28, ui::kAccountCenterSetting, 18, 29, ui::kAutoReconnectSetting, 22, 1, 20, 26, 10, 14, 12, 3, 5, 16, 19, 7, 23}));
+    CHECK((groups(desk) == std::vector<bool>{false, false, false, false, false, false, false, true, false, false, false, true, false, false, false, false, true, false, true}));
     // The desktop app's window: Display mode after the resolution, in the stream's group.
     ui::UiCaps win = pc;
     win.desktopWindow = true;
     auto w = ui::visibleSettingsRows(win);
-    CHECK((ids(w) == std::vector<int>{0, 28, 2, 8, 27, 17, 18, 29, ui::kAutoReconnectSetting, 22, 1, 20, 13, 26, 10, 14, 12, 3, 5, 16, 19, 7, 23}));
-    CHECK((groups(w) == std::vector<bool>{false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, true, false, false, false, false, true, false, true}));
+    CHECK((ids(w) == std::vector<int>{0, 28, ui::kAccountCenterSetting, 18, 29, ui::kAutoReconnectSetting, 22, 1, 20, 13, 26, 10, 14, 12, 3, 5, 16, 19, 7, 23}));
+    CHECK((groups(w) == std::vector<bool>{false, false, false, false, false, false, false, true, false, false, false, false, true, false, false, false, false, true, false, true}));
+    // Xbox-only rows {2, 8, 17, 27} now live inside Account Center; when Xbox is disconnected, trophy rows {24, 25} are hidden while kAccountCenterSetting stays visible.
+    {
+        auto noXbox = ids(ui::visibleSettingsRows(ps5, false));
+        for (int hiddenRow : {2, 8, 17, 24, 25, 27}) {
+            CHECK(std::find(noXbox.begin(), noXbox.end(), hiddenRow) == noXbox.end());
+        }
+        CHECK(std::find(noXbox.begin(), noXbox.end(), ui::kAccountCenterSetting) != noXbox.end());
+    }
     auto deskIds = ids(desk);
     CHECK(std::find(deskIds.begin(), deskIds.end(), 24) == deskIds.end());
     CHECK(std::find(deskIds.begin(), deskIds.end(), 25) == deskIds.end());
@@ -838,16 +852,17 @@ static void testVisibleSettingsRows() {
     CHECK((groups(game) == std::vector<bool>{false, true, false, false, false, true, false, false, false}));
     // How far down the autoplay tests walk to each row (autoplay.cpp's downsTo).
     CHECK(ui::settingsRowPosition(ps5, 28) == 1);
-    CHECK(ui::settingsRowPosition(ps5, 24) == 8);
-    CHECK(ui::settingsRowPosition(ps5, 25) == 9);
-    CHECK(ui::settingsRowPosition(ps5, 27) == 4 && ui::settingsRowPosition(ps5, 1) == 12 && ui::settingsRowPosition(ps5, 3) == 19);
-    CHECK(ui::settingsRowPosition(ps5, 16) == 25);
-    CHECK(ui::settingsRowPosition(ps5, 5) == 23 && ui::settingsRowPosition(ps5, 6) == 24);
-    CHECK(ui::settingsRowPosition(ps5, 12) == 18 && ui::settingsRowPosition(ps5, 14) == 17);
-    CHECK(ui::settingsRowPosition(ps5, 22) == 11);
-    CHECK(ui::settingsRowPosition(ps5, 7) == 27 && ui::settingsRowPosition(ps5, 19) == 26 && ui::settingsRowPosition(ps5, 2) == 2);
-    CHECK(ui::settingsRowPosition(ps5, 21) == 22);
-    CHECK(ui::settingsRowPosition(pc, 5) == 17 && ui::settingsRowPosition(pc, 6) == -1 && ui::settingsRowPosition(pc, 4) == -1);
+    CHECK(ui::settingsRowPosition(ps5, ui::kAccountCenterSetting) == 2);
+    CHECK(ui::settingsRowPosition(ps5, 24) == 5);
+    CHECK(ui::settingsRowPosition(ps5, 25) == 6);
+    CHECK(ui::settingsRowPosition(ps5, 27) == -1 && ui::settingsRowPosition(ps5, 1) == 9 && ui::settingsRowPosition(ps5, 3) == 16);
+    CHECK(ui::settingsRowPosition(ps5, 16) == 22);
+    CHECK(ui::settingsRowPosition(ps5, 5) == 20 && ui::settingsRowPosition(ps5, 6) == 21);
+    CHECK(ui::settingsRowPosition(ps5, 12) == 15 && ui::settingsRowPosition(ps5, 14) == 14);
+    CHECK(ui::settingsRowPosition(ps5, 22) == 8);
+    CHECK(ui::settingsRowPosition(ps5, 7) == 24 && ui::settingsRowPosition(ps5, 19) == 23 && ui::settingsRowPosition(ps5, 2) == -1);
+    CHECK(ui::settingsRowPosition(ps5, 21) == 19);
+    CHECK(ui::settingsRowPosition(pc, 5) == 14 && ui::settingsRowPosition(pc, 6) == -1 && ui::settingsRowPosition(pc, 4) == -1);
     // macOS 26+ Smooth Motion row stays hidden everywhere else and sits between FPS Limit (26) and Bitrate Cap (10) when supported.
     CHECK(ui::settingsRowPosition(ps5, 30) == -1);
     CHECK(ui::settingsRowPosition(pc, 30) == -1);
@@ -856,8 +871,8 @@ static void testVisibleSettingsRows() {
     ui::UiCaps mac26 = win;
     mac26.frameInterpolation = true;
     auto macRows = ui::visibleSettingsRows(mac26);
-    CHECK((ids(macRows) == std::vector<int>{0, 28, 2, 8, 27, 17, 18, 29, ui::kAutoReconnectSetting, 22, 1, 20, 13, 26, 30, 10, 14, 12, 3, 5, 16, 19, 7, 23}));
-    CHECK((groups(macRows) == std::vector<bool>{false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, true, false, false, false, false, true, false, true}));
+    CHECK((ids(macRows) == std::vector<int>{0, 28, ui::kAccountCenterSetting, 18, 29, ui::kAutoReconnectSetting, 22, 1, 20, 13, 26, 30, 10, 14, 12, 3, 5, 16, 19, 7, 23}));
+    CHECK((groups(macRows) == std::vector<bool>{false, false, false, false, false, false, false, true, false, false, false, false, false, true, false, false, false, false, true, false, true}));
 }
 
 // The controller's glyphs by pad kind (ui/pad_glyphs.h).
@@ -1821,6 +1836,41 @@ static void testCanvasAndFontWebosPerfEquivalence() {
         CHECK(pxAt(cr, 80, 21) == stroke);    // top straight span
         CHECK(pxAt(cr, 80, 98) == stroke);    // bottom straight span
         CHECK(pxAt(cr, 80, 60) == bg);        // hollow interior
+
+        // Clipped unrounded strokeRect regression (TCG offscreen bottom/top/side overflow & sub-clip)
+        {
+            ui::Canvas cClip(48, 68, bg);
+            cClip.strokeRect({7, 65, 34, 17}, stroke, 1, 0);
+            CHECK(pxAt(cClip, 20, 65) == stroke);
+            CHECK(pxAt(cClip, 7, 67) == stroke);
+            CHECK(pxAt(cClip, 40, 67) == stroke);
+            CHECK(pxAt(cClip, 20, 67) == bg);
+            CHECK(pxAt(cClip, 6, 65) == bg);
+
+            ui::Canvas cTop(48, 68, bg);
+            cTop.strokeRect({7, -10, 34, 17}, stroke, 2, 0);
+            CHECK(pxAt(cTop, 20, 5) == stroke);
+            CHECK(pxAt(cTop, 20, 6) == stroke);
+            CHECK(pxAt(cTop, 7, 0) == stroke);
+            CHECK(pxAt(cTop, 40, 0) == stroke);
+            CHECK(pxAt(cTop, 20, 0) == bg);
+
+            ui::Canvas cSub(48, 68, bg);
+            cSub.setClip({10, 10, 20, 20});
+            cSub.strokeRect({4, 4, 32, 32}, stroke, 3, 0);
+            cSub.strokeRect({12, 12, 16, 25}, stroke, 2, 0);
+            for (int y = 0; y < 68; ++y) {
+                for (int x = 0; x < 48; ++x) {
+                    if (x < 10 || x >= 30 || y < 10 || y >= 30) {
+                        CHECK(pxAt(cSub, x, y) == bg);
+                    }
+                }
+            }
+            CHECK(pxAt(cSub, 12, 12) == stroke);
+            CHECK(pxAt(cSub, 19, 13) == stroke);
+            CHECK(pxAt(cSub, 27, 25) == stroke);
+            CHECK(pxAt(cSub, 19, 25) == bg);
+        }
     }
 
     // 3. fillCircle (solid interior + AA edge), strokeCircle, and line
@@ -1892,6 +1942,557 @@ static void testCanvasAndFontWebosPerfEquivalence() {
     }
 }
 
+static void testMultiProviderM4Ui() {
+    const ui::Language prevLang = ui::language();
+    // 1. Tab labels renamed in EN and non-empty across all languages
+    ui::setLanguage(ui::Language::English);
+    CHECK(std::string(ui::tr(ui::Str::TabGamePass)) == "Cloud Gaming");
+    CHECK(std::string(ui::tr(ui::Str::YourGames)) == "Own Games");
+
+    ui::Fonts fonts;
+    CHECK(fonts.load(platform::assetDir() + "/fonts"));
+    ui::ImageCache images([] {}, 4u << 20);
+    ui::AppUi app(fonts, images);
+    ui::Canvas canvas(1920, 1080);
+
+    // 2. Onboarding screen: 2 diagonal split choices ONLY (Xbox left, GFN right — no skip/offline)
+    {
+        app.showOnboarding();
+        CHECK(app.screen() == ui::Screen::Onboarding);
+        app.render(canvas, 100);
+
+        ui::NavInput accept;
+        accept.accept = true;
+        accept.nowMs = 110;
+        CHECK(app.handle(accept).action == ui::Action::SignInXbox);
+
+        ui::NavInput right;
+        right.right = true;
+        right.nowMs = 120;
+        app.handle(right);
+        accept.nowMs = 130;
+        CHECK(app.handle(accept).action == ui::Action::SignInGfn);
+
+        // Pressing right again stays clamped on GFN (no 3rd offline option)
+        right.nowMs = 140;
+        app.handle(right);
+        accept.nowMs = 150;
+        CHECK(app.handle(accept).action == ui::Action::SignInGfn);
+
+        // Pressing left returns to Xbox
+        ui::NavInput left;
+        left.left = true;
+        left.nowMs = 160;
+        app.handle(left);
+        accept.nowMs = 170;
+        CHECK(app.handle(accept).action == ui::Action::SignInXbox);
+    }
+
+    // 3. Settings -> kAccountCenterSetting opens Account Center, setAccountStatus & actions
+    {
+        ui::AccountUiStatus st;
+        st.xboxConnected = true;
+        st.xboxNeedsReauth = true;
+        st.xboxGamertag = "XboxHero";
+        st.xboxSubscription = "Ultimate";
+        st.gfnConnected = true;
+        st.gfnNeedsReauth = false;
+        st.gfnDisplayName = "GfnUser";
+        st.gfnTier = "Free";
+        st.gfnMaxSessionSeconds = 3600;
+        st.psboxUserId = "psbox-abc";
+        app.setAccountStatus(st);
+        app.setGfnSettings("AUTO", "ALL");
+        app.setGfnRegions({"LATAM South"});
+
+        app.showHome();
+        ui::NavInput opts;
+        opts.options = true;
+        opts.nowMs = 200;
+        app.handle(opts);
+        CHECK(app.screen() == ui::Screen::Settings);
+
+        const auto rows = ui::visibleSettingsRows(ui::UiCaps{}, true);
+        int steps = -1;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].row == ui::kAccountCenterSetting) {
+                steps = static_cast<int>(i);
+                break;
+            }
+        }
+        CHECK(steps >= 0);
+        for (int i = 0; i < steps; ++i) {
+            ui::NavInput down;
+            down.down = true;
+            down.nowMs = 210 + static_cast<uint64_t>(i);
+            app.handle(down);
+        }
+        CHECK(app.settingsFocus() == ui::kAccountCenterSetting);
+
+        ui::NavInput accept;
+        accept.accept = true;
+        accept.nowMs = 300;
+        app.handle(accept);
+        CHECK(app.screen() == ui::Screen::AccountCenter);
+        app.render(canvas, 310);
+
+        // The Xbox gamertag is authoritative. A local edit would be ignored.
+        app.openOskDisplayName();
+        CHECK(!app.wantsModalTextInput());
+        CHECK(app.effectiveLoftDisplayName() == "XboxHero");
+        // Symmetric 2-column Account Center when both connected:
+        // Left column (Xbox): 10 (Region), 11 (LoginCountry), 12 (StoreCountry), 13 (CheckSignIn), 1 (SignOutXbox)
+        // Right column (GFN): 2 (Reconnect), 3 (Zone), 4 (Store), 5 (Refresh), 6 (SignOutGfn)
+        ui::NavInput down, r1, l1, right;
+        down.down = true;
+        r1.r1 = true;
+        l1.l1 = true;
+        right.right = true;
+
+        // Walk down left column to row 1 (SignOutXbox): 4 downs from row 10
+        for (int i = 0; i < 4; ++i) {
+            down.nowMs = 320 + static_cast<uint64_t>(i);
+            app.handle(down);
+        }
+        accept.nowMs = 330;
+        CHECK(app.handle(accept).action == ui::Action::SignOutXbox);
+
+        // Jump right via R1 to row 6 (SignOutGfn) at matching row index 4
+        r1.nowMs = 335;
+        app.handle(r1);
+        accept.nowMs = 340;
+        CHECK(app.handle(accept).action == ui::Action::SignOutGfn);
+
+        // Wrap down to row 2 (SignInGfn)
+        down.nowMs = 345;
+        app.handle(down);
+        accept.nowMs = 350;
+        CHECK(app.handle(accept).action == ui::Action::SignInGfn);
+
+        // Down to row 3 (GFN zone)
+        down.nowMs = 360;
+        app.handle(down);
+        right.nowMs = 370;
+        const auto zoneEv = app.handle(right);
+        CHECK(zoneEv.action == ui::Action::SaveGfnSettings);
+        CHECK(zoneEv.gfnRegion == "LATAM South");
+
+        // Down to row 4 (GFN preferred store)
+        down.nowMs = 380;
+        app.handle(down);
+        right.nowMs = 390;
+        const auto storeEv = app.handle(right);
+        CHECK(storeEv.action == ui::Action::SaveGfnSettings);
+        CHECK(!storeEv.gfnPreferredStore.empty() && storeEv.gfnPreferredStore != "ALL");
+        app.setGfnSettings(zoneEv.gfnRegion, "steam");  // key restored from settings.json
+        CHECK(app.handle(right).gfnPreferredStore == "EPIC");
+
+        // Down to row 5 (RefreshGfnLibrary)
+        down.nowMs = 400;
+        app.handle(down);
+        accept.nowMs = 410;
+        CHECK(app.handle(accept).action == ui::Action::RefreshGfnLibrary);
+
+        // Back returns cleanly to Settings (since Account Center was opened from Settings)
+        ui::NavInput back;
+        back.back = true;
+        back.nowMs = 420;
+        app.handle(back);
+        CHECK(app.screen() == ui::Screen::Settings);
+    }
+
+    // 3b. Wave 2: Two-level Home tabs (L2/R2 + L1/R1), contextual GFN Search, Details store selector
+    {
+        ui::GameTile xb;
+        xb.provider = provider::ProviderKind::XboxCloud;
+        xb.productId = "XB1";
+        xb.titleId = "TXB1";
+        xb.name = "Halo";
+        xb.playable = true;
+        ui::GameTile gfn;
+        gfn.provider = provider::ProviderKind::GeForceNow;
+        gfn.productId = "gfn:100";
+        gfn.titleId = "100";
+        gfn.name = "The Forest";
+        gfn.playable = true;
+        gfn.storePlatform = "STEAM";
+        gfn.storeVariants = {{"100", "STEAM", true, false}, {"101", "EPIC", false, false}};
+        app.setRows({{"Mix", {xb, gfn}, false, false}});
+        app.setSearchPools({xb, gfn}, {xb, gfn});
+        app.setMasterTab(ui::MasterTab::Xbox);
+        app.showTab(ui::Tab::GamePass);
+        app.showHome();
+        CHECK(app.masterTab() == ui::MasterTab::Xbox);
+        app.handle(ui::NavInput{.r1 = true});
+        CHECK(app.tab() == ui::Tab::Library);
+        app.handle(ui::NavInput{.r1 = true});
+        CHECK(app.tab() == ui::Tab::Consoles);
+        app.handle(ui::NavInput{.r1 = true});
+        CHECK(app.tab() == ui::Tab::GamePass);
+        app.handle(ui::NavInput{.r2 = true});
+        CHECK(app.masterTab() == ui::MasterTab::GeForceNow);
+        app.handle(ui::NavInput{.r1 = true});
+        CHECK(app.tab() == ui::Tab::Library);
+        app.handle(ui::NavInput{.r1 = true});
+        CHECK(app.tab() == ui::Tab::GamePass);
+        auto r0 = app.filterRow(0);
+        CHECK((r0 == std::vector<ui::AppUi::Filter>{ui::AppUi::Filter::GfnStore, ui::AppUi::Filter::Free, ui::AppUi::Filter::GfnOwned}));
+        auto r2 = app.filterRow(2);
+        CHECK((r2 == std::vector<ui::AppUi::Filter>{ui::AppUi::Filter::Provider}));
+        app.handle(ui::NavInput{.accept = true});
+        CHECK(app.screen() == ui::Screen::Details);
+        CHECK(app.detailTile().storePlatform == "STEAM");
+        app.handle(ui::NavInput{.right = true});
+        app.handle(ui::NavInput{.accept = true});
+        CHECK(app.detailTile().storePlatform == "EPIC");
+        CHECK(app.detailTile().titleId == "101");
+        app.showHome();
+    }
+
+    // 4. effectiveLoftDisplayName priority + drawTopBar without Xbox + OSK DisplayName
+    {
+        ui::AccountUiStatus gfnOnly;
+        gfnOnly.xboxConnected = false;
+        gfnOnly.gfnConnected = true;
+        gfnOnly.gfnDisplayName = "NadiaGFN";
+        gfnOnly.psboxUserId = "psbox-xyz";
+        app.setAccountStatus(gfnOnly);
+        app.showHome();
+        CHECK(app.effectiveLoftDisplayName() == "NadiaGFN");
+        app.render(canvas, 500);  // must render top bar cleanly with no Xbox gamertag
+
+        app.setPsboxDisplayName("LoftCaptain");
+        CHECK(app.effectiveLoftDisplayName() == "LoftCaptain");
+        app.render(canvas, 510);
+
+        gfnOnly.gfnDisplayName.clear();
+        gfnOnly.psboxDisplayName.clear();
+        app.setAccountStatus(gfnOnly);
+        app.setPsboxDisplayName("");
+        CHECK(app.effectiveLoftDisplayName() == "Player");
+
+        // OSK DisplayName input via wantsTextInput()/typeText() + typeModalText("\n")
+        app.showAccountCenter();
+        app.openOskDisplayName();
+        CHECK(app.wantsTextInput());
+        CHECK(app.wantsModalTextInput());
+        for (int i = 0; i < 6; ++i) {
+            ui::NavInput bs;
+            bs.square = true;
+            bs.nowMs = 520 + static_cast<uint64_t>(i);
+            app.handle(bs);
+        }
+        app.typeText("PSBoxAce");
+        CHECK(app.wantsTextInput());
+        const auto ev = app.typeModalText("\n");
+        CHECK(ev.action == ui::Action::SavePsboxDisplayName);
+        CHECK(ev.textInput == "PSBoxAce");
+        CHECK(app.effectiveLoftDisplayName() == "PSBoxAce");
+        CHECK(!app.wantsTextInput());
+
+        // typeText("Name\r") commits immediately and closes OSK
+        app.openOskDisplayName();
+        for (int i = 0; i < 16; ++i) {
+            ui::NavInput bs;
+            bs.square = true;
+            bs.nowMs = 530 + static_cast<uint64_t>(i);
+            app.handle(bs);
+        }
+        app.typeText("NameTwo\r");
+        CHECK(!app.wantsTextInput());
+        CHECK(app.effectiveLoftDisplayName() == "NameTwo");
+
+        // Controller OSK navigation on Screen::AccountCenter: pressing accept routes to handleOskModal (not handleAccountCenter)
+        app.openOskDisplayName();
+        for (int i = 0; i < 16; ++i) {
+            ui::NavInput bs;
+            bs.square = true;
+            bs.nowMs = 550 + static_cast<uint64_t>(i);
+            app.handle(bs);
+        }
+        app.typeText("PadAce");
+        for (int i = 0; i < 3; ++i) {
+            ui::NavInput d;
+            d.down = true;
+            d.nowMs = 570 + static_cast<uint64_t>(i);
+            app.handle(d);  // row 1 -> 2 -> 3 -> 4 (action row)
+        }
+        for (int i = 0; i < 3; ++i) {
+            ui::NavInput r;
+            r.right = true;
+            r.nowMs = 580 + static_cast<uint64_t>(i);
+            app.handle(r);  // col 0 -> 1 -> 2 -> 3 (Save)
+        }
+        ui::NavInput padSave;
+        padSave.accept = true;
+        padSave.nowMs = 590;
+        const auto padEv = app.handle(padSave);
+        CHECK(padEv.action == ui::Action::SavePsboxDisplayName);
+        CHECK(padEv.textInput == "PadAce");
+        CHECK(!app.wantsTextInput());
+        CHECK(app.effectiveLoftDisplayName() == "PadAce");
+
+        // P1: Touch/mouse hit-testing across OSK character keys, Shift (uppercase), Space, Delete, Clear, Save, Cancel
+        app.openOskDisplayName();
+        app.render(canvas, 595);
+        auto clickChar = [&](int r, int col) {
+            return app.onMouseDown(446 + col * 104 + 46, 366 + r * 84 + 36, 1);
+        };
+        auto clickAction = [&](int col) {
+            return app.onMouseDown(446 + col * 173 + 80, 714 + 33, 1);
+        };
+        clickAction(2);          // Clear
+        clickAction(5);          // Shift ON -> uppercase
+        clickChar(1, 9);         // 'P'
+        clickAction(5);          // Shift OFF -> lowercase
+        clickChar(2, 1);         // 's'
+        clickChar(2, 0);         // 'a' (will delete)
+        clickAction(1);          // Delete -> removes 'a'
+        clickAction(0);          // Space
+        clickChar(0, 4);         // '5'
+        const auto mouseSave = clickAction(3);  // Save
+        CHECK(mouseSave.action == ui::Action::SavePsboxDisplayName);
+        CHECK(mouseSave.textInput == "Ps 5");
+        CHECK(!app.wantsTextInput());
+        CHECK(app.effectiveLoftDisplayName() == "Ps 5");
+
+        // Touch/mouse Cancel closes without saving + controller Triangle toggles Shift
+        app.openOskDisplayName();
+        app.render(canvas, 598);
+        clickAction(2);  // Clear
+        ui::NavInput tri;
+        tri.triangle = true;
+        tri.nowMs = 599;
+        app.handle(tri);  // Shift ON
+        ui::NavInput pressQ;
+        pressQ.accept = true;
+        pressQ.nowMs = 600;
+        app.handle(pressQ);  // row 1, col 0 -> 'Q'
+        clickAction(4);      // Cancel
+        CHECK(!app.wantsTextInput());
+        CHECK(app.effectiveLoftDisplayName() == "Ps 5");
+
+        // OSK touch/mouse works BEFORE first render, hover tracks keys, and right-click cancels cleanly
+        ui::AppUi freshOsk(fonts, images);
+        ui::AccountUiStatus oskSt;
+        oskSt.psboxUserId = "psbox-abcdef012345";
+        freshOsk.setAccountStatus(oskSt);
+        freshOsk.showAccountCenter();
+        freshOsk.openOskDisplayName();  // Note: NO render() call before tapping!
+        auto tapChar = [&](int r, int col) {
+            return freshOsk.onMouseDown(446 + col * 104 + 46, 366 + r * 84 + 36, 1);
+        };
+        auto tapAction = [&](int col) {
+            return freshOsk.onMouseDown(446 + col * 173 + 80, 714 + 33, 1);
+        };
+        freshOsk.onMouseMove(446 + 0 * 104 + 46, 366 + 1 * 84 + 36);
+        tapAction(2);  // Clear
+        tapAction(5);  // Shift ON
+        tapChar(1, 0); // 'Q'
+        tapAction(5);  // Shift OFF
+        tapChar(2, 0); // 'a'
+        const auto preRenderSave = tapAction(3);  // Save
+        CHECK(preRenderSave.action == ui::Action::SavePsboxDisplayName && preRenderSave.textInput == "Qa");
+        CHECK(!freshOsk.wantsTextInput());
+
+        // Right-click cancels OSK modal; a second right-click exits AccountCenter back to Home
+        freshOsk.openOskDisplayName();
+        CHECK(freshOsk.wantsTextInput());
+        freshOsk.onMouseDown(200, 200, 3);
+        CHECK(!freshOsk.wantsTextInput());
+        CHECK(freshOsk.screen() == ui::Screen::AccountCenter);
+        freshOsk.onMouseDown(200, 200, 3);
+        CHECK(freshOsk.screen() == ui::Screen::Home);
+    }
+
+    // 4b. Gate 2: Back on Screen::SignIn (GFN & Xbox) emits Action::CancelSignIn
+    {
+        ui::AccountUiStatus st;
+        st.xboxConnected = false;
+        st.gfnConnected = true;
+        app.setAccountStatus(st);
+
+        ui::UiCaps desktop;
+        desktop.openUrl = true;
+        app.setCaps(desktop);
+        const std::string verification = "https://login.nvidia.com/activate?user_code=GFN-1234";
+        app.showSignInProvider(provider::ProviderKind::GeForceNow, "GFN-1234", verification);
+        app.render(canvas, 590);
+        ui::NavInput openBrowser;
+        openBrowser.accept = true;
+        const auto opened = app.handle(openBrowser);
+        CHECK(opened.action == ui::Action::OpenUrl && opened.url == verification);
+        CHECK(!app.wantsModalTextInput());
+        app.setCaps({});
+        CHECK(app.handle(openBrowser).action == ui::Action::None);
+        CHECK(!app.wantsModalTextInput());
+        CHECK(app.screen() == ui::Screen::SignIn);
+        ui::NavInput back;
+        back.back = true;
+        back.nowMs = 600;
+        CHECK(app.handle(back).action == ui::Action::CancelSignIn);
+        CHECK(app.screen() == ui::Screen::AccountCenter);
+
+        st.gfnConnected = false;
+        app.setAccountStatus(st);
+        app.showSignIn("XBOX-5678", "https://www.microsoft.com/link");
+        CHECK(app.screen() == ui::Screen::SignIn);
+        back.nowMs = 610;
+        CHECK(app.handle(back).action == ui::Action::CancelSignIn);
+        CHECK(app.screen() == ui::Screen::Onboarding);
+    }
+
+    // 4c. Gate 2: Settings mouse-wheel & hit-testing when xboxConnected == false never selects hidden Xbox rows
+    {
+        ui::UiCaps caps;
+        app.setCaps(caps);
+        ui::AccountUiStatus noXbox;
+        noXbox.xboxConnected = false;
+        noXbox.gfnConnected = true;
+        app.setAccountStatus(noXbox);
+
+        app.showHome();
+        ui::NavInput opts;
+        opts.options = true;
+        opts.nowMs = 620;
+        app.handle(opts);
+        CHECK(app.screen() == ui::Screen::Settings);
+        app.render(canvas, 625);
+
+        const auto visNoXbox = ui::visibleSettingsRows(caps, false);
+        const auto visWithXbox = ui::visibleSettingsRows(caps, true);
+        CHECK(visNoXbox.size() < visWithXbox.size());
+
+        // Scroll down hard with wheel, then click/tap down the visible column; focus must never hit hidden Xbox rows
+        for (int s = 0; s < 12; ++s) {
+            app.onMouseWheel(0.0f, -5.0f);
+            app.render(canvas, 630 + static_cast<uint64_t>(s));
+            for (int y = 220; y <= 920; y += 60) {
+                app.onMouseDown(240, y, 1);
+                const int focused = app.settingsFocus();
+                CHECK(focused != 2 && focused != 8 && focused != 17 && focused != 24 && focused != 25 && focused != 27);
+            }
+        }
+        // Reset back to Home cleanly
+        ui::NavInput back;
+        back.back = true;
+        back.nowMs = 660;
+        app.handle(back);
+    }
+
+    // 5. GFN playability (no Xbox subscription needed) & Xbox enrichment skip for "gfn:..."
+    {
+        ui::AccountUiStatus gfnOnly;
+        gfnOnly.gfnConnected = true;
+        gfnOnly.gfnDisplayName = "PlayerGFN";
+        app.setAccountStatus(gfnOnly);
+        app.setSubscription("");
+        app.setMembership(false);
+
+        ui::GameTile gfnTile;
+        gfnTile.productId = "gfn:2001";
+        gfnTile.titleId = "gfn:2001";
+        gfnTile.providerGameId = "2001";
+        gfnTile.name = "Fortnite";
+        gfnTile.playable = true;
+        gfnTile.freeToPlay = true;
+        gfnTile.provider = provider::ProviderKind::GeForceNow;
+
+        ui::GameTile gfnLocked;
+        gfnLocked.productId = "gfn:2003";
+        gfnLocked.name = "Starfield GFN";
+        gfnLocked.playable = false;
+        gfnLocked.purchasable = true;
+        gfnLocked.provider = provider::ProviderKind::GeForceNow;
+
+        CHECK(app.isEffectivePlayable(gfnTile));
+        CHECK(!app.isEffectivePlayable(gfnLocked));
+
+        ui::GameRow row;
+        row.title = "GeForce NOW";
+        row.tiles = {gfnTile, gfnLocked};
+        app.setCatalogState({row}, {}, {gfnLocked}, true, false, {gfnTile, gfnLocked}, {gfnTile, gfnLocked});
+        app.showHome();
+
+        CHECK(app.catalogForTrophySync().empty());
+        CHECK(app.pricesWanted(10, false).empty());
+        CHECK(app.detailWanted(1000).empty());
+        CHECK(app.heroWanted(1000).empty());
+        CHECK(app.queueWanted(1000).empty());
+
+        ui::NavInput accept;
+        accept.accept = true;
+        accept.nowMs = 1010;
+        app.handle(accept);
+        CHECK(app.screen() == ui::Screen::Details);
+
+        accept.nowMs = 1020;
+        const auto ev = app.handle(accept);
+        CHECK(ev.action == ui::Action::Play);
+        CHECK(ev.game.productId == "gfn:2001");
+
+        // P1: Non-F2P PC-store GFN game (playable=true, purchasable=true) renders Play + store pill and launches
+        ui::GameTile gfnPcStore;
+        gfnPcStore.productId = "gfn:2004";
+        gfnPcStore.titleId = "7001";
+        gfnPcStore.providerGameId = "2004";
+        gfnPcStore.name = "Alan Wake 2";
+        gfnPcStore.storePlatform = "EPIC";
+        gfnPcStore.playable = true;
+        gfnPcStore.purchasable = true;
+        gfnPcStore.provider = provider::ProviderKind::GeForceNow;
+        CHECK(app.isEffectivePlayable(gfnPcStore));
+        app.showDetails(gfnPcStore);
+        app.render(canvas, 1030);
+        accept.nowMs = 1040;
+        const auto pcPlay = app.handle(accept);
+        CHECK(pcPlay.action == ui::Action::Play && pcPlay.game.productId == "gfn:2004");
+    }
+    ui::setLanguage(prevLang);
+}
+
+extern const unsigned char xc_icon_kbm_png[];
+extern const std::size_t xc_icon_kbm_png_size;
+
+static void testKbmEmbeddedIcon() {
+    CHECK(::xc_icon_kbm_png_size > 16);
+    std::string bytes(reinterpret_cast<const char*>(::xc_icon_kbm_png), ::xc_icon_kbm_png_size - 1);
+    ui::Image img;
+    CHECK(ui::decodeImage(bytes, img));
+    CHECK(img.w > 0 && img.h > 0 && img.w > img.h);
+    size_t opaque = 0, transparent = 0;
+    for (uint32_t px : img.px) {
+        const uint8_t a = static_cast<uint8_t>(px >> 24);
+        if (a > 200) ++opaque;
+        else if (a == 0) ++transparent;
+    }
+    CHECK(opaque > 100 && transparent > 100);
+
+    // Ensure card & details render cleanly with mouseKeyboard=true
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+    ui::GameTile kbmTile;
+    kbmTile.titleId = "100028911";
+    kbmTile.productId = "gfn:100028911";
+    kbmTile.name = "The Forest";
+    kbmTile.playable = true;
+    kbmTile.mouseKeyboard = true;
+    kbmTile.provider = provider::ProviderKind::GeForceNow;
+    app.showDetails(kbmTile);
+    ui::Canvas c(1920, 1080);
+    app.render(c, 1000);
+    bool anyWhite = false;
+    for (int y = 0; y < 1080 && !anyWhite; ++y)
+        for (int x = 0; x < 1920; ++x)
+            if ((c.data()[static_cast<size_t>(y) * 1920 + x] & 0x00FFFFFFu) > 0x00C0C0C0u) {
+                anyWhite = true;
+                break;
+            }
+    CHECK(anyWhite);
+}
+
 void runUiTests() {
     testStrings();
     testAccentColor();
@@ -1915,4 +2516,6 @@ void runUiTests() {
     testXboxServicePlayErrorFormatting();
     testWave6DisplayLayoutSafeAreaHandheldAndTouchTargets();
     testCanvasAndFontWebosPerfEquivalence();
+    testMultiProviderM4Ui();
+    testKbmEmbeddedIcon();
 }
