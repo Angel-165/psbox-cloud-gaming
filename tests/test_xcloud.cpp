@@ -2389,7 +2389,16 @@ static void testGfnClientCatalogAndTile() {
         CHECK(matchesStoreFilter(games[1], "all"));
         CHECK(matchesStoreFilter(games[1], "steam"));
         CHECK(matchesStoreFilter(games[1], "epic"));
+        CHECK(matchesStoreFilter(games[1], "gog,epic"));
+        CHECK(!matchesStoreFilter(games[1], "gog,ubisoft"));
         CHECK(!matchesStoreFilter(games[1], "ubisoft"));
+        const auto savedGenreLang = ui::language();
+        ui::setLanguage(ui::Language::English);
+        CHECK(ui::localizeGenre("FIRST_PERSON_SHOOTER") == "First-Person Shooter");
+        ui::setLanguage(ui::Language::PortugueseBR);
+        CHECK(ui::localizeGenre("FIRST_PERSON_SHOOTER") == "Tiro em primeira pessoa");
+        CHECK(ui::localizeGenre("CUSTOM_NEW_GENRE") == "Custom New Genre");
+        ui::setLanguage(savedGenreLang);
 
         const ui::GameTile f2pFree = toGameTile(games[0], policyForTier(GfnTier::Free));
         CHECK(f2pFree.productId == "gfn:1001");

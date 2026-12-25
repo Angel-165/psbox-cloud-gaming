@@ -51,6 +51,7 @@ public:
     std::string fit(std::string_view text, int px, int maxWidth) const;
 
     void setScale(float s) const { uiScale_ = (s > 0.1f) ? s : 1.0f; }
+    void setFallback(const Font* fallback) { fallback_ = fallback; }
     float scale() const { return uiScale_; }
     int scaledPx(int px) const;
 
@@ -59,6 +60,7 @@ private:
         int w = 0, h = 0, xoff = 0, yoff = 0, advance = 0;
         std::vector<uint8_t> bitmap;
     };
+    bool rasterizeCodepoint(uint32_t cp, int px, Glyph& out) const;
     using Latin1Page = std::array<const Glyph*, 256>;
     Latin1Page* glyphPageLocked(int px) const;
     const Glyph& glyphLocked(uint32_t codepoint, int px, Latin1Page* page) const;
@@ -71,6 +73,7 @@ private:
     std::unique_ptr<Impl> impl_;
     std::vector<unsigned char> data_;
     bool loaded_ = false;
+    const Font* fallback_ = nullptr;
     mutable float uiScale_ = 1.0f;
     mutable std::mutex mutex_;
     mutable std::unordered_map<uint64_t, Glyph> cache_;
@@ -80,6 +83,8 @@ private:
 // The three weights the UI uses.
 struct Fonts {
     Font regular, semibold, bold;
+    // Optional fallback font (e.g. NanumGothic-Regular.ttf for Hangul/Korean glyphs).
+    Font cjkFallback;
     // The console's own icon font (keyboard and mouse, controller...), read
     // from the system at run time, never shipped; hasIcons false without it.
     Font icons;

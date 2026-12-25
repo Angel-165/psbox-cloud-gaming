@@ -1,14 +1,104 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
 #include "ui/pad_icons.h"
+#include "ui/image_cache.h"
 #include "ui/svg_icon.h"
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 
+extern const unsigned char xc_icon_kbm_png[];
+extern const std::size_t xc_icon_kbm_png_size;
+extern const unsigned char xc_icon_pad_png[];
+extern const std::size_t xc_icon_pad_png_size;
+
 namespace xc::ui {
+
+namespace {
+
+bool drawTintedEmbeddedIcon(Canvas& c, int x, int y, int w, int boxH, Color col,
+                            bool& loaded, Image& src, std::map<std::pair<int, uint32_t>, Image>& cache,
+                            const unsigned char* data, std::size_t dataSize) {
+    if (!loaded) {
+        loaded = true;
+        if (dataSize > 1) {
+            std::string bytes(reinterpret_cast<const char*>(data), dataSize - 1);
+            decodeImage(bytes, src);
+        }
+    }
+    if (src.w <= 0 || src.h <= 0 || src.px.empty() || w <= 0 || boxH <= 0) return false;
+
+    const float scale = std::min(static_cast<float>(w) / static_cast<float>(src.w),
+                                 static_cast<float>(boxH) / static_cast<float>(src.h));
+    const int dstW = std::max(1, static_cast<int>(std::lround(static_cast<float>(src.w) * scale)));
+    const int dstH = std::max(1, static_cast<int>(std::lround(static_cast<float>(src.h) * scale)));
+    const uint32_t colorKey = col;
+    const uint32_t cr = col & 0xFFu;
+    const uint32_t cg = (col >> 8) & 0xFFu;
+    const uint32_t cb = (col >> 16) & 0xFFu;
+    const uint32_t ca = (col >> 24) & 0xFFu;
+    const auto key = std::make_pair(dstW, colorKey);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        if (cache.size() >= 32) cache.clear();
+        Image out;
+        out.w = dstW;
+        out.h = dstH;
+        out.opaque = false;
+        out.px.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH), 0);
+        for (int dy = 0; dy < dstH; ++dy) {
+            const int sy = std::min(src.h - 1, (dy * src.h) / dstH);
+            for (int dx = 0; dx < dstW; ++dx) {
+                const int sx = std::min(src.w - 1, (dx * src.w) / dstW);
+                const uint32_t p = src.px[static_cast<size_t>(sy) * static_cast<size_t>(src.w) + static_cast<size_t>(sx)];
+                const uint32_t pr = p & 0xFFu;
+                const uint32_t pg = (p >> 8) & 0xFFu;
+                const uint32_t pb = (p >> 16) & 0xFFu;
+                const uint32_t pa = (p >> 24) & 0xFFu;
+                if (pa == 0) continue;
+                const uint32_t lum = (pr * 77u + pg * 150u + pb * 29u) >> 8;
+                // Keep crisp pixel-art shading while tinting towards player color.
+                const uint32_t oa = (pa * ca) / 255u;
+                const uint32_t or_ = std::min(255u, (cr * (80u + lum)) / 255u);
+                const uint32_t og = std::min(255u, (cg * (80u + lum)) / 255u);
+                const uint32_t ob = std::min(255u, (cb * (80u + lum)) / 255u);
+                out.px[static_cast<size_t>(dy) * static_cast<size_t>(dstW) + static_cast<size_t>(dx)] =
+                    rgba(static_cast<uint8_t>(or_), static_cast<uint8_t>(og), static_cast<uint8_t>(ob), static_cast<uint8_t>(oa));
+            }
+        }
+        it = cache.emplace(key, std::move(out)).first;
+    }
+    const int drawX = x + (w - it->second.w) / 2;
+    const int drawY = y + (boxH - it->second.h) / 2;
+    c.drawImage(it->second, drawX, drawY);
+    return true;
+}
+
+bool drawTintedKbmIcon(Canvas& c, int x, int y, int w, int boxH, Color col) {
+    static std::mutex s_mu;
+    static bool s_loaded = false;
+    static Image s_src;
+    static std::map<std::pair<int, uint32_t>, Image> s_cache;
+    std::lock_guard<std::mutex> lock(s_mu);
+    return drawTintedEmbeddedIcon(c, x, y, w, boxH, col, s_loaded, s_src, s_cache,
+                                  ::xc_icon_kbm_png, ::xc_icon_kbm_png_size);
+}
+
+bool drawTintedPadIcon(Canvas& c, int x, int y, int w, int boxH, Color col) {
+    static std::mutex s_mu;
+    static bool s_loaded = false;
+    static Image s_src;
+    static std::map<std::pair<int, uint32_t>, Image> s_cache;
+    std::lock_guard<std::mutex> lock(s_mu);
+    return drawTintedEmbeddedIcon(c, x, y, w, boxH, col, s_loaded, s_src, s_cache,
+                                  ::xc_icon_pad_png, ::xc_icon_pad_png_size);
+}
+
+}  // namespace
 
 Color playerColor(int index) {
     switch (index) {
@@ -97,10 +187,17 @@ int padIconHeight(int w) { return w * 7 / 10 + 4 + w * 3 / 10; }
 
 void drawPadIcon(Canvas& c, const Font& font, int x, int y, int w, int index, bool connected, Color background) {
     const float W = static_cast<float>(w), H = W * 0.7f, X = static_cast<float>(x), Y = static_cast<float>(y);
+    Color body = connected ? playerColor(index) : rgba(70, 70, 70);
+    if (drawTintedPadIcon(c, x, y, w, static_cast<int>(H), body)) {
+        std::string n = std::to_string(index + 1);
+        int npx = w * 3 / 10;
+        font.draw(c, n, x + (w - font.measure(n, npx)) / 2, y + static_cast<int>(H) + 4, npx,
+                  connected ? rgba(255, 255, 255) : rgba(110, 110, 110));
+        return;
+    }
     auto px = [&](float f) { return X + f * W; };
     auto py = [&](float f) { return Y + f * H; };
     // Opaque even when dim: overlapping translucent parts would show seams.
-    Color body = connected ? playerColor(index) : rgba(70, 70, 70);
     // A DualSense from the front: the body, its two grips, and the controls
     // cut out of it in the background's colour.
     c.fillRect({static_cast<int>(px(0.05f)), static_cast<int>(py(0.04f)), static_cast<int>(W * 0.90f),
@@ -164,15 +261,26 @@ void drawSlotIcon(Canvas& c, const Font& font, int x, int y, int w, int index, c
     Color col = on ? playerColor(index) : rgba(70, 70, 70);
     if (isPhone) {
         drawPhoneGlyph(c, x, y, w, col, background);
+    } else if (isKb) {
+        if (!drawTintedKbmIcon(c, x, y, w, w * 7 / 10, col)) {
+            if (icons) {
+                int px2 = w * 9 / 10;
+                icons->draw(c, kIconKeyboardMouse, x + (w - icons->measure(kIconKeyboardMouse, px2)) / 2, y - w / 10, px2, col);
+            } else {
+                int kh = w * 10 / 24;
+                int top = y + (w * 7 / 10 - kh) / 2;
+                drawKeyboardGlyph(c, x, top, w * 3 / 4, col);
+                c.fillRect({x + w * 3 / 4 + w / 16, top + kh / 6, w / 6, kh * 5 / 6}, col, w / 12);  // the mouse
+            }
+        }
+    } else if (drawTintedPadIcon(c, x, y, w, w * 7 / 10, col)) {
+        // Player-colored PixelLab gamepad UI icon.
     } else if (icons) {
-        const char* glyph = isKb ? kIconKeyboardMouse : kIconGamepad;
         int px2 = w * 9 / 10;  // as wide as a pad, centred on its height
-        icons->draw(c, glyph, x + (w - icons->measure(glyph, px2)) / 2, y - w / 10, px2, col);
+        icons->draw(c, kIconGamepad, x + (w - icons->measure(kIconGamepad, px2)) / 2, y - w / 10, px2, col);
     } else {
-        int kh = w * 10 / 24;
-        int top = y + (w * 7 / 10 - kh) / 2;
-        drawKeyboardGlyph(c, x, top, w * 3 / 4, col);
-        c.fillRect({x + w * 3 / 4 + w / 16, top + kh / 6, w / 6, kh * 5 / 6}, col, w / 12);  // the mouse
+        drawPadIcon(c, font, x, y, w, index, slot.connected, background);
+        return;
     }
     std::string n = std::to_string(index + 1);
     int npx = w * 3 / 10;

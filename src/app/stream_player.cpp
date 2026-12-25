@@ -1242,7 +1242,7 @@ struct StreamPlayer::Impl {
             !platform::startThread(audioThread, [this] { audioLoop(); }, 1u << 20) ||
             !platform::startThread(inputThread, [this] { inputLoop(); }, 256u << 10)) {
             err = "could not start the media threads";
-            running = false;
+            end(err);
             return false;
         }
         if (!current()->start(err)) {

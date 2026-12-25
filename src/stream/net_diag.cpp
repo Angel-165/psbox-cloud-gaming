@@ -182,11 +182,16 @@ void beaconLoop() {
             nextSummary = now + 60000000;
             if (got[0] + got[1] + got[2] + got[3]) {
                 char line[256];
-                int o = 0;
-                for (int c = 0; c < 4; ++c)
-                    o += std::snprintf(line + o, sizeof line - o, " %s %llu (%llu lost, longest wait %llu ms)", kClass[c],
-                                       static_cast<unsigned long long>(got[c]), static_cast<unsigned long long>(lost[c]),
-                                       static_cast<unsigned long long>(longest[c] / 1000));
+                line[0] = '\0';
+                size_t o = 0;
+                for (int c = 0; c < 4 && o < sizeof line - 1; ++c) {
+                    const int n = std::snprintf(line + o, sizeof line - o, " %s %llu (%llu lost, longest wait %llu ms)",
+                                                kClass[c], static_cast<unsigned long long>(got[c]),
+                                                static_cast<unsigned long long>(lost[c]),
+                                                static_cast<unsigned long long>(longest[c] / 1000));
+                    if (n <= 0) break;
+                    o = std::min(sizeof line - 1, o + static_cast<size_t>(n));
+                }
                 XC_LOGI("netdiag: beacons in the last 60 s:%s", line);
             }
             for (int c = 0; c < 4; ++c) got[c] = lost[c] = longest[c] = 0;

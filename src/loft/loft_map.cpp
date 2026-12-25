@@ -1493,6 +1493,8 @@ const std::vector<AvatarOptionSpec>& avatarOptionsCatalog() {
         AvatarOptionSpec{"bald", "hair", "Careca", "Visual totalmente raspado.", Currency::Gold, 100, false},
         AvatarOptionSpec{"long", "hair", "Longo", "Cabelo comprido solto.", Currency::Gold, 100, false},
         AvatarOptionSpec{"ponytail", "hair", "Rabo de Cavalo", "Cabelo preso atrás.", Currency::Gold, 100, false},
+        AvatarOptionSpec{"wavy", "hair", "Ondulado", "Cabelo ondulado com franja leve.", Currency::Gold, 100, false},
+        AvatarOptionSpec{"twin_buns", "hair", "Coques Duplos", "Penteado estiloso com dois coques.", Currency::Gold, 100, false},
         // Eyes (pure eye & brow expressions — completely separate from Mouths & Accessories; all eye colors 0G!)
         AvatarOptionSpec{"classic", "eye", "Clássico", "Olhos expressivos estilo arte conceitual.", Currency::Gold, 0, true},
         AvatarOptionSpec{"wide", "eye", "Aberto", "Olhos grandes e brilhantes.", Currency::Gold, 100, false},
@@ -1504,6 +1506,8 @@ const std::vector<AvatarOptionSpec>& avatarOptionsCatalog() {
         AvatarOptionSpec{"cool", "eye", "Confiante", "Olhar semi-cerrado afiado e estiloso.", Currency::Gold, 100, false},
         AvatarOptionSpec{"lashes", "eye", "Cílios Longos", "Olhar elegante com cílios laterais destacados.", Currency::Gold, 100, false},
         AvatarOptionSpec{"sleepy", "eye", "Sonolento", "Olhar calmo lo-fi de pálpebras baixas.", Currency::Gold, 100, false},
+        AvatarOptionSpec{"girl", "eye", "Feminino", "Rosto feminino delicado com cílios curvados e bochechas rosadas.", Currency::Gold, 0, true},
+        AvatarOptionSpec{"anime", "eye", "Estelar", "Olhos grandes estilo anime com brilho estelar.", Currency::Gold, 100, false},
         // Mouths (independent layer combinable with ANY eye style — all 10 mouths 100% free!)
         AvatarOptionSpec{"calm", "mouth", "Calma", "Expressão serena padrão.", Currency::Gold, 0, true},
         AvatarOptionSpec{"smile", "mouth", "Sorriso", "Sorriso leve e amigável.", Currency::Gold, 0, true},
@@ -1541,11 +1545,9 @@ const std::vector<AvatarOptionSpec>& avatarOptionsCatalog() {
         AvatarOptionSpec{"headset", "accessory", "Headset", "Headset gamer com LED.", Currency::Gold, 200, false},
         AvatarOptionSpec{"cap", "accessory", "Boné", "Boné casual estiloso.", Currency::Gold, 200, false},
         AvatarOptionSpec{"santa_beard", "accessory", "Barba Branca", "Barba branca de Papai Noel.", Currency::Gold, 200, false},
-        // Emotes
-        AvatarOptionSpec{"wave", "emote", "Acenar", "Acena amigavelmente para os amigos.", Currency::Gold, 0, true},
-        AvatarOptionSpec{"heart", "emote", "Coração", "Mostra um coração flutuante.", Currency::Gold, 0, true},
-        AvatarOptionSpec{"dance", "emote", "Dançar", "Passinhos animados de comemoração.", Currency::Gold, 300, false},
-        AvatarOptionSpec{"cool", "emote", "Estiloso", "Pose confiante com brilho.", Currency::Gold, 150, false}
+        AvatarOptionSpec{"bow", "accessory", "Laço", "Laço delicado de fita no cabelo.", Currency::Gold, 200, false},
+        AvatarOptionSpec{"round_glasses", "accessory", "Óculos Redondo", "Armação redonda retrô estilosa.", Currency::Gold, 200, false},
+        AvatarOptionSpec{"scarf", "accessory", "Cachecol", "Cachecol aconchegante de inverno.", Currency::Gold, 200, false}
     };
     return kOptions;
 }
@@ -2866,6 +2868,9 @@ bool LoftMap::loadFromJson(const std::string& jsonString) {
         }
         next.wallet_.roomLightOn = w["roomLightOn"].asBool(false);
         next.wallet_.showMatchIndicators = w["showMatchIndicators"].asBool(true);
+        next.wallet_.musicEnabled = w["musicEnabled"].asBool(true);
+        next.wallet_.avatarName = w["avatarName"].str();
+        next.wallet_.accountId = static_cast<int>(w["accountId"].asInt(-1));
         next.wallet_.visitedLoft = w["visitedLoft"].asBool(true);
         next.wallet_.p2pRoomCode = w["p2pRoomCode"].str();
         next.wallet_.transactions.clear();
@@ -3180,6 +3185,9 @@ std::string LoftMap::saveToJson() const {
     walletVal.set("minigameHourlyAwards", std::move(hourlyArr));
     walletVal.set("roomLightOn", wallet_.roomLightOn);
     walletVal.set("showMatchIndicators", wallet_.showMatchIndicators);
+    walletVal.set("musicEnabled", wallet_.musicEnabled);
+    if (!wallet_.avatarName.empty()) walletVal.set("avatarName", wallet_.avatarName);
+    if (wallet_.accountId >= 0) walletVal.set("accountId", wallet_.accountId);
     walletVal.set("visitedLoft", wallet_.visitedLoft);
     walletVal.set("p2pRoomCode", wallet_.p2pRoomCode);
 

@@ -11,4 +11,5 @@ void refresh(const Fetch& fetch);
 void poll(const Fetch& fetch);
 const ui::Image* requestImage(const std::string& key, bool retry = false);
 bool failed(const std::string& key);
+void releaseCaches();
 }

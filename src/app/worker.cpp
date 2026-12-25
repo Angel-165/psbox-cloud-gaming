@@ -130,6 +130,7 @@ void syncUiAccountStatus() {
     st.gfnUserId = snap.gfnUserId;
     st.gfnTier = snap.gfnTier;
     st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
+    st.gfnLinkedStores = snap.gfnLinkedStores;
     st.psboxDisplayName = snap.psboxDisplayName;
     st.psboxUserId = snap.psboxUserId;
     g_ui->setAccountStatus(st);
@@ -161,11 +162,13 @@ void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, 
             s.gfnUserId = p.userId;
             s.gfnTier = gfnTierLabel(p.tier);
             s.gfnMaxSessionSeconds = p.maxSessionSeconds;
+            s.gfnLinkedStores = p.linkedStores;
         } else {
             s.gfnDisplayName.clear();
             s.gfnUserId.clear();
             s.gfnTier.clear();
             s.gfnMaxSessionSeconds = 3600;
+            s.gfnLinkedStores.clear();
         }
     });
     syncUiAccountStatus();
@@ -243,6 +246,27 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
 bool signInGfnInteractive(auth::GfnAuthManager& gfnAm) {
     const std::string previousUserId = gfnAm.profile().userId;
     std::string err;
+
+    // Try silent token refresh first so "Reconnect" renews an existing session
+    // instead of immediately kicking the user out to the interactive login screen.
+    if (gfnAm.signedIn() || gfnAm.hasStoredAccount()) {
+        std::string refreshErr;
+        if (gfnAm.ensureFresh(refreshErr, /*forceRefresh=*/true)) {
+            std::string entErr;
+            gfnAm.fetchEntitlements(entErr);
+            updateGfnStatusFromAuth(gfnAm, true, false);
+            loadGfnCatalog(gfnAm, true, false);
+            const std::string label = gfnAm.profile().displayName.empty()
+                                          ? g_ui->effectiveLoftDisplayName()
+                                          : gfnAm.profile().displayName;
+            platform::notify(ui::trf(ui::Str::SignedInGfnAs, label));
+            XC_LOGI("gfn auth: silent reconnect succeeded");
+            return true;
+        }
+        XC_LOGW("gfn auth: silent reconnect failed (%s); falling back to interactive login",
+                refreshErr.c_str());
+    }
+
     auto onCode = [](const std::string& code, const std::string& url) {
         g_ui->showSignInProvider(provider::ProviderKind::GeForceNow, code, url);
     };

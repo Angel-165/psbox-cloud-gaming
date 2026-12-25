@@ -16,6 +16,7 @@ using Fetch = std::function<json::Value(json::Value)>;
 void refresh(const Fetch& fetch);
 bool poll(const Fetch& fetch);
 const ui::Image* requestSprite(const std::string& spriteName);
+void releaseCaches();
 void resetForTests();
 
 } // namespace xc::loft::dynamic_media

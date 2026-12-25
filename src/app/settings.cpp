@@ -65,13 +65,38 @@ int parseSafeArea(const json::Value& v, int fallback) {
 }
 
 std::string normalizeGfnStore(const std::string& raw) {
-    size_t start = 0;
-    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
-    size_t end = raw.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
-    std::string out = raw.substr(start, end - start);
-    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (out == "all") out.clear();
+    // Supports single store tokens ("steam") and comma-separated multi-store filters ("epic,steam").
+    // Empty or containing "all" normalizes to "" (show all stores).
+    std::vector<std::string> tokens;
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+        size_t comma = raw.find(',', pos);
+        size_t end = (comma == std::string::npos) ? raw.size() : comma;
+        size_t s = pos;
+        while (s < end && std::isspace(static_cast<unsigned char>(raw[s]))) ++s;
+        size_t e = end;
+        while (e > s && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+        if (e > s) {
+            std::string tok = raw.substr(s, e - s);
+            for (char& c : tok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (tok == "all") return {};
+            if (tok == "uplay") tok = "ubisoft";
+            else if (tok == "egs") tok = "epic";
+            else if (tok == "battle.net" || tok == "battle_net") tok = "battlenet";
+            if (std::find(tokens.begin(), tokens.end(), tok) == tokens.end()) {
+                tokens.push_back(std::move(tok));
+            }
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (tokens.empty()) return {};
+    std::sort(tokens.begin(), tokens.end());
+    std::string out;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i) out.push_back(',');
+        out += tokens[i];
+    }
     return out;
 }
 

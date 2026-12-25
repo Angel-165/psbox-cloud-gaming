@@ -572,7 +572,7 @@ struct AvatarRowDef {
     int heightPx;
 };
 
-constexpr int kAvatarGalleryRowCount = 9;
+constexpr int kAvatarGalleryRowCount = 8;
 constexpr int kAvatarSkinRowIdx = kAvatarGalleryRowCount;
 constexpr int kAvatarSaveRowIdx = kAvatarSkinRowIdx + 1;
 constexpr int kAvatarTotalRowCount = kAvatarSaveRowIdx + 1;
@@ -583,7 +583,7 @@ constexpr int kAvatarCardHeight = 98;
 constexpr int kAvatarCardGap = 7;
 constexpr int kAvatarCardPitch = kAvatarCardHeight + kAvatarCardGap;
 
-// Right-pane order: Cabelo -> Olhos -> Boca -> Roupa -> Calca -> Sapato -> Acessorios -> Fantasias -> Emotes
+// Right-pane order: Cabelo -> Olhos -> Boca -> Roupa -> Calca -> Sapato -> Acessorios -> Fantasias
 // Left preview pane: Cor da Pele (8 natural tones + HSL) -> Salvar Avatar
 constexpr std::array<AvatarRowDef, kAvatarTotalRowCount> kAvatarRows = {{
     {AvatarRowKind::CategoryWithColor, "Cabelo",        "hair",      3, kAvatarUnifiedRowH},
@@ -594,7 +594,6 @@ constexpr std::array<AvatarRowDef, kAvatarTotalRowCount> kAvatarRows = {{
     {AvatarRowKind::CategoryWithColor, "Sapato",        "shoe",      6, kAvatarUnifiedRowH},
     {AvatarRowKind::CategoryWithColor, "Acessorios",    "accessory", 2, kAvatarUnifiedRowH},
     {AvatarRowKind::CategoryWithColor, "Fantasias",     "costume",   4, kAvatarUnifiedRowH},
-    {AvatarRowKind::CategoryOnly,      "Emotes",       "emote",    -1, kAvatarUnifiedRowH},
     {AvatarRowKind::LeftSkinPanel,     "Cor da Pele",   "",          0, 0},
     {AvatarRowKind::SaveAction,        "Salvar Avatar", "",         -1, 0},
 }};
@@ -1144,12 +1143,20 @@ ui::Rect matchIndicatorsRow(ui::Rect box) {
     return {box.x + 28, box.y + 244, box.w - 56, 52};
 }
 
+ui::Rect musicToggleRow(ui::Rect box) {
+    return {box.x + 28, box.y + 306, box.w - 56, 52};
+}
+
+ui::Rect avatarNameRow(ui::Rect box) {
+    return {box.x + 28, box.y + 368, box.w - 56, 56};
+}
+
 ui::Rect settingsModalRect(int cw, int ch) {
     if (cw <= 1280) {
         return {16, 84, cw - 32, ch - 98};
     }
-    int w = std::min(900, cw - 80);
-    int h = std::min(704, ch - 160);
+    int w = std::min(920, cw - 80);
+    int h = std::min(780, ch - 120);
     return {(cw - w) / 2, (ch - h) / 2, w, h};
 }
 
@@ -1454,6 +1461,16 @@ struct DailyWheelBackdropCache {
 
 DailyWheelBackdropCache& dailyWheelBackdropCache() {
     static DailyWheelBackdropCache s;
+    return s;
+}
+
+struct UnoBackdropCache {
+    ui::Image img;
+    bool cachedDual = false;
+};
+
+UnoBackdropCache& unoBackdropCache() {
+    static UnoBackdropCache s;
     return s;
 }
 
@@ -2070,6 +2087,12 @@ void LoftScreen::applyOnlineSnapshot(const json::Value& snapshot) {
         auto dynFetch = kartSettlementWriter ? kartSettlementWriter : onlineWriter;
         if (dynFetch) dynamic_media::refresh(dynFetch);
     }
+    if (snapshot["accountId"].isNumber()) {
+        map_.wallet().accountId = static_cast<int>(snapshot["accountId"].asInt(-1));
+    }
+    if (snapshot["avatarName"].isString()) {
+        map_.wallet().avatarName = snapshot["avatarName"].str();
+    }
     const int64_t newFaqVer = snapshot["faqVersion"].asInt(0);
     if (newFaqVer > 0 && newFaqVer != lastFaqServerVersion_) {
         lastFaqServerVersion_ = newFaqVer;
@@ -2652,7 +2675,7 @@ bool LoftScreen::checkout(const std::vector<CartEntry>& cart) {
             return false;
         }
         if (entry.kind == "outfit" || entry.kind == "accessory" || entry.kind == "hair" ||
-            entry.kind == "eye" || entry.kind == "pants" || entry.kind == "shoe" || entry.kind == "emote") {
+            entry.kind == "eye" || entry.kind == "pants" || entry.kind == "shoe") {
             const std::string optKey = entry.kind + ":" + entry.id;
             if (lastSnapshot_["avatarHiddenItems"][optKey].asBool() && !map_.isOptionUnlocked(entry.kind, entry.id)) {
                 showToast(loftText("Um item do carrinho saiu da loja."));
@@ -3468,8 +3491,6 @@ void LoftScreen::openAvatarEditorMode() {
     previewFacing_ = Facing::Down;
     avatarSectionIdx_ = 0; // Focus first right-pane category (Cabelo)
     avatarColIdx_ = avatarEquippedColForRow(draftAvatarCfg_, avatarSectionIdx_, false);
-    draftEmote_.clear();
-    draftEmotes_.clear();
     avatarScrollOffset_ = 0;
     ensureAvatarRowInView(avatarSectionIdx_, avatarColIdx_,
                           avatarModalRect(modalCanvasW(), modalCanvasH()).h - 90, avatarScrollOffset_);
@@ -3480,30 +3501,12 @@ void LoftScreen::openAvatarEditorMode() {
 
 void LoftScreen::cancelAvatarEditorMode() {
     colorPickerOpen_ = false;
-    draftEmote_.clear();
-    draftEmotes_.clear();
     draftAvatarCfg_ = savedAvatarCfg_;
     setMode(Mode::Explore);
 }
 
 std::vector<CartEntry> LoftScreen::pendingAvatarCart() const {
-    auto cart = map_.unownedInAvatarConfig(draftAvatarCfg_);
-    for (const auto& emoteId : draftEmotes_) {
-        if (const auto* emote = findAvatarOption("emote", emoteId)) {
-            if (!map_.isOptionUnlocked("emote", emote->id)) {
-                cart.push_back({"emote", emote->id, loftText(emote->name), emote->currency, emote->price, 1});
-            }
-        }
-    }
-    if (!draftEmote_.empty() &&
-        std::find(draftEmotes_.begin(), draftEmotes_.end(), draftEmote_) == draftEmotes_.end()) {
-        if (const auto* emote = findAvatarOption("emote", draftEmote_)) {
-            if (!map_.isOptionUnlocked("emote", emote->id)) {
-                cart.push_back({"emote", emote->id, loftText(emote->name), emote->currency, emote->price, 1});
-            }
-        }
-    }
-    return cart;
+    return map_.unownedInAvatarConfig(draftAvatarCfg_);
 }
 
 void LoftScreen::commitAvatarOrOpenCart() {
@@ -4180,6 +4183,143 @@ struct LoftScreen::FeedbackSubmission {
     json::Value reply;
     std::atomic<bool> done{false};
 };
+
+struct LoftScreen::AvatarNameSubmission {
+    std::string requestedName;
+    json::Value reply;
+    std::atomic<bool> done{false};
+};
+
+namespace {
+std::string toLowerAsciiSimple(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+    return out;
+}
+}  // namespace
+
+std::string LoftScreen::formattedDisplayName() const {
+    const std::string& av = map_.wallet().avatarName;
+    const std::string& gt = map_.wallet().gamertag;
+    if (!av.empty() && !gt.empty() && toLowerAsciiSimple(av) != toLowerAsciiSimple(gt)) {
+        return av + " (" + gt + ")";
+    }
+    if (!av.empty()) return av;
+    if (!gt.empty()) return gt;
+    return "Player";
+}
+
+void LoftScreen::typeAvatarNameText(std::string_view utf8) {
+    if (pendingAvatarName_) return;
+    avatarNameError_.clear();
+    avatarNameSuggestion_.clear();
+    size_t i = 0;
+    while (i < utf8.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+        if (b0 == '\b' || b0 == 0x7Fu) {
+            popLastUtf8Codepoint(avatarNameInput_);
+            ++i;
+            continue;
+        }
+        if (b0 == '\r' || b0 == '\n') {
+            ++i;
+            continue;
+        }
+        size_t cpLen = 1;
+        if ((b0 & 0xE0u) == 0xC0u) cpLen = 2;
+        else if ((b0 & 0xF0u) == 0xE0u) cpLen = 3;
+        else if ((b0 & 0xF8u) == 0xF0u) cpLen = 4;
+        if (i + cpLen > utf8.size()) break;
+        if (b0 >= 0x20u && utf8CodepointCount(avatarNameInput_) < 24) {
+            avatarNameInput_.append(utf8.data() + i, cpLen);
+        }
+        i += cpLen;
+    }
+}
+
+void LoftScreen::pollAvatarNameSubmission() {
+    if (!pendingAvatarName_ || !pendingAvatarName_->done.load(std::memory_order_acquire)) return;
+    auto sub = std::move(pendingAvatarName_);
+    const auto& reply = sub->reply;
+    if (reply["ok"].asBool(false)) {
+        map_.wallet().avatarName = reply["avatarName"].str(sub->requestedName);
+        if (reply["accountId"].isNumber()) {
+            map_.wallet().accountId = static_cast<int>(reply["accountId"].asInt(map_.wallet().accountId));
+        }
+        saveProfile();
+        avatarNameEditOpen_ = false;
+        avatarNameError_.clear();
+        avatarNameSuggestion_.clear();
+        showToast(loftFormatText("Nome atualizado: %1", formattedDisplayName()), 3500);
+        return;
+    }
+    const std::string err = reply["error"].str();
+    if (err == "name_taken") {
+        avatarNameError_ = loftText("Esse nome já está em uso.");
+        avatarNameSuggestion_ = reply["suggestion"].str();
+        avatarNameModalFocus_ = avatarNameSuggestion_.empty() ? 0 : 1;
+        return;
+    }
+    if (err == "invalid_name") {
+        avatarNameError_ = loftText("Use entre 2 e 24 caracteres.");
+        avatarNameSuggestion_.clear();
+        return;
+    }
+    avatarNameError_ = loftText("Sem conexão com o servidor. Tente novamente.");
+    avatarNameSuggestion_.clear();
+}
+
+bool LoftScreen::submitAvatarNameNow(const std::string& candidate) {
+    pollAvatarNameSubmission();
+    if (pendingAvatarName_) return false;
+    std::string trimmed = candidate;
+    while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
+    if (utf8CodepointCount(trimmed) < 2 || utf8CodepointCount(trimmed) > 24) {
+        avatarNameError_ = loftText("Use entre 2 e 24 caracteres.");
+        avatarNameSuggestion_.clear();
+        return false;
+    }
+    if (!onlineAccount_ || (!kartSettlementWriter && !onlineWriter)) {
+        map_.wallet().avatarName = trimmed;
+        saveProfile();
+        avatarNameEditOpen_ = false;
+        avatarNameError_.clear();
+        avatarNameSuggestion_.clear();
+        showToast(loftFormatText("Nome salvo localmente: %1", formattedDisplayName()), 3500);
+        return true;
+    }
+    json::Value req = json::Value::object();
+    json::Value body = json::Value::object();
+    body.set("name", trimmed);
+    req.set("profileName", std::move(body));
+    auto sub = std::make_shared<AvatarNameSubmission>();
+    sub->requestedName = trimmed;
+    avatarNameError_.clear();
+    avatarNameSuggestion_.clear();
+    if (kartSettlementWriter) {
+        try {
+            std::thread([sub, writer = kartSettlementWriter, r = std::move(req)]() mutable {
+                try {
+                    sub->reply = writer(std::move(r));
+                } catch (...) {
+                }
+                sub->done.store(true, std::memory_order_release);
+            }).detach();
+            pendingAvatarName_ = std::move(sub);
+            return true;
+        } catch (const std::system_error&) {
+            avatarNameError_ = loftText("Erro ao iniciar envio.");
+            return false;
+        }
+    }
+    sub->reply = onlineWriter(std::move(req));
+    sub->done.store(true, std::memory_order_release);
+    pendingAvatarName_ = std::move(sub);
+    pollAvatarNameSubmission();
+    return !avatarNameEditOpen_;
+}
 
 void LoftScreen::pollSupportRefresh() {
     if (!pendingSupportRefresh_ || !pendingSupportRefresh_->done.load(std::memory_order_acquire)) return;
@@ -5459,9 +5599,22 @@ void LoftScreen::update(uint64_t nowMs) {
     pollKartSettlement();
     retryUnconfirmedKartReplayIfNeeded(nowMs);
     pollFeedbackSubmission();
+    pollAvatarNameSubmission();
     pollDailySpinSubmission();
     pollTcgOnlineSubmissions();
     pollSupportRefresh();
+    if (avatarNameImeOpen_) {
+        std::string sysText;
+        const auto st = platform::pollSystemKeyboard(sysText);
+        if (st == platform::KeyboardStatus::Accepted) {
+            avatarNameImeOpen_ = false;
+            avatarNameInput_.clear();
+            typeAvatarNameText(sysText);
+            if (!avatarNameInput_.empty()) submitAvatarNameNow(avatarNameInput_);
+        } else if (st == platform::KeyboardStatus::Cancelled) {
+            avatarNameImeOpen_ = false;
+        }
+    }
     if (feedbackSystemImeOpen_) {
         std::string sysText;
         const auto st = platform::pollSystemKeyboard(sysText);
@@ -5763,34 +5916,6 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
             }
             if (nav.square && pokerObjects_.seatedAtPokerTable(*this)) {
                 pokerObjects_.openWalletModal(*this);
-                break;
-            }
-            if (nav.triangle) {
-                if (avatar_.isSitting()) {
-                    const auto* seat = map_.findPlacedByUid(avatar_.sittingOnUid());
-                    if (seat && !map_.gameAtSeat(*seat).empty()) break;
-                }
-                std::vector<const AvatarOptionSpec*> unlockedEmotes;
-                for (const auto& opt : avatarOptionsCatalog()) {
-                    if (opt.category == "emote" && map_.isOptionUnlocked("emote", opt.id)) {
-                        unlockedEmotes.push_back(&opt);
-                    }
-                }
-                if (!unlockedEmotes.empty()) {
-                    int idx = 0;
-                    for (size_t i = 0; i < unlockedEmotes.size(); ++i) {
-                        if (unlockedEmotes[i]->id == avatar_.activeEmote()) {
-                            idx = static_cast<int>((i + 1) % unlockedEmotes.size());
-                            break;
-                        }
-                    }
-                    const auto* chosen = unlockedEmotes[static_cast<size_t>(idx)];
-                    avatar_.triggerEmote(chosen->id, 3.5f);
-                    showToast(std::string(loftText("Emote: ")) + loftText(chosen->name), 2000);
-                } else {
-                    avatar_.triggerEmote("wave", 3.5f);
-                    showToast(loftText("Emote: Acenar"), 2000);
-                }
                 break;
             }
             break;
@@ -6483,18 +6608,7 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
                     avatarColIdx_ = std::clamp(avatarColIdx_, 0, std::max(0, count - 1));
                     if (avatarColIdx_ < nOpts) {
                         const std::string& chosenId = opts[static_cast<size_t>(avatarColIdx_)]->id;
-                        if (std::string_view(def.category) == "emote") {
-                            draftEmote_ = chosenId;
-                            if (!map_.isOptionUnlocked("emote", chosenId)) {
-                                auto it = std::find(draftEmotes_.begin(), draftEmotes_.end(), chosenId);
-                                if (it == draftEmotes_.end()) {
-                                    draftEmotes_.push_back(chosenId);
-                                } else {
-                                    draftEmotes_.erase(it);
-                                    draftEmote_ = draftEmotes_.empty() ? "" : draftEmotes_.back();
-                                }
-                            }
-                        } else if (std::string* field = avatarStyleFieldForCategory(draftAvatarCfg_, def.category)) {
+                        if (std::string* field = avatarStyleFieldForCategory(draftAvatarCfg_, def.category)) {
                             *field = chosenId;
                             if (std::string_view(def.category) == "costume" && isFullCostumeOutfit(chosenId)) {
                                 if (!map_.isOutfitColorUnlocked(chosenId, draftAvatarCfg_.outfitColor)) {
@@ -6692,8 +6806,6 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
                                 mode_ = Mode::Design;
                             }
                         } else if (cartReturnMode_ == Mode::AvatarEditor) {
-                            draftEmote_.clear();
-                            draftEmotes_.clear();
                             if (pendingAvatarCart().empty()) {
                                 map_.avatarConfig() = draftAvatarCfg_;
                                 savedAvatarCfg_ = draftAvatarCfg_;
@@ -7051,7 +7163,47 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
         }
 
         case Mode::Settings: {
-            const int optionCount = dualScreen_ ? 4 : 3;
+            if (avatarNameEditOpen_) {
+                if (pendingAvatarName_) return true;
+                if (nav.back || nav.esc) {
+                    avatarNameEditOpen_ = false;
+                    avatarNameError_.clear();
+                    avatarNameSuggestion_.clear();
+                    break;
+                }
+                const bool hasSug = !avatarNameSuggestion_.empty();
+                if (nav.left || nav.right) {
+                    if (hasSug) {
+                        avatarNameModalFocus_ = (avatarNameModalFocus_ + (nav.right ? 1 : 2)) % 3;
+                    } else {
+                        avatarNameModalFocus_ = (avatarNameModalFocus_ == 0) ? 2 : 0;
+                    }
+                    break;
+                }
+                if (nav.triangle && hasSug) {
+                    avatarNameInput_ = avatarNameSuggestion_;
+                    submitAvatarNameNow(avatarNameInput_);
+                    break;
+                }
+                if (nav.square && platform::systemKeyboardAvailable() && !avatarNameImeOpen_) {
+                    avatarNameImeOpen_ = platform::openSystemKeyboard(loftText("Nome do Avatar"), avatarNameInput_, 24);
+                    break;
+                }
+                if (nav.accept) {
+                    if (avatarNameModalFocus_ == 1 && hasSug) {
+                        avatarNameInput_ = avatarNameSuggestion_;
+                        submitAvatarNameNow(avatarNameInput_);
+                    } else if (avatarNameModalFocus_ == 2) {
+                        avatarNameEditOpen_ = false;
+                        avatarNameError_.clear();
+                        avatarNameSuggestion_.clear();
+                    } else {
+                        submitAvatarNameNow(avatarNameInput_);
+                    }
+                }
+                break;
+            }
+            const int optionCount = dualScreen_ ? 6 : 5;
             if (nav.up || nav.down) {
                 settingsFocusIdx_ = (settingsFocusIdx_ + optionCount + (nav.down ? 1 : -1)) % optionCount;
             } else if (nav.left || nav.right || nav.accept) {
@@ -7067,7 +7219,20 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
                     map_.wallet().showMatchIndicators = !showMatchIndicators();
                     secondaryDirty_ = true;
                     saveProfile();
-                } else if (nav.accept && dualScreen_ && settingsFocusIdx_ == 3) {
+                } else if (settingsFocusIdx_ == 3) {
+                    map_.wallet().musicEnabled = !map_.wallet().musicEnabled;
+                    saveProfile();
+                    showToast(loftText(map_.wallet().musicEnabled ? "Música do Loft ligada" : "Música do Loft desligada"));
+                } else if (nav.accept && settingsFocusIdx_ == 4) {
+                    avatarNameEditOpen_ = true;
+                    avatarNameInput_ = !map_.wallet().avatarName.empty() ? map_.wallet().avatarName : map_.wallet().gamertag;
+                    avatarNameError_.clear();
+                    avatarNameSuggestion_.clear();
+                    avatarNameModalFocus_ = 0;
+                    if (platform::systemKeyboardAvailable()) {
+                        avatarNameImeOpen_ = platform::openSystemKeyboard(loftText("Nome do Avatar"), avatarNameInput_, 24);
+                    }
+                } else if (nav.accept && dualScreen_ && settingsFocusIdx_ == 5) {
                     wantsSmartGlassWebView_ = true;
                 }
             } else if (nav.back || nav.esc) {
@@ -7932,6 +8097,7 @@ void LoftScreen::submitLoftRoomForm() {
 
 bool LoftScreen::wantsTextInput() const {
     return (mode_ == Mode::Feedback && !pendingFeedback_) ||
+           (mode_ == Mode::Settings && avatarNameEditOpen_ && !pendingAvatarName_) ||
            (mode_ == Mode::Multiplayer && loftRoomForm_ != LoftRoomForm::None && !loftRoomWaiting_) ||
            (mode_ == Mode::TcgGame && tcgUi_.wantsTextInput());
 }
@@ -7939,6 +8105,8 @@ bool LoftScreen::wantsTextInput() const {
 void LoftScreen::typeText(std::string_view utf8) {
     if (mode_ == Mode::Feedback && !pendingFeedback_) {
         typeFeedbackText(utf8);
+    } else if (mode_ == Mode::Settings && avatarNameEditOpen_ && !pendingAvatarName_) {
+        typeAvatarNameText(utf8);
     } else if (mode_ == Mode::Multiplayer && loftRoomForm_ != LoftRoomForm::None && !loftRoomWaiting_) {
         loftRoomError_.clear();
         auto& text = loftRoomEditingPin_ ? loftRoomPin_ : loftRoomDraft_;
@@ -8607,18 +8775,7 @@ bool LoftScreen::handlePointerInCanvas(int x, int y, bool clicked, int cw, int c
                             avatarSectionIdx_ = rowIdx;
                             avatarColIdx_ = i;
                             const std::string& chosenId = opts[static_cast<size_t>(i)]->id;
-                            if (std::string_view(def.category) == "emote") {
-                                draftEmote_ = chosenId;
-                                if (!map_.isOptionUnlocked("emote", chosenId)) {
-                                    auto it = std::find(draftEmotes_.begin(), draftEmotes_.end(), chosenId);
-                                    if (it == draftEmotes_.end()) {
-                                        draftEmotes_.push_back(chosenId);
-                                    } else {
-                                        draftEmotes_.erase(it);
-                                        draftEmote_ = draftEmotes_.empty() ? "" : draftEmotes_.back();
-                                    }
-                                }
-                            } else if (std::string* field = avatarStyleFieldForCategory(draftAvatarCfg_, def.category)) {
+                            if (std::string* field = avatarStyleFieldForCategory(draftAvatarCfg_, def.category)) {
                                 *field = chosenId;
                                 if (std::string_view(def.category) == "costume" && isFullCostumeOutfit(chosenId)) {
                                     if (!map_.isOutfitColorUnlocked(chosenId, draftAvatarCfg_.outfitColor)) {
@@ -8953,10 +9110,20 @@ bool LoftScreen::handlePointerInCanvas(int x, int y, bool clicked, int cw, int c
                 handleInput(ui::NavInput{.accept = true});
                 return true;
             }
+            if (pointInRect(x, y, musicToggleRow(box))) {
+                settingsFocusIdx_ = 3;
+                handleInput(ui::NavInput{.accept = true});
+                return true;
+            }
+            if (pointInRect(x, y, avatarNameRow(box))) {
+                settingsFocusIdx_ = 4;
+                handleInput(ui::NavInput{.accept = true});
+                return true;
+            }
             if (cw <= 1280) {
                 ui::Rect sgBtn{box.x + 28, box.y + box.h - 68, box.w - 56, 48};
                 if (pointInRect(x, y, sgBtn)) {
-                    settingsFocusIdx_ = 3;
+                    settingsFocusIdx_ = 5;
                     handleInput(ui::NavInput{.accept = true});
                     return true;
                 }
@@ -9505,7 +9672,7 @@ void LoftScreen::render(ui::Canvas& canvas, uint64_t nowMs) {
 }
 
 std::string LoftScreen::loftHeaderNames() const {
-    const std::string local = map_.wallet().gamertag.empty() ? "Player" : map_.wallet().gamertag;
+    const std::string local = formattedDisplayName();
     std::string names;
     for (int i=0;i<10;++i) {
         const auto* p=roomPeer(i);
@@ -9597,7 +9764,7 @@ void LoftScreen::renderTopBar(ui::Canvas& canvas, uint64_t nowMs) {
     }
 
     renderGoldHud(canvas, nowMs, GoldHud::Loft);
-    // Persistent "? FAQ" button left of the shared PSBox Gold counter
+    // Persistent "FAQ" button left of the shared PSBox Gold counter
     {
         const int goldLeft = (goldCounterRect_.w > 0) ? goldCounterRect_.x : (rightLimit - goldHudWidth(cw) - 32);
         const int btnH = 34;
@@ -9606,7 +9773,7 @@ void LoftScreen::renderTopBar(ui::Canvas& canvas, uint64_t nowMs) {
         const bool active = (mode_ == Mode::Faq);
         canvas.fillRect(faqHeaderBtnRect_, active ? ui::rgba(56, 189, 248, 65) : ui::rgba(30, 41, 59, 220), 17);
         canvas.strokeRect(faqHeaderBtnRect_, active ? kAccentBlue : ui::rgba(148, 163, 184, 150), 1, 17);
-        const std::string faqLbl = "? FAQ";
+        const std::string faqLbl = "FAQ";
         const int flw = fonts_.bold.measure(faqLbl, 15);
         fonts_.bold.draw(canvas, faqLbl, faqHeaderBtnRect_.x + (faqHeaderBtnRect_.w - flw) / 2,
                          fonts_.bold.centeredY(faqHeaderBtnRect_.y, faqHeaderBtnRect_.h, 15), 15,
@@ -9716,9 +9883,6 @@ void LoftScreen::renderBottomHud(ui::Canvas& canvas) {
         if (avatar_.isSitting()) {
             statusText = loftText("Sentado • Mova para levantar");
             dotColor = kAccentBlue;
-        } else if (const PlacedItem* near = avatar_.checkInteraction(map_, true)) {
-            statusText = std::string(loftText("Proximo: ")) + interactionPromptLabel(*near, map_);
-            dotColor = kEmerald;
         } else if (!loftRoomCode_.empty()) {
             statusText = loftText("Multiplayer");
             dotColor = kEmerald;
@@ -9792,7 +9956,6 @@ void LoftScreen::renderBottomHud(ui::Canvas& canvas) {
             if (hasLoftVirtualPad()) break;
             hints = {
                 {HudHint::Kind::Face, ui::PadButton::Cross, "", "Interagir"},
-                {HudHint::Kind::Face, ui::PadButton::Triangle, "", "Emote"},
                 {HudHint::Kind::Pill, ui::PadButton::Options, "OPTIONS", "Menu"},
             };
             if (avatar_.isSitting()) {
@@ -11065,7 +11228,7 @@ void LoftScreen::renderAvatarEditorModal(ui::Canvas& canvas) {
         const AvatarUnifiedRowLayout U = computeAvatarUnifiedRowLayout(
             rowR, def.kind, nOpts, kAvatarCardsPerLine);
         std::string* curField = avatarStyleFieldForCategory(draftAvatarCfg_, def.category);
-        const std::string curId = curField ? *curField : draftEmote_;
+        const std::string curId = curField ? *curField : std::string{};
         const bool isCostumeRow = (std::string_view(def.category) == "costume");
         const bool isRegularOutfitRow = (std::string_view(def.category) == "outfit");
         const std::string specCat = isCostumeRow ? "outfit" : def.category;
@@ -11087,10 +11250,7 @@ void LoftScreen::renderAvatarEditorModal(ui::Canvas& canvas) {
 
         for (int i = 0; i < nOpts; ++i) {
             const AvatarOptionSpec* opt = opts[static_cast<size_t>(i)];
-            const bool equipped = (std::string_view(def.category) == "emote")
-                                      ? (curId == opt->id ||
-                                         std::find(draftEmotes_.begin(), draftEmotes_.end(), opt->id) != draftEmotes_.end())
-                                      : (matchRow && curId == opt->id);
+            const bool equipped = (matchRow && curId == opt->id);
             const bool focused = rowFocused && (avatarColIdx_ == i);
             const bool unlocked = map_.isOptionUnlocked(specCat, opt->id);
 
@@ -11389,22 +11549,21 @@ void LoftScreen::renderUnoModal(ui::Canvas& canvas, float nowSec) {
     const ui::Rect box = unoModalRect(canvas.width(), canvas.height(), compact43_);
     // Crop the side margins of the original artwork and repeat its wooden rim below the felt.
     if (auto mat = cards::getCardAsset("um/table_backdrop.png")) {
-        static ui::Image backdrop;
-        static bool cachedDual = false;
-        if (backdrop.w != box.w || backdrop.h != box.h || cachedDual != dualScreen_) {
-            cachedDual = dualScreen_;
+        auto& backdrop = unoBackdropCache();
+        if (backdrop.img.w != box.w || backdrop.img.h != box.h || backdrop.cachedDual != dualScreen_) {
+            backdrop.cachedDual = dualScreen_;
             ui::Canvas surface(box.w,box.h);
             const int inset = mat->w*8/100;
             LoftRenderer::drawScaledSubImage(surface,*mat,{inset,0,mat->w-2*inset,mat->h},
                                              {0,-10,box.w,dualScreen_ ? 1150 : 850},255);
             for (int y=755;!dualScreen_ && y<box.h;y+=78)
                 LoftRenderer::drawScaledSubImage(surface,*mat,{0,0,mat->w,45},{0,y,box.w,78},255);
-            backdrop.w=box.w;
-            backdrop.h=box.h;
-            backdrop.opaque=true;
-            backdrop.px.assign(surface.data(),surface.data()+box.w*box.h);
+            backdrop.img.w=box.w;
+            backdrop.img.h=box.h;
+            backdrop.img.opaque=true;
+            backdrop.img.px.assign(surface.data(),surface.data()+box.w*box.h);
         }
-        canvas.drawImage(backdrop,box.x,box.y);
+        canvas.drawImage(backdrop.img,box.x,box.y);
     } else {
         canvas.gradientV(box,ui::rgba(14,54,43),ui::rgba(9,30,34));
     }
@@ -11986,19 +12145,49 @@ void LoftScreen::renderSettingsModal(ui::Canvas& canvas) {
     drawPillButton(canvas, fonts_, {indicatorRow.x + indicatorRow.w - indicatorWidth - 18,
                    indicatorRow.y + 7, indicatorWidth, 38}, indicatorValue, indicatorFocused, kBorderFocus);
 
+    const auto musicRow = musicToggleRow(box);
+    const bool musicFocused = settingsFocusIdx_ == 3;
+    canvas.fillRect(musicRow, musicFocused ? kRowFocusBg : kRowBg, 12);
+    canvas.strokeRect(musicRow, musicFocused ? kBorderFocus : kBorderMuted, musicFocused ? 2 : 1, 12);
+    const char* musicValue = loftText(map_.wallet().musicEnabled ? "Ligada" : "Desligada");
+    const int musicWidth = std::max(84, fonts_.bold.measure(musicValue, 18) + 28);
+    fonts_.semibold.drawTruncated(canvas, loftText("Música do Loft"),
+                                  musicRow.x + 18, fonts_.semibold.centeredY(musicRow.y, musicRow.h, 19),
+                                  19, musicRow.w - musicWidth - 68, kTextPrimary);
+    drawPillButton(canvas, fonts_, {musicRow.x + musicRow.w - musicWidth - 18,
+                   musicRow.y + 7, musicWidth, 38}, musicValue, musicFocused, kBorderFocus);
+
+    const auto nameRow = avatarNameRow(box);
+    const bool nameFocused = settingsFocusIdx_ == 4;
+    canvas.fillRect(nameRow, nameFocused ? kRowFocusBg : kRowBg, 12);
+    canvas.strokeRect(nameRow, nameFocused ? kBorderFocus : kBorderMuted, nameFocused ? 2 : 1, 12);
+    const std::string editLbl = loftText("Editar");
+    const int editW = std::max(84, fonts_.bold.measure(editLbl, 18) + 28);
+    fonts_.semibold.drawTruncated(canvas, loftText("Nome do Avatar"),
+                                  nameRow.x + 18, nameRow.y + 8,
+                                  18, nameRow.w - editW - 68, kTextPrimary);
+    fonts_.regular.drawTruncated(canvas, formattedDisplayName(),
+                                 nameRow.x + 18, nameRow.y + 30,
+                                 15, nameRow.w - editW - 68, kTextDim);
+    drawPillButton(canvas, fonts_, {nameRow.x + nameRow.w - editW - 18,
+                   nameRow.y + 9, editW, 38}, editLbl, nameFocused, kBorderFocus);
+
     // Account & Wallet Summary
     const int bottomReserve = secScreen ? 84 : 28;
-    const int walletY = indicatorRow.y + indicatorRow.h + 14;
+    const int walletY = nameRow.y + nameRow.h + 14;
     ui::Rect walletBox{box.x + 28, walletY, box.w - 56, box.y + box.h - walletY - bottomReserve};
     canvas.fillRect(walletBox, kPanelSubBg, 14);
     canvas.strokeRect(walletBox, kBorderMuted, 1, 14);
 
     fonts_.bold.draw(canvas, loftText("Conta & Carteira"), walletBox.x + 20, walletBox.y + 16, 20, kTextPrimary);
 
+    const std::string idPart = map_.wallet().accountId >= 0
+                                   ? ("ID #" + std::to_string(map_.wallet().accountId) + "   •   ")
+                                   : std::string{};
     const std::string accountInfo =
-        "Gamertag: " + (map_.wallet().gamertag.empty() ? std::string("Player") : map_.wallet().gamertag) +
+        idPart + formattedDisplayName() +
         "   •   " + loftFormatText("Tempo Ativo: %1", formatDurationMinSec(map_.wallet().totalPlaySeconds));
-    fonts_.semibold.draw(canvas, accountInfo, walletBox.x + 20, walletBox.y + 48, 16, kTextSecondary);
+    fonts_.semibold.drawTruncated(canvas, accountInfo, walletBox.x + 20, walletBox.y + 48, 16, walletBox.w - 40, kTextSecondary);
 
     // Unified Gold currency card inside summary
     ui::Rect gdCard{walletBox.x + 20, walletBox.y + 82, walletBox.w - 40, 56};
@@ -12037,8 +12226,60 @@ void LoftScreen::renderSettingsModal(ui::Canvas& canvas) {
     }
     if (secScreen) {
         ui::Rect sgBtn{box.x + 28, box.y + box.h - 68, box.w - 56, 48};
-        drawPillButton(canvas, fonts_, sgBtn, loftText("SmartGlass (Video & Audio)"), settingsFocusIdx_ == 3, kBorderFocus);
+        drawPillButton(canvas, fonts_, sgBtn, loftText("SmartGlass (Video & Audio)"), settingsFocusIdx_ == 5, kBorderFocus);
     }
+    if (avatarNameEditOpen_) {
+        renderAvatarNameEditModal(canvas);
+    }
+}
+
+void LoftScreen::renderAvatarNameEditModal(ui::Canvas& canvas) {
+    canvas.fillRect({0, 0, canvas.width(), canvas.height()}, ui::rgba(0, 0, 0, 175));
+    const int mw = std::min(720, canvas.width() - 80);
+    const bool hasSug = !avatarNameSuggestion_.empty();
+    const int mh = hasSug ? 340 : 284;
+    const ui::Rect m{(canvas.width() - mw) / 2, (canvas.height() - mh) / 2, mw, mh};
+    drawModalFrame(canvas, m, kBorderFocus);
+
+    fonts_.bold.draw(canvas, loftText("Alterar nome do avatar"), m.x + 28, m.y + 24, 24, kTextPrimary);
+
+    const std::string gt = map_.wallet().gamertag;
+    const std::string preview = (!avatarNameInput_.empty() && !gt.empty() &&
+                                 toLowerAsciiSimple(avatarNameInput_) != toLowerAsciiSimple(gt))
+                                    ? (avatarNameInput_ + " (" + gt + ")")
+                                    : (!avatarNameInput_.empty() ? avatarNameInput_ : (gt.empty() ? "Player" : gt));
+    fonts_.regular.drawTruncated(canvas, loftFormatText("Exibição: %1", preview),
+                                 m.x + 28, m.y + 60, 16, m.w - 56, kTextSecondary);
+
+    const ui::Rect inputBox{m.x + 28, m.y + 92, m.w - 56, 54};
+    canvas.fillRect(inputBox, ui::rgba(14, 19, 30, 255), 10);
+    canvas.strokeRect(inputBox, avatarNameError_.empty() ? kBorderFocus : kDanger, 2, 10);
+    const std::string shown = avatarNameInput_ + (pendingAvatarName_ ? "" : "_");
+    fonts_.semibold.drawTruncated(canvas, shown, inputBox.x + 16,
+                                  fonts_.semibold.centeredY(inputBox.y, inputBox.h, 22),
+                                  22, inputBox.w - 32, kTextPrimary);
+
+    int btnY = m.y + m.h - 72;
+    if (!avatarNameError_.empty()) {
+        fonts_.semibold.drawTruncated(canvas, avatarNameError_, m.x + 28, m.y + 158, 17, m.w - 56, kDanger);
+    } else if (pendingAvatarName_) {
+        fonts_.regular.draw(canvas, loftText("Verificando disponibilidade..."), m.x + 28, m.y + 158, 16, kTextSecondary);
+    } else {
+        fonts_.regular.drawTruncated(canvas, loftText("Digite no teclado ou use o teclado do sistema (2 a 24 caracteres)."),
+                                     m.x + 28, m.y + 158, 15, m.w - 56, kTextDim);
+    }
+
+    if (hasSug) {
+        const ui::Rect sugBtn{m.x + 28, m.y + 194, m.w - 56, 46};
+        const std::string sugLbl = loftFormatText("Usar sugestão: %1", avatarNameSuggestion_);
+        drawPillButton(canvas, fonts_, sugBtn, sugLbl, avatarNameModalFocus_ == 1, kGoldBorder);
+    }
+
+    const int bw = 180;
+    const ui::Rect saveBtn{m.x + m.w - 28 - bw, btnY, bw, 46};
+    const ui::Rect cancelBtn{saveBtn.x - 14 - bw, btnY, bw, 46};
+    drawPillButton(canvas, fonts_, cancelBtn, loftText("Cancelar"), avatarNameModalFocus_ == 2, kBorderMuted);
+    drawPillButton(canvas, fonts_, saveBtn, loftText("Salvar"), avatarNameModalFocus_ == 0, kBorderFocus);
 }
 
 void LoftScreen::renderFeedbackModal(ui::Canvas& canvas, float nowSec) {
@@ -12308,25 +12549,34 @@ const DailyWheelArtCache& dailyWheelArt() {
     auto& cache = dailyWheelArtCache();
     if (!cache.loaded) {
         cache.loaded = true;
-        auto loadResized = [](const char* rel, ui::Image& dst, int targetW = 0, int targetH = 0) {
+        auto loadRaw = [](const char* rel, ui::Image& dst) -> bool {
             std::string bytes;
-            ui::Image tmp;
-            if (fs::readFile(platform::assetDir() + "/" + rel, bytes) && ui::decodeImage(bytes, tmp)) {
-                dst = (targetW > 0 && targetH > 0 && (tmp.w != targetW || tmp.h != targetH))
-                          ? ui::coverResize(tmp, targetW, targetH)
-                          : std::move(tmp);
-            }
+            return fs::readFile(platform::assetDir() + "/" + rel, bytes) && ui::decodeImage(bytes, dst) &&
+                   dst.w > 0 && dst.h > 0;
         };
-        loadResized("loft/daily_wheel/wheel_hub.png", cache.hub, 116, 116);
-        loadResized("loft/daily_wheel/wheel_pointer.png", cache.pointer);
-        loadResized("loft/tcg/online/icon_gold_coin_22.png", cache.goldCell, 36, 36);
-        loadResized("loft/tcg/online/icon_gold_coin_22.png", cache.goldBanner, 56, 56);
-        loadResized("loft/tcg/set01/booster_pack.png", cache.boosterWheel, 40, 58);
-        loadResized("loft/tcg/set01/booster_pack.png", cache.boosterCell, 36, 52);
-        loadResized("loft/tcg/set01/booster_pack.png", cache.boosterBanner, 74, 106);
-        loadResized("loft/tcg/set01/fullart/s01_080.png", cache.rareCardWheel, 42, 58);
-        loadResized("loft/tcg/set01/fullart/s01_080.png", cache.rareCardCell, 38, 52);
-        loadResized("loft/tcg/set01/fullart/s01_080.png", cache.rareCardBanner, 76, 106);
+        auto fitOrCopy = [](const ui::Image& src, ui::Image& dst, int targetW = 0, int targetH = 0) {
+            if (src.w <= 0 || src.h <= 0) return;
+            dst = (targetW > 0 && targetH > 0 && (src.w != targetW || src.h != targetH))
+                      ? ui::coverResize(src, targetW, targetH)
+                      : src;
+        };
+        ui::Image raw;
+        if (loadRaw("loft/daily_wheel/wheel_hub.png", raw)) fitOrCopy(raw, cache.hub, 116, 116);
+        loadRaw("loft/daily_wheel/wheel_pointer.png", cache.pointer);
+        if (loadRaw("loft/tcg/online/icon_gold_coin_22.png", raw)) {
+            fitOrCopy(raw, cache.goldCell, 36, 36);
+            fitOrCopy(raw, cache.goldBanner, 56, 56);
+        }
+        if (loadRaw("loft/tcg/set01/booster_pack.png", raw)) {
+            fitOrCopy(raw, cache.boosterWheel, 40, 58);
+            fitOrCopy(raw, cache.boosterCell, 36, 52);
+            fitOrCopy(raw, cache.boosterBanner, 74, 106);
+        }
+        if (loadRaw("loft/tcg/set01/fullart/s01_080.png", raw)) {
+            fitOrCopy(raw, cache.rareCardWheel, 42, 58);
+            fitOrCopy(raw, cache.rareCardCell, 38, 52);
+            fitOrCopy(raw, cache.rareCardBanner, 76, 106);
+        }
     }
     return cache;
 }
@@ -12961,6 +13211,13 @@ void LoftScreen::releaseCachesForStreaming() {
         bg.px.shrink_to_fit();
         bg.valid = false;
     }
+    {
+        auto& unoBg = unoBackdropCache();
+        unoBg.img = ui::Image{};
+        unoBg.cachedDual = false;
+    }
+    dynamic_media::releaseCaches();
+    arcade::releaseCaches();
     tcgUi_.releaseCaches();
     pokerUi().releaseCaches();
     kartUi_.releaseCaches();
@@ -13047,7 +13304,7 @@ uint32_t LoftScreen::recommendedFrameIntervalMs() const {
         return 250;
     }
     if (avatar_.isMoving() || carryingActive_ || !toastText_.empty() ||
-        avatar_.heldConsumable().active() || !avatar_.activeEmote().empty() ||
+        avatar_.heldConsumable().active() ||
         !pendingGoldCredits_.empty() || !visiblePeers().empty()) {
         return 33; // 30 FPS smooth walking, placement & live peers
     }
@@ -13123,7 +13380,7 @@ void LoftScreen::renderSecondaryTopBar(ui::Canvas& canvas, uint64_t nowMs) {
     // Single shared PSBox Gold header counter (DS displays it on the secondary screen)
     renderGoldHud(canvas, nowMs, GoldHud::Loft);
 
-    // Persistent "? FAQ" pill button on DS secondary header (left of PSBox Gold)
+    // Persistent "FAQ" pill button on DS secondary header (left of PSBox Gold)
     {
         const int goldLeft = (goldCounterRect_.w > 0) ? goldCounterRect_.x : (cw - goldHudWidth(cw) - 20);
         const int btnH = 40;
@@ -13132,7 +13389,7 @@ void LoftScreen::renderSecondaryTopBar(ui::Canvas& canvas, uint64_t nowMs) {
         const bool active = (mode_ == Mode::Faq);
         canvas.fillRect(faqSecHeaderBtnRect_, active ? ui::rgba(56, 189, 248, 70) : ui::rgba(30, 41, 59, 228), 20);
         canvas.strokeRect(faqSecHeaderBtnRect_, active ? kAccentBlue : ui::rgba(148, 163, 184, 155), 1, 20);
-        const std::string faqLbl = "? FAQ";
+        const std::string faqLbl = "FAQ";
         const int flw = fonts_.bold.measure(faqLbl, 17);
         fonts_.bold.draw(canvas, faqLbl, faqSecHeaderBtnRect_.x + (faqSecHeaderBtnRect_.w - flw) / 2,
                          fonts_.bold.centeredY(faqSecHeaderBtnRect_.y, faqSecHeaderBtnRect_.h, 17), 17,
@@ -14015,7 +14272,7 @@ bool LoftScreen::handleSecondaryTouch(const app::shell::TouchEvent& ev) {
         return true;
     }
 
-    // Persistent "? FAQ" button in DS secondary header (always accessible)
+    // Persistent "FAQ" button in DS secondary header (always accessible)
     if (faqSecHeaderBtnRect_.w > 0 && pointInRect(x, y, faqSecHeaderBtnRect_) &&
         ev.kind == app::shell::TouchEvent::Kind::Down) {
         setMode(mode_ == Mode::Faq ? Mode::Explore : Mode::Faq);

@@ -338,6 +338,7 @@ struct AccountUiStatus {
     std::string gfnUserId;
     std::string gfnTier;
     int gfnMaxSessionSeconds = 3600;
+    std::vector<std::string> gfnLinkedStores;
 
     std::string psboxDisplayName;
     std::string psboxUserId;
@@ -714,6 +715,9 @@ private:
     void commitOskModalLocked(UiEvent* outEv);
     void drawHome(Canvas& c, uint64_t nowMs);
     void drawTabs(Canvas& c);
+    void drawHomeSupportCta(Canvas& c);
+    int drawStoreBadge(Canvas& c, int rightOrLeftX, int y, int h, const std::string& storePlatform, bool alignLeft = false, int alpha = 255);
+    void drawGfnStoresModal(Canvas& c, uint64_t nowMs);
     void drawConsoles(Canvas& c, uint64_t nowMs);
     void drawLibrary(Canvas& c, uint64_t nowMs);
     void drawSearch(Canvas& c, uint64_t nowMs);
@@ -868,6 +872,11 @@ private:
     mutable bool kbmIconLoaded_ = false;
     mutable Image kbmIconBadge_, kbmIconDetail_;
     int accountCenterFocus_ = 0;
+    bool accountCenterEditing_ = false;
+    bool gfnStoresModalOpen_ = false;
+    int gfnStoresModalFocus_ = 0;
+    uint64_t signInBrowserFeedbackUntilMs_ = 0;
+    uint64_t gfnLastAutoRefreshMs_ = 0;
     Screen accountCenterReturnScreen_ = Screen::Home;
     bool signInCheckFromAccountCenter_ = false;
     float accountCenterScrollY_ = 0.0f;
@@ -881,6 +890,8 @@ private:
     int emptyHomeFocus_ = 0;
     mutable std::vector<Rect> onboardingRects_;
     mutable std::vector<std::pair<int, Rect>> accountCenterRects_;
+    mutable std::vector<std::pair<int, Rect>> gfnStoresModalRects_;
+    mutable std::vector<std::pair<int, Rect>> gfnStoresLinkRects_;
     mutable Rect signInBrowserBtn_{}, signInCodeRect_{}, emptyHomeCenterBtn_{}, emptyHomeLoftBtn_{}, accountCenterBackBtn_{};
     mutable Rect masterTabRects_[3]{}, subTabRects_[3]{}, masterConnectBtn_{};
     mutable Rect detailStoreRect_{}, detailFavRect_{}, detailSettingsRect_{};
@@ -1154,5 +1165,6 @@ private:
     UiEvent handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lock, std::function<void()>& outNudge);
     mutable std::vector<std::pair<int, Rect>> hintRects_;
     mutable Rect homeSupportRect_{};
+    mutable Rect settingsGearRect_{};
 };
 }  // namespace xc::ui

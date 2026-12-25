@@ -146,16 +146,20 @@ private:
     bool isAuthRateLimited(const std::string& remoteIp);
     void recordAuthFailure(const std::string& remoteIp);
 
+    struct ClientTrackState {
+        std::atomic<int> activeHttpClients{0};
+        std::atomic<int> activeClientThreads{0};
+        std::mutex httpClientsMutex;
+        std::vector<net::Socket> httpClients;
+    };
+
     std::atomic<bool> running_{false};
-    std::atomic<int> activeHttpClients_{0};
-    std::atomic<int> activeClientThreads_{0};
+    std::shared_ptr<ClientTrackState> clientTrack_{std::make_shared<ClientTrackState>()};
     uint64_t requestTimeoutMs_ = kRequestTimeoutMs;
     uint16_t port_ = 8080;
     std::string sessionToken_;
     net::Socket listenFd_{};
     platform::Thread thread_{};
-    std::mutex httpClientsMutex_;
-    std::vector<net::Socket> httpClients_;
     std::mutex wsMutex_;
     std::vector<net::Socket> wsClients_;
     std::mutex rateMutex_;

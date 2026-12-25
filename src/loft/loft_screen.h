@@ -333,6 +333,8 @@ public:
     int faqListScroll() const { return faqListScrollPx_; }
     int faqAnswerScroll() const { return faqAnswerScrollPx_; }
     int avatarScrollOffset() const { return avatarScrollOffset_; }
+    bool musicEnabled() const { return map_.wallet().musicEnabled; }
+    std::string formattedDisplayName() const;
     int shopScrollOffset() const { return shopScrollOffset_; }
     int inventoryFocusIndex() const { return invFocusIdx_; }
 
@@ -755,8 +757,6 @@ private:
     // Avatar Editor mode (fixed left 360 preview + all-at-once right thumbnail/swatch gallery + inline HSL color picker)
     AvatarConfig savedAvatarCfg_;
     AvatarConfig draftAvatarCfg_;
-    std::string draftEmote_;
-    std::vector<std::string> draftEmotes_;
     std::vector<CartEntry> pendingAvatarCart() const;
     Facing previewFacing_ = Facing::Down;
     int avatarSectionIdx_ = 0; // 0..13 visual rows (Skin, Eyes, EyeColor, Mouth, Acc, AccColor, Hair, HairColor, Outfit, OutfitColor, Pants, PantsColor, Shoes, ShoeColor) + 14=Save
@@ -801,6 +801,18 @@ private:
 
     // Settings state
     int settingsFocusIdx_ = 0;
+    struct AvatarNameSubmission;
+    std::shared_ptr<AvatarNameSubmission> pendingAvatarName_;
+    bool avatarNameEditOpen_ = false;
+    std::string avatarNameInput_;
+    std::string avatarNameError_;
+    std::string avatarNameSuggestion_;
+    int avatarNameModalFocus_ = 0; // 0=save, 1=use suggestion (when present), 2=cancel
+    bool avatarNameImeOpen_ = false;
+    void pollAvatarNameSubmission();
+    bool submitAvatarNameNow(const std::string& candidate);
+    void typeAvatarNameText(std::string_view utf8);
+    void renderAvatarNameEditModal(ui::Canvas& canvas);
 
     // Feedback modal state
     struct FeedbackSubmission;

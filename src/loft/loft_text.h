@@ -13,7 +13,7 @@ namespace xc::loft {
 inline const char* findLoftTranslation(std::string_view source) {
     struct Message {
         std::string_view source;
-        std::array<const char*, 5> translations;
+        std::array<const char*, 6> translations;
     };
     static constexpr Message messages[] = {
 #include "loft/loft_catalog_messages.inc"

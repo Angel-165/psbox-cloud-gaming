@@ -226,6 +226,9 @@ struct LoftWallet {
     std::vector<std::pair<int64_t, int>> minigameHourlyAwards;
     bool roomLightOn = false; // false = Real Dynamic Lighting; true = Full Bright General Light
     bool showMatchIndicators = true; // Personal preference, never a room property.
+    bool musicEnabled = true; // Personal preference: Loft background music toggle.
+    std::string avatarName;   // Optional unique Loft avatar name shown as "<avatarName> (<gamertag>)".
+    int accountId = -1;       // Server-assigned sequential Loft ID (0 = RafaelNGP).
     std::string p2pRoomCode;
     std::vector<TransactionRecord> transactions;
     bool visitedLoft = false;

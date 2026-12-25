@@ -14,7 +14,7 @@ namespace xc::loft::tcg {
 namespace {
 struct Message {
     std::string_view source;
-    std::array<const char*, 5> translations; // English, Spanish, French, German, Italian
+    std::array<const char*, 6> translations; // English, Spanish, French, German, Italian, Korean
 };
 constexpr Message messages[] = {
 #include "loft/minigames/tcg/tcg_messages.inc"

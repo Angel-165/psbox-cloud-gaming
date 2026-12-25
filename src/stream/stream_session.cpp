@@ -699,13 +699,18 @@ struct StreamSession::Impl {
                 }
             }
         }
+    std::shared_ptr<rtc::PeerConnection> pcSnap;
         try {
-            pc = std::make_shared<rtc::PeerConnection>(config);
+            pcSnap = std::make_shared<rtc::PeerConnection>(config);
         } catch (const std::exception& e) {
             XC_LOGE("webrtc: PeerConnection failed to create: %s", e.what());
             if (std::string res = platform::diagnostics(); !res.empty()) XC_LOGE("webrtc: resources at the failure: %s", res.c_str());
             fail(std::string("WebRTC peer creation failed: ") + e.what());
             return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pc = pcSnap;
         }
         XC_LOGI("webrtc: PeerConnection created");
         if (std::string res = platform::diagnostics(); !res.empty()) XC_LOGI("webrtc: resources after the peer: %s", res.c_str());
@@ -1636,9 +1641,14 @@ struct StreamSession::Impl {
         rttState->cv.notify_all();
         open = false;
         netdiag::stopWatch();
-        if (pc) {
+        std::shared_ptr<rtc::PeerConnection> pcSnap;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pcSnap = pc;
+        }
+        if (pcSnap) {
             try {
-                pc->close();
+                pcSnap->close();
             } catch (const std::exception& e) {
                 XC_LOGW("closing peer connection: %s", e.what());
             }

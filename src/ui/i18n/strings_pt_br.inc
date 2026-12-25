@@ -370,6 +370,9 @@ constexpr Column kPortugueseBR = {
     "Deslize para baixo no Touchpad durante a partida para ajustar volume, bitrate e stream", // TipInGameMenu
     "A sincronização em segundo plano mantém seu catálogo e estantes sempre atualizados", // TipBackgroundSync
     "Visite o Loft para decorar sua sala, jogar minigames e montar seu deck.", // TipVisitLoft
+    "Em dispositivos Android de duas telas, os controles touch e painéis rápidos ficam na tela inferior.", // TipAndroidDualScreen
+    "Na LG webOS, use Amarelo/Menu/0 no controle para Configurações, Ch+/Ch- para abas e Rew/FF para seções.", // TipWebOsRemote
+    "No desktop, use Q/E para sub-abas, Z/C para seções, Enter para confirmar e Esc para voltar.", // TipDesktopShortcuts
     // Settings descriptions
     "Altera o idioma da interface do aplicativo e a preferência de áudio e legendas nos jogos da nuvem", // SettingDescLanguage
     "Define a resolução máxima do fluxo de vídeo transmitido (1080p, 720p ou Melhor). Vale a partir do próximo jogo", // SettingDescResolution
@@ -739,7 +742,7 @@ constexpr Column kPortugueseBR = {
     "Aguardando servidor GeForce NOW (posição %s)...", // GfnQueueWaiting
     "Sua sessão %s do GeForce NOW termina em %s", // GfnSessionLimitWarning
     "Plano GFN", // GfnTierLabel
-    "Zona GFN", // GfnRegionLabel
+    "Região de servidor", // GfnRegionLabel
     "Loja GFN", // GfnStoreFilterLabel
     "Todas as lojas", // GfnStoreAll
     "Atualizar catálogo GFN", // GfnRefreshLibrary
@@ -754,4 +757,22 @@ constexpr Column kPortugueseBR = {
     "Jogados recentemente", // RecentlyPlayed
     "GeForce NOW • Grátis para jogar", // GfnShelfFreeToPlay
     "GeForce NOW • Populares", // GfnShelfPopular
+    "Entre na sua conta Microsoft / Xbox para acessar o Xbox Cloud Gaming e sua biblioteca.", // AcctDescConnectXbox
+    "Seleciona a região de servidores do Xbox Cloud Gaming (Automático ou específica). Vale no próximo jogo.", // AcctDescXboxRegion
+    "País usado ao autenticar nos serviços Microsoft / Xbox caso sua conta exija uma região específica.", // AcctDescLoginCountry
+    "País da loja usado para exibir preços, resgates gratuitos e links da Microsoft Store.", // AcctDescStoreCountry
+    "Faz uma verificação rápida da sessão Xbox, permissões e disponibilidade de streaming na nuvem.", // AcctDescCheckSignIn
+    "Desconecta sua conta Xbox e limpa os tokens salvos neste dispositivo.", // AcctDescDisconnectXbox
+    "Conecta ou renova sua sessão do NVIDIA GeForce NOW sem desconectar você antes.", // AcctDescConnectGfn
+    "Seleciona a região de servidores do GeForce NOW (Automático ou específica). Vale no próximo jogo.", // AcctDescGfnRegion
+    "Escolha quais lojas de PC aparecem no catálogo do GeForce NOW e vincule contas faltantes.", // AcctDescGfnStores
+    "Desconecta sua conta GeForce NOW e limpa os tokens NVIDIA salvos neste dispositivo.", // AcctDescDisconnectGfn
+    "Define o nome exibido no PSBox Loft e na barra superior quando não houver gamertag Xbox conectado.", // AcctDescPsboxName
+    "Abrindo navegador...", // OpeningBrowser
+    "Não foi possível abrir o navegador automaticamente. Escaneie o QR code ou copie o código.", // BrowserOpenFailed
+    "Navegador aberto ✓", // BrowserOpenedHint
+    "Lojas do GeForce NOW", // GfnStoresTitle
+    "Vincular conta", // GfnStoreLinkAccount
+    "Vinculada", // GfnStoreLinked
+    "Não vinculada", // GfnStoreNotLinked
 };

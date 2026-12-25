@@ -89,6 +89,7 @@ struct AccountStatusSnapshot {
     std::string gfnUserId;
     std::string gfnTier;              // "Free", "Priority", "Ultimate", or ""
     int gfnMaxSessionSeconds = 3600;
+    std::vector<std::string> gfnLinkedStores;
 
     std::string psboxDisplayName;
     std::string psboxUserId;

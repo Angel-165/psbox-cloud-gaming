@@ -3,8 +3,11 @@
 #include <cstddef>
 #include "ui/strings.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <string_view>
 
 namespace xc::ui {
 
@@ -29,6 +32,7 @@ constexpr std::array<LangInfo, kLangs> kInfo = {{
     {"Français", "fr", "fr-fr", "fr-FR"},
     {"Deutsch", "de", "de-de", "de-DE"},
     {"Italiano", "it", "it-it", "it-IT"},
+    {"한국어", "ko", "ko-kr", "ko-KR"},
 }};
 
 using Column = std::array<const char*, kStrs>;
@@ -39,9 +43,11 @@ using Column = std::array<const char*, kStrs>;
 #include "ui/i18n/strings_fr.inc"
 #include "ui/i18n/strings_de.inc"
 #include "ui/i18n/strings_it.inc"
+#include "ui/i18n/strings_ko.inc"
 
 constexpr std::array<const Column*, kLangs> kTable = {&kEnglish, &kPortugueseBR, &kSpanish,
-                                                      &kFrench,  &kGerman,       &kItalian};
+                                                      &kFrench,  &kGerman,       &kItalian,
+                                                      &kKorean};
 
 static_assert([] {
     for (size_t l = 0; l < kLangs; ++l) {
@@ -177,6 +183,93 @@ std::string formatXboxServicePlayError(const std::string& rawError) {
         return tr(Str::XboxServerError);
     }
     return {};
+}
+
+std::string localizeGenre(std::string_view raw) {
+    if (raw.empty()) return {};
+    std::string key;
+    key.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch == ' ' || ch == '-') key.push_back('_');
+        else key.push_back(static_cast<char>(std::toupper(ch)));
+    }
+    while (!key.empty() && key.front() == '_') key.erase(key.begin());
+    while (!key.empty() && key.back() == '_') key.pop_back();
+    if (key.empty()) return {};
+
+    struct Entry {
+        const char* key;
+        const char* text[static_cast<size_t>(Language::Count)];
+    };
+    // Order: English, PortugueseBR, Spanish, French, German, Italian, Korean
+    static constexpr Entry kGenres[] = {
+        {"FIRST_PERSON_SHOOTER", {"First-Person Shooter", "Tiro em primeira pessoa", "Shooter en primera persona", "Tir à la première personne", "Ego-Shooter", "Sparatutto in prima persona", "1인칭 슈팅"}},
+        {"THIRD_PERSON_SHOOTER", {"Third-Person Shooter", "Tiro em terceira pessoa", "Shooter en tercera persona", "Tir à la troisième personne", "Third-Person-Shooter", "Sparatutto in terza persona", "3인칭 슈팅"}},
+        {"SHOOTER", {"Shooter", "Tiro", "Shooter", "Tir", "Shooter", "Sparatutto", "슈팅"}},
+        {"ACTION_ADVENTURE", {"Action-Adventure", "Ação e aventura", "Acción y aventura", "Action-Aventure", "Action-Adventure", "Azione e avventura", "액션 어드벤처"}},
+        {"ACTION", {"Action", "Ação", "Acción", "Action", "Action", "Azione", "액션"}},
+        {"ADVENTURE", {"Adventure", "Aventura", "Aventura", "Aventure", "Abenteuer", "Avventura", "어드벤처"}},
+        {"ROLE_PLAYING", {"RPG", "RPG", "RPG", "RPG", "Rollenspiel", "GDR", "RPG"}},
+        {"ROLE_PLAYING_GAME", {"RPG", "RPG", "RPG", "RPG", "Rollenspiel", "GDR", "RPG"}},
+        {"ACTION_RPG", {"Action RPG", "RPG de ação", "RPG de acción", "Action-RPG", "Action-RPG", "GDR d'azione", "액션 RPG"}},
+        {"RPG", {"RPG", "RPG", "RPG", "RPG", "Rollenspiel", "GDR", "RPG"}},
+        {"SURVIVAL", {"Survival", "Sobrevivência", "Supervivencia", "Survie", "Überleben", "Sopravvivenza", "생존"}},
+        {"HORROR", {"Horror", "Terror", "Terror", "Horreur", "Horror", "Horror", "공포"}},
+        {"SURVIVAL_HORROR", {"Survival Horror", "Terror de sobrevivência", "Survival Horror", "Survival Horror", "Survival-Horror", "Survival Horror", "서바이벌 호러"}},
+        {"INDIE", {"Indie", "Indie", "Indie", "Indépendant", "Indie", "Indie", "인디"}},
+        {"SIMULATION", {"Simulation", "Simulação", "Simulación", "Simulation", "Simulation", "Simulazione", "시뮬레이션"}},
+        {"SIMULATOR", {"Simulation", "Simulação", "Simulación", "Simulation", "Simulation", "Simulazione", "시뮬레이션"}},
+        {"STRATEGY", {"Strategy", "Estratégia", "Estrategia", "Stratégie", "Strategie", "Strategia", "전략"}},
+        {"REAL_TIME_STRATEGY", {"Real-Time Strategy", "Estratégia em tempo real", "Estrategia en tiempo real", "Stratégie en temps réel", "Echtzeitstrategie", "Strategia in tempo reale", "실시간 전략"}},
+        {"TURN_BASED_STRATEGY", {"Turn-Based Strategy", "Estratégia por turnos", "Estrategia por turnos", "Stratégie au tour par tour", "Rundenstrategie", "Strategia a turni", "턴제 전략"}},
+        {"RACING", {"Racing", "Corrida", "Carreras", "Course", "Rennen", "Corse", "레이싱"}},
+        {"SPORTS", {"Sports", "Esportes", "Deportes", "Sport", "Sport", "Sport", "스포츠"}},
+        {"PUZZLE", {"Puzzle", "Quebra-cabeça", "Puzle", "Réflexion", "Puzzle", "Rompicapo", "퍼즐"}},
+        {"PLATFORMER", {"Platformer", "Plataforma", "Plataformas", "Plateforme", "Plattformer", "Platform", "플랫포머"}},
+        {"PLATFORM", {"Platformer", "Plataforma", "Plataformas", "Plateforme", "Plattformer", "Platform", "플랫포머"}},
+        {"FIGHTING", {"Fighting", "Luta", "Lucha", "Combat", "Kampfspiel", "Picchiaduro", "격투"}},
+        {"CASUAL", {"Casual", "Casual", "Casual", "Occasionnel", "Casual", "Casual", "캐주얼"}},
+        {"MMO", {"MMO", "MMO", "MMO", "MMO", "MMO", "MMO", "MMO"}},
+        {"MMORPG", {"MMORPG", "MMORPG", "MMORPG", "MMORPG", "MMORPG", "MMORPG", "MMORPG"}},
+        {"MOBA", {"MOBA", "MOBA", "MOBA", "MOBA", "MOBA", "MOBA", "MOBA"}},
+        {"OPEN_WORLD", {"Open World", "Mundo aberto", "Mundo abierto", "Monde ouvert", "Offene Welt", "Mondo aperto", "오픈 월드"}},
+        {"SANDBOX", {"Sandbox", "Sandbox", "Sandbox", "Bac à sable", "Sandbox", "Sandbox", "샌드박스"}},
+        {"STEALTH", {"Stealth", "Furtividade", "Sigilo", "Infiltration", "Stealth", "Stealth", "잠입"}},
+        {"ARCADE", {"Arcade", "Arcade", "Arcade", "Arcade", "Arcade", "Arcade", "아케이드"}},
+        {"FAMILY", {"Family", "Família", "Familia", "Famille", "Familie", "Famiglia", "가족"}},
+        {"MUSIC", {"Music", "Música", "Música", "Musique", "Musik", "Musica", "음악"}},
+        {"RHYTHM", {"Rhythm", "Ritmo", "Ritmo", "Rythme", "Rhythmus", "Ritmo", "리듬"}},
+        {"FREE_TO_PLAY", {"Free to Play", "Grátis para jogar", "Gratis para jugar", "Gratuit", "Kostenlos spielbar", "Gratis", "무료 플레이"}},
+        {"MULTIPLAYER", {"Multiplayer", "Multijogador", "Multijugador", "Multijoueur", "Mehrspieler", "Multigiocatore", "멀티플레이어"}},
+        {"CO_OP", {"Co-op", "Cooperativo", "Cooperativo", "Coopératif", "Koop", "Cooperativo", "협동"}},
+        {"COOP", {"Co-op", "Cooperativo", "Cooperativo", "Coopératif", "Koop", "Cooperativo", "협동"}},
+        {"BATTLE_ROYALE", {"Battle Royale", "Battle Royale", "Battle Royale", "Battle Royale", "Battle Royale", "Battle Royale", "배틀 로얄"}},
+        {"CARD_GAME", {"Card Game", "Jogo de cartas", "Juego de cartas", "Jeu de cartes", "Kartenspiel", "Gioco di carte", "카드 게임"}},
+        {"BOARD_GAME", {"Board Game", "Jogo de tabuleiro", "Juego de mesa", "Jeu de société", "Brettspiel", "Gioco da tavolo", "보드 게임"}},
+        {"ROGUELIKE", {"Roguelike", "Roguelike", "Roguelike", "Roguelike", "Roguelike", "Roguelike", "로그라이크"}},
+        {"ROGUELITE", {"Roguelite", "Roguelite", "Roguelite", "Roguelite", "Roguelite", "Roguelite", "로그라이트"}},
+        {"HACK_AND_SLASH", {"Hack and Slash", "Hack and Slash", "Hack and Slash", "Hack and Slash", "Hack and Slash", "Hack and Slash", "핵 앤 슬래시"}},
+    };
+
+    const size_t langIdx = std::min(static_cast<size_t>(language()), kLangs - 1);
+    for (const auto& e : kGenres) {
+        if (key == e.key) return e.text[langIdx];
+    }
+
+    // Clean Title-Case fallback so raw UPPER_SNAKE_CASE enums never leak into the UI.
+    std::string out;
+    out.reserve(key.size());
+    bool capNext = true;
+    for (unsigned char ch : key) {
+        if (ch == '_') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            capNext = true;
+        } else {
+            out.push_back(static_cast<char>(capNext ? std::toupper(ch) : std::tolower(ch)));
+            capNext = false;
+        }
+    }
+    return out;
 }
 
 }  // namespace xc::ui

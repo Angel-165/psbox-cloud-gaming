@@ -42,6 +42,7 @@ struct LoftPresenceMeta {
     std::vector<std::string> features;
     std::string objectActivity;
     std::string psboxDisplayName;
+    std::string language;
 
     bool operator==(const LoftPresenceMeta& o) const {
         return platform == o.platform && subscription == o.subscription &&
@@ -49,7 +50,7 @@ struct LoftPresenceMeta {
                screen == o.screen && appVersion == o.appVersion &&
                clientSessionId == o.clientSessionId && dualScreen == o.dualScreen &&
                features == o.features && objectActivity == o.objectActivity &&
-               psboxDisplayName == o.psboxDisplayName;
+               psboxDisplayName == o.psboxDisplayName && language == o.language;
     }
     bool operator!=(const LoftPresenceMeta& o) const { return !(*this == o); }
 };
@@ -148,6 +149,7 @@ inline json::Value buildLoftPresencePayload(const LoftPresenceMeta& meta) {
     payload.set("dualScreen", meta.dualScreen);
     payload.set("objectActivity", meta.objectActivity);
     if (!meta.psboxDisplayName.empty()) payload.set("psboxDisplayName", meta.psboxDisplayName);
+    if (!meta.language.empty()) payload.set("language", meta.language);
     if (!meta.features.empty()) {
         auto featuresArr = json::Value::array();
         for (const auto& f : meta.features) {

@@ -107,16 +107,40 @@ bool storeMatches(const std::string& appStore, const std::string& normalizedFilt
     return toLowerAscii(appStore).find(normalizedFilter) != std::string::npos;
 }
 
+std::vector<std::string> splitStoreFilters(const std::string& raw) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+        size_t comma = raw.find(',', pos);
+        size_t end = (comma == std::string::npos) ? raw.size() : comma;
+        std::string tok = canonicalStoreToken(raw.substr(pos, end - pos));
+        if (!tok.empty() && std::find(out.begin(), out.end(), tok) == out.end()) {
+            out.push_back(std::move(tok));
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+bool storeMatchesAny(const std::string& appStore, const std::vector<std::string>& filters) {
+    if (filters.empty()) return true;
+    for (const auto& f : filters) {
+        if (storeMatches(appStore, f)) return true;
+    }
+    return false;
+}
+
 const GfnVariant* selectVariant(const GfnGame& game, const std::string& storeFilter) {
-    const std::string normFilter = canonicalStoreToken(storeFilter);
+    const auto filters = splitStoreFilters(storeFilter);
     const GfnVariant* firstMatching = nullptr;
     const GfnVariant* firstOwned = nullptr;
     const GfnVariant* firstWithId = nullptr;
     const GfnVariant* firstFree = nullptr;
 
     for (const auto& v : game.variants) {
-        if (!normFilter.empty()) {
-            if (storeMatches(v.appStore, normFilter)) {
+        if (!filters.empty()) {
+            if (storeMatchesAny(v.appStore, filters)) {
                 if (v.owned) return &v;
                 if (!firstMatching) firstMatching = &v;
             }
@@ -127,7 +151,7 @@ const GfnVariant* selectVariant(const GfnGame& game, const std::string& storeFil
         }
     }
 
-    if (!normFilter.empty()) return firstMatching;
+    if (!filters.empty()) return firstMatching;
     if (firstOwned) return firstOwned;
     if (firstFree) return firstFree;
     if (firstWithId) return firstWithId;
@@ -364,12 +388,12 @@ bool isGfnProductId(const std::string& productId) {
 }
 
 bool matchesStoreFilter(const GfnGame& game, const std::string& storeFilter) {
-    const std::string norm = canonicalStoreToken(storeFilter);
-    if (norm.empty()) return true;
+    const auto filters = splitStoreFilters(storeFilter);
+    if (filters.empty()) return true;
     for (const auto& v : game.variants) {
-        if (storeMatches(v.appStore, norm)) return true;
+        if (storeMatchesAny(v.appStore, filters)) return true;
     }
-    if (!game.storePlatform.empty() && storeMatches(game.storePlatform, norm)) {
+    if (!game.storePlatform.empty() && storeMatchesAny(game.storePlatform, filters)) {
         return true;
     }
     return false;

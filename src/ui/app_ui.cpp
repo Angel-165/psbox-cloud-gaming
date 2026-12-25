@@ -367,16 +367,14 @@ std::vector<int> AppUi::accountCenterLeftRowsLocked() const {
 std::vector<int> AppUi::accountCenterRightRowsLocked() const {
     // GeForce NOW column:
     //   2: Connect / Reconnect Account
-    //   3: GFN Zone / Region (cycleable)
-    //   4: GFN Preferred Store (cycleable)
-    //   5: Refresh GFN Catalog (when connected)
+    //   3: Server Region (cycleable after confirm)
+    //   4: GFN Stores (opens multi-store toggle + account link modal)
     //   6: Disconnect GeForce NOW (when connected)
     std::vector<int> rows;
     rows.push_back(2);
     rows.push_back(3);
     rows.push_back(4);
     if (accountStatus_.gfnConnected) {
-        rows.push_back(5);
         rows.push_back(6);
     }
     return rows;
@@ -2261,22 +2259,27 @@ media::LoftAudioScene AppUi::loftAudioScene() {
     using loft::kart::TrackId;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!settings_.loftEnabled || screen_ != Screen::Loft || !loft_ || !loft_->isOpened()) return {LoftTrack::None};
+    const bool musicOn = loft_->musicEnabled();
+    auto maybeMute = [&](media::LoftAudioScene scene) {
+        if (!musicOn) scene.track = media::LoftTrack::None;
+        return scene;
+    };
     switch (loft_->mode()) {
-        case Mode::UnoGame: return {LoftTrack::Uno, {}, loft_->takeUnoAudioEvents()};
-        case Mode::PokerGame: return {LoftTrack::Poker, {}, loft_->pokerUi().takeAudioEvents()};
+        case Mode::UnoGame: return maybeMute({LoftTrack::Uno, {}, loft_->takeUnoAudioEvents()});
+        case Mode::PokerGame: return maybeMute({LoftTrack::Poker, {}, loft_->pokerUi().takeAudioEvents()});
         case Mode::TcgGame: {
             auto& tcg = loft_->tcgUi();
             media::LoftAudioScene scene{LoftTrack::Tcg};
             scene.cards = tcg.takeAudioEvents();
             if (scene.cards.active && tcg.engine().isGameOver())
                 scene.track = tcg.engine().winner() == 0 ? LoftTrack::TcgVictory : LoftTrack::TcgDefeat;
-            return scene;
+            return maybeMute(scene);
         }
         case Mode::KartGame: {
             const auto& kart = loft_->kartUi();
-            if (kart.screen() == KartScreen::Podium) return {LoftTrack::KartPodium};
+            if (kart.screen() == KartScreen::Podium) return maybeMute({LoftTrack::KartPodium});
             if (kart.screen() == KartScreen::MainMenu || kart.isGarageOpen())
-                return {LoftTrack::KartMenu};
+                return maybeMute({LoftTrack::KartMenu});
             media::LoftAudioScene scene{LoftTrack::KartMenu};
             const auto& engine = kart.engine();
             switch (engine.trackId()) {
@@ -2300,9 +2303,9 @@ media::LoftAudioScene AppUi::loftAudioScene() {
                     .jumps = player.jumpSounds,
                 };
             }
-            return scene;
+            return maybeMute(scene);
         }
-        default: return {LoftTrack::Apartment};
+        default: return maybeMute({LoftTrack::Apartment});
     }
 }
 

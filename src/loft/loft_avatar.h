@@ -19,10 +19,10 @@ public:
     void resetPosition(float worldX, float worldY, Facing f = Facing::Up);
 
     // 60 FPS update: movement with sliding collision, sitting auto-stand on move,
-    // 90s consumable hold timer + periodic sipping animation, and emote expiration.
+    // and 90s consumable hold timer + periodic sipping animation.
     void update(float dtSeconds, const ui::NavInput& input, const LoftMap& map);
 
-    // Passive frame timer tick (consumables, emotes, and brief idle-stop grace)
+    // Passive frame timer tick (consumables and brief idle-stop grace)
     // without wiping active walk animation phase between handleInput() and render().
     void tickPassive(float dtSeconds);
 
@@ -35,8 +35,6 @@ public:
     // - If empty-handed or holding a DIFFERENT catalogId, switches and returns true.
     bool tryHoldConsumable(const std::string& catalogId, const std::string& kind, ui::Color color);
     void clearConsumable() { held_ = HeldConsumable{}; }
-
-    void triggerEmote(const std::string& emoteId, float durationSec = 3.5f);
 
     // Probe point in front of avatar for interaction / physical removal
     std::pair<float, float> interactionProbePoint() const;
@@ -55,8 +53,6 @@ public:
     int seatSlot() const { return seatSlot_; }
 
     const HeldConsumable& heldConsumable() const { return held_; }
-    const std::string& activeEmote() const { return activeEmote_; }
-    float emoteRemainingSec() const { return emoteRemainSec_; }
 
 private:
     float x_ = 12.5f * kTileSize;
@@ -73,8 +69,6 @@ private:
     int seatSlot_ = -1;
 
     HeldConsumable held_;
-    std::string activeEmote_;
-    float emoteRemainSec_ = 0.0f;
 };
 
 } // namespace xc::loft

@@ -201,14 +201,16 @@ foreach(icon guitar)
         COMMENT "Embedding assets/icons/${icon}.svg")
     list(APPEND XC_BUILTIN_ICONS "${out}")
 endforeach()
-set(kbm_icon_out "${CMAKE_CURRENT_BINARY_DIR}/generated/icon_kbm_png.cpp")
-add_custom_command(
-    OUTPUT "${kbm_icon_out}"
-    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/kbm.png -DOUT=${kbm_icon_out}
-            -DNAME=xc_icon_kbm_png -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
-    DEPENDS assets/icons/kbm.png cmake/embed_file.cmake
-    COMMENT "Embedding assets/icons/kbm.png")
-list(APPEND XC_BUILTIN_ICONS "${kbm_icon_out}")
+foreach(icon IN ITEMS kbm pad star gear store_steam store_epic store_ubisoft store_xbox store_ea store_gog store_battlenet)
+    set(png_icon_out "${CMAKE_CURRENT_BINARY_DIR}/generated/icon_${icon}_png.cpp")
+    add_custom_command(
+        OUTPUT "${png_icon_out}"
+        COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/${icon}.png -DOUT=${png_icon_out}
+                -DNAME=xc_icon_${icon}_png -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+        DEPENDS assets/icons/${icon}.png cmake/embed_file.cmake
+        COMMENT "Embedding assets/icons/${icon}.png")
+    list(APPEND XC_BUILTIN_ICONS "${png_icon_out}")
+endforeach()
 
 # The Smartglass WebUI (src/app/webui/{index.html,style.css,app.js}), assembled and embedded at build time.
 set(XC_BUILTIN_WEBUI "${CMAKE_CURRENT_BINARY_DIR}/generated/webui_index_html.cpp")

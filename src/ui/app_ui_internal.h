@@ -522,7 +522,93 @@ inline Rect oskActionRect(int col) {
 }
 
 inline constexpr const char* kGfnStores[] = {
-    "", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG"
+    "", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET"
 };
+
+inline constexpr const char* kGfnStoreChoices[] = {
+    "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET"
+};
+
+inline std::string gfnStoreTokenLower(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch == ' ' || ch == '\t') continue;
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    if (out == "uplay") return "ubisoft";
+    if (out == "egs") return "epic";
+    if (out == "battle.net" || out == "battle_net") return "battlenet";
+    if (out == "ms_store" || out == "microsoft" || out == "microsoft_store" || out == "game_pass") return "xbox";
+    if (out == "ea_app" || out == "origin") return "ea";
+    return out;
+}
+
+inline const char* gfnStoreDisplayName(std::string_view tok) {
+    const std::string l = gfnStoreTokenLower(tok);
+    if (l == "steam") return "Steam";
+    if (l == "epic") return "Epic Games";
+    if (l == "ubisoft") return "Ubisoft";
+    if (l == "xbox") return "Xbox";
+    if (l == "ea") return "EA";
+    if (l == "gog") return "GOG";
+    if (l == "battlenet") return "Battle.net";
+    if (l == "f2p" || l == "nvidia" || l == "gfn") return "NVIDIA";
+    return "PC";
+}
+
+inline std::vector<std::string> parseGfnStoreCsv(std::string_view csv) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+        size_t comma = csv.find(',', pos);
+        size_t end = (comma == std::string_view::npos) ? csv.size() : comma;
+        std::string tok = gfnStoreTokenLower(csv.substr(pos, end - pos));
+        if (!tok.empty() && tok != "all" && std::find(out.begin(), out.end(), tok) == out.end()) {
+            out.push_back(std::move(tok));
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+inline bool isGfnStoreEnabledInCsv(std::string_view csv, std::string_view storeTok) {
+    const auto list = parseGfnStoreCsv(csv);
+    if (list.empty()) return true;  // empty filter means all stores enabled
+    const std::string target = gfnStoreTokenLower(storeTok);
+    return std::find(list.begin(), list.end(), target) != list.end();
+}
+
+inline std::string toggleGfnStoreInCsv(std::string_view csv, std::string_view storeTok) {
+    auto list = parseGfnStoreCsv(csv);
+    if (list.empty()) {
+        // Start from all enabled so toggling one store OFF leaves the rest enabled.
+        for (const char* s : kGfnStoreChoices) list.push_back(gfnStoreTokenLower(s));
+    }
+    const std::string target = gfnStoreTokenLower(storeTok);
+    auto it = std::find(list.begin(), list.end(), target);
+    if (it != list.end()) {
+        if (list.size() > 1) list.erase(it);  // keep at least one store enabled
+    } else {
+        list.push_back(target);
+    }
+    if (list.size() >= std::size(kGfnStoreChoices)) return {};  // all enabled -> ""
+    std::sort(list.begin(), list.end());
+    std::string out;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (i) out.push_back(',');
+        out += list[i];
+    }
+    return out;
+}
+
+inline bool isGfnStoreLinked(const std::vector<std::string>& linkedStores, std::string_view storeTok) {
+    const std::string target = gfnStoreTokenLower(storeTok);
+    for (const auto& s : linkedStores) {
+        if (gfnStoreTokenLower(s) == target) return true;
+    }
+    return false;
+}
 
 }  // namespace xc::ui

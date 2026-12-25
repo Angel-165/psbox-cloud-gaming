@@ -781,8 +781,16 @@ void testLoftMatchIndicators() {
     screen->open(path,"Guest",false);
     CHECK(!screen->showMatchIndicators());
     screen->setMode(Screen::Mode::Settings);
-    screen->handlePointer(960,458,true);
+    screen->handlePointer(960, 420, true);
     CHECK(screen->showMatchIndicators());
+    // Also verify Loft music toggle persists locally.
+    CHECK(screen->musicEnabled());
+    screen->handleInput(ui::NavInput{.down = true});
+    screen->handleInput(ui::NavInput{.accept = true});
+    CHECK(!screen->musicEnabled());
+    screen->close();
+    screen->open(path,"Guest",false);
+    CHECK(!screen->musicEnabled());
     screen->close();
     std::remove(path.c_str());
 }
@@ -1658,8 +1666,8 @@ void testLoftAppUiAndRendering() {
         app.handle(applyNav);
         CHECK(loft->draftAvatarConfig().hairStyle != hairInitial);
 
-        // Cross both lines of Olhos to reach Boca, then move right and apply a mouth.
-        for (int d = 0; d < 3; ++d) {
+        // Cross the second line of Cabelo and both lines of Olhos to reach Boca, then move right and apply a mouth.
+        for (int d = 0; d < 4; ++d) {
             ui::NavInput dNav{};
             dNav.down = true;
             app.handle(dNav);
@@ -1890,6 +1898,7 @@ void testLoftAvatarFirstVisitAndWrappedGrid() {
     CHECK(screen.draftAvatarConfig().hairStyle == "bob");
 
     const ui::NavInput down{.down = true};
+    screen.handleInput(down); // Cabelo, second line
     screen.handleInput(down); // Olhos, first line
     screen.handleInput(down); // Olhos, second line
     screen.handleInput(down); // Boca, first line
@@ -5199,7 +5208,9 @@ void testTcgLanguageAndControls() {
     const auto previousStyle = ui::g_glyphStyle.load();
     const bool previousKeys = ui::g_keyboardHints.load();
     const char* names[] = {"Seraphina, Archangel", "Seraphina, Arcanjo", "Seraphina, Arcángel",
-                           "Seraphina, archange", "Seraphina, Erzengel", "Seraphina, Arcangelo"};
+                           "Seraphina, archange", "Seraphina, Erzengel", "Seraphina, Arcangelo",
+                           "세라피나, 대천사"};
+    static_assert(std::size(names) == static_cast<size_t>(ui::Language::Count));
     for (int i = 0; i < static_cast<int>(ui::Language::Count); ++i) {
         ui::setLanguage(static_cast<ui::Language>(i));
         const auto& catalog = TcgCatalog::shared();
@@ -10407,8 +10418,8 @@ void testLoftConcurrentQueueLifecycleStress() {
 
 static void testCardGameLocalization() {
     const auto saved = ui::language();
-    const char* wild[] = {"Wild", "Coringa", "Comodín", "Joker", "Joker", "Jolly"};
-    const char* hand[] = {"Hand: ", "Mão: ", "Mano: ", "Main : ", "Hand: ", "Mano: "};
+    const char* wild[] = {"Wild", "Coringa", "Comodín", "Joker", "Joker", "Jolly", "야생"};
+    const char* hand[] = {"Hand: ", "Mão: ", "Mano: ", "Main : ", "Hand: ", "Mano: ", "손: "};
     static_assert(std::size(wild) == static_cast<size_t>(ui::Language::Count));
     static_assert(std::size(hand) == std::size(wild));
     loft::cards::Card card;

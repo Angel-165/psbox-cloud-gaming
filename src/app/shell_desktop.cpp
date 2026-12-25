@@ -350,6 +350,15 @@ bool fullscreenSwitched(bool& on) {
 }
 
 bool openUrl(const std::string& url) {
+#if !defined(XC_PLATFORM_MOBILE)
+    // Lower/exit fullscreen briefly so the external browser window actually gets focus on Linux/desktop.
+    if (SDL_Window* w = display::sdlWindow()) {
+        if (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) {
+            SDL_SetWindowFullscreen(w, false);
+        }
+        SDL_MinimizeWindow(w);
+    }
+#endif
     if (platform::openExternalUrl(url)) return true;
     if (SDL_OpenURL(url.c_str())) return true;
     XC_LOGW("browser: %s", SDL_GetError());

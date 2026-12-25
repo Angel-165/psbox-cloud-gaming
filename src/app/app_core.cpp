@@ -1712,8 +1712,11 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             // A desktop: the sign-in page, the report form, the release page.
             bool ok = shell::openUrl(ev.url);
             XC_LOGI("browser: %s (a link of %zu characters)", ok ? "opened" : "could not be opened", ev.url.size());
-            if (g_ui && ev.url.starts_with("https://checkout.stripe.com/")) {
-                g_ui->notifyLoftSupportBrowserResult(ok);
+            if (g_ui) {
+                g_ui->showToast(ui::tr(ok ? ui::Str::OpeningBrowser : ui::Str::BrowserOpenFailed));
+                if (ev.url.starts_with("https://checkout.stripe.com/")) {
+                    g_ui->notifyLoftSupportBrowserResult(ok);
+                }
             }
             break;
         }
@@ -2886,6 +2889,7 @@ void coreShutdown() {
     if (!workerDone || !pricesDone)
         XC_LOGW("closing: %s%s%s still busy, left to the exit", workerDone ? "" : "the worker",
                 !workerDone && !pricesDone ? " and " : "", pricesDone ? "" : "the price loop");
+    g_ui.reset();
     if (g_images) {
         g_images->stop();
         g_images.reset();

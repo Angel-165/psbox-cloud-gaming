@@ -102,6 +102,11 @@ void AppUi::handleHome(const NavInput& in, UiEvent& ev, std::function<void()>& o
         searching_ = false;
         rebuild(false);
         dirty_ = true;
+        if (masterTab_ == MasterTab::GeForceNow && accountStatus_.gfnConnected &&
+            (gfnLastAutoRefreshMs_ == 0 || (in.nowMs >= gfnLastAutoRefreshMs_ && in.nowMs - gfnLastAutoRefreshMs_ >= 300000))) {
+            gfnLastAutoRefreshMs_ = in.nowMs ? in.nowMs : 1;
+            ev.action = Action::RefreshGfnLibrary;
+        }
         return;
     }
     if (in.l1 || in.r1) {
@@ -802,9 +807,39 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     }
 
     if (screen_ == Screen::AccountCenter) {
+        if (gfnStoresModalOpen_) {
+            for (const auto& [idx, r] : gfnStoresLinkRects_) {
+                if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                    gfnStoresModalFocus_ = idx;
+                    if (caps_.openUrl) {
+                        ev.action = Action::OpenUrl;
+                        ev.url = "https://play.geforcenow.com/mall/#/layout/games";
+                    } else {
+                        showToast(tr(Str::GfnStoreLinkAccount));
+                    }
+                    dirty_ = true;
+                    return ev;
+                }
+            }
+            for (const auto& [idx, r] : gfnStoresModalRects_) {
+                if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                    gfnStoresModalFocus_ = idx;
+                    gfnPreferredStore_ = toggleGfnStoreInCsv(gfnPreferredStore_, kGfnStoreChoices[idx]);
+                    ev.action = Action::SaveGfnSettings;
+                    ev.gfnRegion = gfnRegion_;
+                    ev.gfnPreferredStore = gfnPreferredStore_;
+                    dirty_ = true;
+                    return ev;
+                }
+            }
+            gfnStoresModalOpen_ = false;
+            dirty_ = true;
+            return ev;
+        }
         if (accountCenterBackBtn_.w > 0 &&
             x >= accountCenterBackBtn_.x && x < accountCenterBackBtn_.x + accountCenterBackBtn_.w &&
             y >= accountCenterBackBtn_.y && y < accountCenterBackBtn_.y + accountCenterBackBtn_.h) {
+            accountCenterEditing_ = false;
             screen_ = accountCenterReturnScreen_;
             dirty_ = true;
             return ev;
@@ -817,6 +852,12 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                         accountCenterFocus_ = static_cast<int>(idx);
                         break;
                     }
+                }
+                if (rowId == 4) {
+                    gfnStoresModalOpen_ = true;
+                    gfnStoresModalFocus_ = 0;
+                    dirty_ = true;
+                    return ev;
                 }
                 NavInput sim;
                 sim.accept = true;
@@ -856,6 +897,11 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             signInBrowserBtn_.w > 0 && signInBrowserBtn_.h > 0 &&
             x >= signInBrowserBtn_.x && x < signInBrowserBtn_.x + signInBrowserBtn_.w &&
             y >= signInBrowserBtn_.y && y < signInBrowserBtn_.y + signInBrowserBtn_.h) {
+            const uint64_t clickNow = platform::nowMs();
+            if (clickNow < signInBrowserFeedbackUntilMs_ && clickNow + 1500 >= signInBrowserFeedbackUntilMs_) {
+                return ev;
+            }
+            signInBrowserFeedbackUntilMs_ = clickNow + 3000;
             ev.action = Action::OpenUrl;
             if (isGfn) {
                 ev.url = codeUrl_;
@@ -865,6 +911,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     ev.url += (ev.url.find('?') == std::string::npos ? "?otc=" : "&otc=") + code_;
                 }
             }
+            showToast(tr(Str::BrowserOpenedHint));
             return ev;
         }
         if (!code_.empty() && signInCodeRect_.w > 0 && signInCodeRect_.h > 0 &&
@@ -982,16 +1029,15 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     // Check avatar / settings button click to open settings
     if (screen_ == Screen::Home && !searching_) {
         bool openSettingsHit = false;
-        if (platform::hasTouchscreen()) {
-            constexpr int kAvatarRight = kW - 120;
-            Rect settingsBtn{kAvatarRight + (120 - 52) / 2, 46, 52, 52};
+        if (settingsGearRect_.w > 0 && settingsGearRect_.h > 0) {
             openSettingsHit =
-                (x >= settingsBtn.x - 12 && x <= settingsBtn.x + settingsBtn.w + 12 && y >= settingsBtn.y - 12 && y <= settingsBtn.y + settingsBtn.h + 12) ||
-                (x >= kAvatarRight - 70 && x <= kW && y >= 30 && y <= 120);
+                (x >= settingsGearRect_.x - 12 && x <= settingsGearRect_.x + settingsGearRect_.w + 12 &&
+                 y >= settingsGearRect_.y - 12 && y <= settingsGearRect_.y + settingsGearRect_.h + 12) ||
+                (x >= settingsGearRect_.x - 90 && x <= kW && y >= 30 && y <= 120);
         } else {
-            // Non-touchscreen (Desktop mouse): only the avatar circle opens Settings (no touch gear button)
-            constexpr int kAvatarRight = kW - kMargin;
-            openSettingsHit = (x >= kAvatarRight - 52 && x <= kAvatarRight && y >= 46 && y <= 98);
+            // Compact / fallback: avatar circle opens Settings
+            const int avatarRight = compact43_ ? 1656 : (kW - kMargin);
+            openSettingsHit = (x >= avatarRight - 52 && x <= avatarRight && y >= 46 && y <= 98);
         }
         if (openSettingsHit) {
             screen_ = Screen::Settings;
@@ -1042,17 +1088,30 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
         }
     }
 
-    // Check top bar tabs & subtle Support pill
-    if (screen_ == Screen::Home && !updatePrompt_ && !quitPrompt_ && !reportOpen_ && y >= 34 && y <= 110) {
-        if (homeSupportRect_.w > 0 && x >= homeSupportRect_.x && x < homeSupportRect_.x + homeSupportRect_.w &&
-            y >= homeSupportRect_.y && y < homeSupportRect_.y + homeSupportRect_.h) {
+    // Support CTA pill (centered below tabs, so hit-test outside the y<=110 tab bar gate)
+    if (screen_ == Screen::Home && !updatePrompt_ && !quitPrompt_ && !reportOpen_ &&
+        homeSupportRect_.w > 0 && homeSupportRect_.h > 0 &&
+        x >= homeSupportRect_.x && x < homeSupportRect_.x + homeSupportRect_.w &&
+        y >= homeSupportRect_.y && y < homeSupportRect_.y + homeSupportRect_.h) {
+        const bool stripeCheckout = settings_.loftEnabled && !loftSnapshot_.isNull() &&
+                                    (loftSnapshot_["stripeLiveCheckout"].asBool() ||
+                                     loftSnapshot_["stripeTestCheckout"].asBool());
+        if (stripeCheckout) {
             std::function<void()> nudge;
             openLoftLocked("", nudge);
             if (loft_) loft_->openSupportProject();
             lock.unlock();
             if (nudge) nudge();
-            return ev;
+        } else {
+            screen_ = Screen::Settings;
+            openTester(Tester::Donation);
+            dirty_ = true;
         }
+        return ev;
+    }
+
+    // Check top bar tabs
+    if (screen_ == Screen::Home && !updatePrompt_ && !quitPrompt_ && !reportOpen_ && y >= 34 && y <= 110) {
         const auto hitR = [&](const Rect& r) {
             return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         };
@@ -1078,6 +1137,12 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                 query_.clear();
                 rebuild(false);
                 dirty_ = true;
+                const uint64_t nowMs = platform::nowMs();
+                if (masterTab_ == MasterTab::GeForceNow && accountStatus_.gfnConnected &&
+                    (gfnLastAutoRefreshMs_ == 0 || (nowMs >= gfnLastAutoRefreshMs_ && nowMs - gfnLastAutoRefreshMs_ >= 300000))) {
+                    gfnLastAutoRefreshMs_ = nowMs ? nowMs : 1;
+                    ev.action = Action::RefreshGfnLibrary;
+                }
                 return ev;
             }
         }
@@ -2102,8 +2167,12 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
             }
             if (signInProvider_ == provider::ProviderKind::GeForceNow) {
                 if (in.accept && caps_.openUrl && !codeUrl_.empty()) {
-                    ev.action = Action::OpenUrl;
-                    ev.url = codeUrl_;
+                    if (in.nowMs >= signInBrowserFeedbackUntilMs_ || in.nowMs + 1500 < signInBrowserFeedbackUntilMs_) {
+                        signInBrowserFeedbackUntilMs_ = in.nowMs + 3000;
+                        ev.action = Action::OpenUrl;
+                        ev.url = codeUrl_;
+                        dirty_ = true;
+                    }
                 } else if (in.back) {
                     ev.action = Action::CancelSignIn;
                     screen_ = (accountStatus_.xboxConnected || accountStatus_.gfnConnected)
@@ -2115,10 +2184,14 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
             }
             // Desktop or touchscreen Android: Cross/A opens the sign-in page in the browser.
             if (in.accept && (caps_.openUrl || platform::hasTouchscreen())) {
-                ev.action = Action::OpenUrl;
-                ev.url = codeUrl_.empty() ? "https://www.microsoft.com/link" : codeUrl_;
-                if (!code_.empty() && ev.url.find("otc=") == std::string::npos) {
-                    ev.url += (ev.url.find('?') == std::string::npos ? "?otc=" : "&otc=") + code_;
+                if (in.nowMs >= signInBrowserFeedbackUntilMs_ || in.nowMs + 1500 < signInBrowserFeedbackUntilMs_) {
+                    signInBrowserFeedbackUntilMs_ = in.nowMs + 3000;
+                    ev.action = Action::OpenUrl;
+                    ev.url = codeUrl_.empty() ? "https://www.microsoft.com/link" : codeUrl_;
+                    if (!code_.empty() && ev.url.find("otc=") == std::string::npos) {
+                        ev.url += (ev.url.find('?') == std::string::npos ? "?otc=" : "&otc=") + code_;
+                    }
+                    dirty_ = true;
                 }
             } else if (in.back) {
                 ev.action = Action::CancelSignIn;
@@ -2556,6 +2629,7 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
         default: break;
     }
     // Sign out: hold TOUCHPAD for 5 s on the home or error screen.
+    // Quick tap (< 500 ms) on Home opens the Support modal / Loft Stripe checkout.
     bool canSignOut = screen_ == Screen::Home || screen_ == Screen::Error;
     if (canSignOut && in.touchpad && !signOutLatched_) {
         if (!signOutHoldStart_) signOutHoldStart_ = in.nowMs ? in.nowMs : 1;
@@ -2566,7 +2640,24 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
         }
         dirty_ = true;
     } else if (!in.touchpad || !canSignOut) {
-        if (signOutHoldStart_) dirty_ = true;
+        if (signOutHoldStart_) {
+            const uint64_t heldMs = (in.nowMs >= signOutHoldStart_) ? (in.nowMs - signOutHoldStart_) : 0;
+            if (!in.touchpad && !signOutLatched_ && screen_ == Screen::Home &&
+                !updatePrompt_ && !quitPrompt_ && !reportOpen_ && !searching_ &&
+                heldMs > 0 && heldMs < 500) {
+                const bool stripeCheckout = settings_.loftEnabled && !loftSnapshot_.isNull() &&
+                                            (loftSnapshot_["stripeLiveCheckout"].asBool() ||
+                                             loftSnapshot_["stripeTestCheckout"].asBool());
+                if (stripeCheckout) {
+                    openLoftLocked("", outNudge);
+                    if (loft_) loft_->openSupportProject();
+                } else {
+                    screen_ = Screen::Settings;
+                    openTester(Tester::Donation);
+                }
+            }
+            dirty_ = true;
+        }
         signOutHoldStart_ = 0;
         if (!in.touchpad) signOutLatched_ = false;
     }
@@ -2663,12 +2754,52 @@ void AppUi::handleOnboarding(const NavInput& in, UiEvent& ev) {
 }
 
 void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
+    if (gfnStoresModalOpen_) {
+        constexpr int kStoreCount = static_cast<int>(std::size(kGfnStoreChoices));
+        gfnStoresModalFocus_ = std::clamp(gfnStoresModalFocus_, 0, kStoreCount - 1);
+        if (in.back || in.options) {
+            gfnStoresModalOpen_ = false;
+            dirty_ = true;
+            return;
+        }
+        if (in.up) {
+            gfnStoresModalFocus_ = (gfnStoresModalFocus_ + kStoreCount - 1) % kStoreCount;
+            dirty_ = true;
+            return;
+        }
+        if (in.down) {
+            gfnStoresModalFocus_ = (gfnStoresModalFocus_ + 1) % kStoreCount;
+            dirty_ = true;
+            return;
+        }
+        if (in.accept) {
+            gfnPreferredStore_ = toggleGfnStoreInCsv(gfnPreferredStore_, kGfnStoreChoices[gfnStoresModalFocus_]);
+            ev.action = Action::SaveGfnSettings;
+            ev.gfnRegion = gfnRegion_;
+            ev.gfnPreferredStore = gfnPreferredStore_;
+            dirty_ = true;
+            return;
+        }
+        if (in.triangle || in.square) {
+            if (caps_.openUrl) {
+                ev.action = Action::OpenUrl;
+                ev.url = "https://play.geforcenow.com/mall/#/layout/games";
+            } else {
+                showToast("play.geforcenow.com");
+            }
+            dirty_ = true;
+            return;
+        }
+        return;
+    }
+
     const auto leftRows = accountCenterLeftRowsLocked();
     const auto rightRows = accountCenterRightRowsLocked();
     const auto rows = visibleAccountCenterRowsLocked();
     const bool hasBottom = gamertag_.empty();
     if (rows.empty()) {
         if (in.back) {
+            accountCenterEditing_ = false;
             screen_ = accountCenterReturnScreen_;
             dirty_ = true;
         }
@@ -2697,13 +2828,26 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     const bool onRight = rightIdx >= 0;
     const bool onBottom = (rowId == 7);
 
-    if (in.back || in.options) {
+    if (in.options) {
+        accountCenterEditing_ = false;
+        screen_ = accountCenterReturnScreen_;
+        dirty_ = true;
+        return;
+    }
+
+    if (in.back) {
+        if (accountCenterEditing_) {
+            accountCenterEditing_ = false;
+            dirty_ = true;
+            return;
+        }
         screen_ = accountCenterReturnScreen_;
         dirty_ = true;
         return;
     }
 
     if (in.down) {
+        accountCenterEditing_ = false;
         if (onLeft) {
             if (leftIdx + 1 < static_cast<int>(leftRows.size())) setFocusRow(leftRows[static_cast<size_t>(leftIdx + 1)]);
             else if (hasBottom) setFocusRow(7);
@@ -2719,6 +2863,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     }
 
     if (in.up) {
+        accountCenterEditing_ = false;
         if (onLeft) {
             if (leftIdx > 0) setFocusRow(leftRows[static_cast<size_t>(leftIdx - 1)]);
             else if (hasBottom) setFocusRow(7);
@@ -2734,6 +2879,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     }
 
     auto switchColumn = [&]() {
+        accountCenterEditing_ = false;
         if (onLeft && !rightRows.empty()) {
             const int targetIdx = std::min(leftIdx, static_cast<int>(rightRows.size()) - 1);
             setFocusRow(rightRows[static_cast<size_t>(targetIdx)]);
@@ -2744,13 +2890,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     };
 
     if (in.l1 || in.r1) {
-        if (onLeft && (in.r1 || compact43_)) {
-            switchColumn();
-        } else if (onRight && (in.l1 || compact43_)) {
-            switchColumn();
-        } else if (onLeft || onRight) {
-            switchColumn();
-        }
+        if (onLeft || onRight) switchColumn();
         return;
     }
 
@@ -2767,50 +2907,55 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
         dirty_ = true;
     };
 
-    const bool isCycleable = (rowId == 10 || rowId == 11 || rowId == 12 || rowId == 3 || rowId == 4);
-    if (isCycleable && (in.left || in.right || in.accept)) {
-        const int delta = in.left ? -1 : 1;
-        if (rowId == 10) { cycleXboxSetting(2, delta); return; }
-        if (rowId == 11) { cycleXboxSetting(8, delta); return; }
-        if (rowId == 12) { cycleXboxSetting(27, delta); return; }
-        if (rowId == 3) {
-            const int n = static_cast<int>(gfnZones_.size());
-            if (n <= 1 && gfnRegion_.empty()) return;
-            int idx = 0;
-            for (int i = 0; i < n; ++i) {
-                if (gfnRegion_ == gfnZones_[static_cast<size_t>(i)]) { idx = i; break; }
+    const bool isCycleable = (rowId == 10 || rowId == 11 || rowId == 12 || rowId == 3);
+    if (accountCenterEditing_ && isCycleable) {
+        if (in.left || in.right) {
+            const int delta = in.left ? -1 : 1;
+            if (rowId == 10) { cycleXboxSetting(2, delta); return; }
+            if (rowId == 11) { cycleXboxSetting(8, delta); return; }
+            if (rowId == 12) { cycleXboxSetting(27, delta); return; }
+            if (rowId == 3) {
+                const int n = static_cast<int>(gfnZones_.size());
+                if (n <= 1 && gfnRegion_.empty()) return;
+                int idx = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (gfnRegion_ == gfnZones_[static_cast<size_t>(i)]) { idx = i; break; }
+                }
+                idx = (idx + delta + n) % n;
+                gfnRegion_ = gfnZones_[static_cast<size_t>(idx)];
+                ev.action = Action::SaveGfnSettings;
+                ev.gfnRegion = gfnRegion_;
+                ev.gfnPreferredStore = gfnPreferredStore_;
+                dirty_ = true;
+                return;
             }
-            idx = (idx + delta + n) % n;
-            gfnRegion_ = gfnZones_[static_cast<size_t>(idx)];
-            ev.action = Action::SaveGfnSettings;
-            ev.gfnRegion = gfnRegion_;
-            ev.gfnPreferredStore = gfnPreferredStore_;
+        }
+        if (in.accept) {
+            accountCenterEditing_ = false;
             dirty_ = true;
             return;
         }
-        if (rowId == 4) {
-            const int n = static_cast<int>(std::size(kGfnStores));
-            int idx = 0;
-            for (int i = 0; i < n; ++i) {
-                if (gfnPreferredStore_ == kGfnStores[i]) { idx = i; break; }
-            }
-            idx = (idx + delta + n) % n;
-            gfnPreferredStore_ = kGfnStores[idx];
-            ev.action = Action::SaveGfnSettings;
-            ev.gfnRegion = gfnRegion_;
-            ev.gfnPreferredStore = gfnPreferredStore_;
-            dirty_ = true;
-            return;
-        }
+        return;
     }
 
-    // Non-cycleable rows: Left/Right jumps cleanly between Xbox and GFN columns
-    if (!isCycleable && ((onLeft && in.right) || (onRight && in.left))) {
+    // Outside edit mode, Left/Right ALWAYS moves freely between Xbox and GFN columns.
+    if ((onLeft && in.right) || (onRight && in.left)) {
         switchColumn();
         return;
     }
 
     if (!in.accept) return;
+    if (isCycleable) {
+        accountCenterEditing_ = true;
+        dirty_ = true;
+        return;
+    }
+    if (rowId == 4) {
+        gfnStoresModalOpen_ = true;
+        gfnStoresModalFocus_ = 0;
+        dirty_ = true;
+        return;
+    }
     switch (rowId) {
         case 0:
             ev.action = Action::SignInXbox;

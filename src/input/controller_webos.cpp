@@ -88,6 +88,8 @@ void mergeRemote(RawPad& out) {
     out.btnTouchpad |= g_remoteState.btnTouchpad;
     out.btnL1 |= g_remoteState.btnL1;
     out.btnR1 |= g_remoteState.btnR1;
+    out.l2 = std::max(out.l2, g_remoteState.l2);
+    out.r2 = std::max(out.r2, g_remoteState.r2);
 }
 
 }  // namespace
@@ -155,6 +157,11 @@ void webosHandleRemoteKey(SDL_Keycode sym, SDL_Scancode scancode, bool down) {
                 g_remoteState.btnY = down;
                 break;
             case 405:  // LG Yellow
+            case 457:  // LG Info / Settings
+            case SDLK_MENU:
+            case SDLK_APPLICATION:
+            case SDLK_m:
+            case SDLK_0:
                 g_remoteState.btnOptions = down;
                 break;
             case 406:  // LG Blue
@@ -167,6 +174,14 @@ void webosHandleRemoteKey(SDL_Keycode sym, SDL_Scancode scancode, bool down) {
             case SDLK_PAGEDOWN:
             case 428:  // LG Channel Down
                 g_remoteState.btnR1 = down;
+                break;
+            case 412:  // LG Rewind
+            case SDLK_1:
+                g_remoteState.l2 = down ? 1.0f : 0.0f;
+                break;
+            case 417:  // LG Fast Forward
+            case SDLK_2:
+                g_remoteState.r2 = down ? 1.0f : 0.0f;
                 break;
             default:
                 matched = false;

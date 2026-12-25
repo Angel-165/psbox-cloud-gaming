@@ -379,6 +379,9 @@ enum class Str {
     TipInGameMenu,
     TipBackgroundSync,
     TipVisitLoft,
+    TipAndroidDualScreen,
+    TipWebOsRemote,
+    TipDesktopShortcuts,
     // Settings descriptions
     SettingDescLanguage,
     SettingDescResolution,
@@ -763,10 +766,28 @@ enum class Str {
     RecentlyPlayed,
     GfnShelfFreeToPlay,
     GfnShelfPopular,
+    AcctDescConnectXbox,
+    AcctDescXboxRegion,
+    AcctDescLoginCountry,
+    AcctDescStoreCountry,
+    AcctDescCheckSignIn,
+    AcctDescDisconnectXbox,
+    AcctDescConnectGfn,
+    AcctDescGfnRegion,
+    AcctDescGfnStores,
+    AcctDescDisconnectGfn,
+    AcctDescPsboxName,
+    OpeningBrowser,
+    BrowserOpenFailed,
+    BrowserOpenedHint,
+    GfnStoresTitle,
+    GfnStoreLinkAccount,
+    GfnStoreLinked,
+    GfnStoreNotLinked,
     Count
 };
 
-enum class Language { English, PortugueseBR, Spanish, French, German, Italian, Count };
+enum class Language { English, PortugueseBR, Spanish, French, German, Italian, Korean, Count };
 
 void setLanguage(Language lang);
 Language language();
@@ -792,5 +813,6 @@ std::string trf(Str id, const std::string& arg);
 std::string trf(Str id, const std::string& arg1, const std::string& arg2);
 std::string touchpadActionLabel(int actionIndex);
 const char* touchpadTriggerLabel(int triggerIndex);
+std::string localizeGenre(std::string_view raw);
 
 }  // namespace xc::ui

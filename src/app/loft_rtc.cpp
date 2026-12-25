@@ -1358,7 +1358,7 @@ struct KartOnlineP2pSession {
         bool answerApplied = false;
     };
     std::mutex mutex;
-    bool active = false;
+    std::atomic<bool> active{false};
     bool isHost = false;
     int mySeat = 0;
     std::string matchId;
@@ -1380,18 +1380,26 @@ struct KartOnlineP2pSession {
     loft::kart::KartInput localGuestInput{};
 
     void stop() {
-        std::lock_guard<std::mutex> lock(mutex);
-        active = false;
-        ++gen;
-        hostLinks.clear();
-        guestPeer.reset();
-        pendingSnapshotJson.clear();
-        hasPendingSnapshot = false;
-        signalInFlight = false;
-        offerApplied = false;
-        answerSent = false;
-        rxInputs.fill(std::nullopt);
-        hostInputs.fill(loft::kart::KartInput{});
+        std::vector<HostLink> localLinks;
+        std::shared_ptr<stream::LoftPeer> localGuest;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            active.store(false, std::memory_order_release);
+            ++gen;
+            localLinks = std::move(hostLinks);
+            hostLinks.clear();
+            localGuest = std::move(guestPeer);
+            pendingSnapshotJson.clear();
+            hasPendingSnapshot = false;
+            signalInFlight = false;
+            offerApplied = false;
+            answerSent = false;
+            rxInputs.fill(std::nullopt);
+            hostInputs.fill(loft::kart::KartInput{});
+        }
+        // Destroy peers outside mutex to avoid ABBA deadlock against libdatachannel input callbacks.
+        localLinks.clear();
+        localGuest.reset();
     }
 };
 
@@ -1476,7 +1484,7 @@ void bindAndTickKartOnlineP2p(loft::LoftScreen* loft, uint64_t nowMs) {
         };
         loft->kartOnlineP2pInput = [](const loft::kart::KartInput& in) {
             std::lock_guard<std::mutex> lock(g_kartP2p.mutex);
-            if (!g_kartP2p.active) return;
+            if (!g_kartP2p.active.load(std::memory_order_acquire)) return;
             if (g_kartP2p.isHost) {
                 if (g_kartP2p.mySeat >= 0 && g_kartP2p.mySeat < loft::kart::kMaxRacers) {
                     g_kartP2p.hostInputs[static_cast<size_t>(g_kartP2p.mySeat)] = in;
@@ -1490,7 +1498,7 @@ void bindAndTickKartOnlineP2p(loft::LoftScreen* loft, uint64_t nowMs) {
         };
     }
 
-    if (!g_kartP2p.active) return;
+    if (!g_kartP2p.active.load(std::memory_order_acquire)) return;
     if (loft->mode() != loft::LoftScreen::Mode::KartGame) {
         g_kartP2p.stop();
         return;
@@ -1511,7 +1519,7 @@ void bindAndTickKartOnlineP2p(loft::LoftScreen* loft, uint64_t nowMs) {
 
     {
         std::lock_guard<std::mutex> lock(g_kartP2p.mutex);
-        if (!g_kartP2p.active) return;
+        if (!g_kartP2p.active.load(std::memory_order_acquire)) return;
         isHost = g_kartP2p.isHost;
         matchId = g_kartP2p.matchId;
         gen = g_kartP2p.gen;
@@ -1604,30 +1612,63 @@ void bindAndTickKartOnlineP2p(loft::LoftScreen* loft, uint64_t nowMs) {
         req.set("op", "rtc_poll");
         req.set("matchId", matchId);
         sendKartSignalAsync(loft, std::move(req), [gen](json::Value reply) {
-            std::lock_guard<std::mutex> lk(g_kartP2p.mutex);
-            if (!g_kartP2p.active || g_kartP2p.gen != gen) return;
-            g_kartP2p.signalInFlight = false;
-            if (g_kartP2p.isHost) {
-                if (reply["rtcAnswers"].isObject()) {
+            struct PendingAnswer {
+                std::string xuid;
+                std::shared_ptr<stream::LoftPeer> peer;
+                std::string sdp;
+            };
+            std::vector<PendingAnswer> answers;
+            std::shared_ptr<stream::LoftPeer> guestOfferPeer;
+            std::string guestOfferSdp;
+            {
+                std::lock_guard<std::mutex> lk(g_kartP2p.mutex);
+                if (!g_kartP2p.active.load(std::memory_order_acquire) || g_kartP2p.gen != gen) return;
+                g_kartP2p.signalInFlight = false;
+                if (g_kartP2p.isHost) {
+                    if (reply["rtcAnswers"].isObject()) {
+                        for (const auto& link : g_kartP2p.hostLinks) {
+                            if (link.answerApplied || !link.peer) continue;
+                            const auto& ans = reply["rtcAnswers"][link.xuid];
+                            if (ans.isObject() && ans["sdp"].isString()) {
+                                answers.push_back({link.xuid, link.peer, ans["sdp"].str()});
+                            }
+                        }
+                    }
+                } else if (!g_kartP2p.offerApplied && g_kartP2p.guestPeer) {
+                    const auto& off = reply["rtcOffer"];
+                    if (off.isObject() && off["sdp"].isString()) {
+                        guestOfferPeer = g_kartP2p.guestPeer;
+                        guestOfferSdp = off["sdp"].str();
+                    }
+                }
+            }
+            // Invoke libdatachannel outside mutex to avoid ABBA deadlocks with callbacks.
+            std::vector<std::string> appliedXuids;
+            for (auto& a : answers) {
+                try {
+                    a.peer->acceptAnswer(a.sdp);
+                    appliedXuids.push_back(std::move(a.xuid));
+                } catch (...) {}
+            }
+            bool appliedOffer = false;
+            if (guestOfferPeer && !guestOfferSdp.empty()) {
+                try {
+                    guestOfferPeer->acceptOffer(guestOfferSdp);
+                    appliedOffer = true;
+                } catch (...) {}
+            }
+            if (!appliedXuids.empty() || appliedOffer) {
+                std::lock_guard<std::mutex> lk(g_kartP2p.mutex);
+                if (!g_kartP2p.active.load(std::memory_order_acquire) || g_kartP2p.gen != gen) return;
+                for (const auto& xuid : appliedXuids) {
                     for (auto& link : g_kartP2p.hostLinks) {
-                        if (link.answerApplied || !link.peer) continue;
-                        const auto& ans = reply["rtcAnswers"][link.xuid];
-                        if (ans.isObject() && ans["sdp"].isString()) {
-                            try {
-                                link.peer->acceptAnswer(ans["sdp"].str());
-                                link.answerApplied = true;
-                            } catch (...) {}
+                        if (link.xuid == xuid) {
+                            link.answerApplied = true;
+                            break;
                         }
                     }
                 }
-            } else if (!g_kartP2p.offerApplied && g_kartP2p.guestPeer) {
-                const auto& off = reply["rtcOffer"];
-                if (off.isObject() && off["sdp"].isString()) {
-                    try {
-                        g_kartP2p.guestPeer->acceptOffer(off["sdp"].str());
-                        g_kartP2p.offerApplied = true;
-                    } catch (...) {}
-                }
+                if (appliedOffer) g_kartP2p.offerApplied = true;
             }
         });
     }

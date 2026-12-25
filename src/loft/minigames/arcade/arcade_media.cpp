@@ -101,4 +101,8 @@ void poll(const Fetch& fetch) {
         active->done.store(true, std::memory_order_release);
     }
 }
+
+void releaseCaches() {
+    images.clear();
+}
 } // namespace xc::loft::arcade

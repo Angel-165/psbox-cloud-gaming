@@ -70,14 +70,18 @@ bool decodeImage(const std::string& bytes, Image& out) {
 }
 
 Image coverResize(const Image& src, int w, int h) {
+    if (src.w <= 0 || src.h <= 0 || w <= 0 || h <= 0 ||
+        src.px.size() < static_cast<size_t>(src.w) * static_cast<size_t>(src.h)) {
+        return {};
+    }
     Image out;
     out.w = w;
     out.h = h;
     out.px.resize(static_cast<size_t>(w) * h);
     // Crop the source to the target aspect ratio, centred.
     double scale = std::max(static_cast<double>(w) / src.w, static_cast<double>(h) / src.h);
-    int cw = std::min(src.w, static_cast<int>(w / scale + 0.5));
-    int ch = std::min(src.h, static_cast<int>(h / scale + 0.5));
+    int cw = std::clamp(static_cast<int>(w / scale + 0.5), 1, src.w);
+    int ch = std::clamp(static_cast<int>(h / scale + 0.5), 1, src.h);
     int cx = (src.w - cw) / 2, cy = (src.h - ch) / 2;
     const auto* start = reinterpret_cast<const unsigned char*>(&src.px[static_cast<size_t>(cy) * src.w + cx]);
     stbir_resize_uint8_srgb(start, cw, ch, src.w * 4, reinterpret_cast<unsigned char*>(out.px.data()), w, h, w * 4,

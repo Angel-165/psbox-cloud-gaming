@@ -76,34 +76,38 @@ std::vector<FaqEntry> LoftFaqStore::embeddedFallbackEntries() {
     return {
         mk("earn_gold", "gold", 10, {
             {"pt-BR", {"Como conseguir PSBox Gold?",
-                       "Você pode ganhar PSBox Gold todos os dias na Roleta Diária dentro do Loft e também "
-                       "vencendo partidas de UM, Kart, TCG e Poker (com apostas).\n\n"
-                       "Fique atento a eventos e presentes entregues na porta do Loft — alguns trazem "
-                       "PSBox Gold, boosters ou itens especiais. Você também pode apoiar o projeto no "
-                       "menu do Loft (Apoiar o Projeto) para receber PSBox Gold."}},
+                       "Você ganha +1 PSBox Gold a cada 5 minutos usando o app — seja transmitindo seus "
+                       "próprios jogos ou deixando aberto (AFK).\n\n"
+                       "Todos os minigames (UM, Kart, TCG e Poker) também oferecem bonificação em PSBox Gold, "
+                       "além da Roleta Diária e dos presentes entregues na porta do Loft.\n\n"
+                       "Você também pode ganhar mais PSBox Gold ao realizar doações para apoiar o projeto "
+                       "(Apoiar o Projeto)."}},
             {"en", {"How do I earn PSBox Gold?",
-                    "You can earn PSBox Gold every day from the Daily Wheel inside the Loft and by "
-                    "winning UM, Kart, TCG, and Poker (stakes) matches.\n\n"
-                    "Watch out for events and gifts delivered at the Loft door — some grant PSBox Gold, "
-                    "boosters, or special items. You can also support the project from the Loft menu "
-                    "(Support the Project) to receive PSBox Gold."}},
+                    "You earn +1 PSBox Gold every 5 minutes using the app — whether streaming your own "
+                    "games or leaving it open (AFK).\n\n"
+                    "Every minigame (UM, Kart, TCG, and Poker) also grants PSBox Gold bonuses, alongside "
+                    "the Daily Wheel and gifts delivered at the Loft door.\n\n"
+                    "You can also earn more PSBox Gold by making donations to support the project "
+                    "(Support the Project)."}},
             {"es", {"¿Cómo conseguir PSBox Gold?",
-                    "Puedes ganar PSBox Gold cada día en la Ruleta Diaria del Loft y ganando partidas "
-                    "de UM, Kart, TCG y Poker (con apuestas).\n\n"
-                    "Atento a los eventos y regalos en la puerta del Loft. También puedes apoyar el "
-                    "proyecto desde el menú del Loft para recibir PSBox Gold."}},
+                    "Ganas +1 PSBox Gold cada 5 minutos usando la app (jugando o AFK).\n\n"
+                    "Todos los minijuegos (UM, Kart, TCG y Poker) ofrecen bonificación en PSBox Gold, "
+                    "además de la Ruleta Diaria, regalos y donaciones (Apoyar el proyecto)."}},
             {"fr", {"Comment gagner des PSBox Gold ?",
-                    "Vous pouvez gagner des PSBox Gold chaque jour à la Roue Quotidienne du Loft et en "
-                    "remportant des parties d'UM, Kart, TCG et Poker (avec mises).\n\n"
-                    "Surveillez les événements et cadeaux à la porte du Loft."}},
+                    "Vous gagnez +1 PSBox Gold toutes les 5 minutes d'utilisation (streaming ou AFK).\n\n"
+                    "Tous les mini-jeux (UM, Kart, TCG et Poker), la Roue Quotidienne, les cadeaux et "
+                    "les dons rapportent aussi des PSBox Gold."}},
             {"de", {"Wie bekomme ich PSBox Gold?",
-                    "Du kannst täglich PSBox Gold am Glücksrad im Loft sowie durch Siege in UM, Kart, "
-                    "TCG und Poker (mit Einsatz) verdienen.\n\n"
-                    "Achte auf Events und Geschenke an der Loft-Tür."}},
+                    "Du erhältst +1 PSBox Gold alle 5 Minuten (Streaming oder AFK).\n\n"
+                    "Alle Minispiele (UM, Kart, TCG und Poker), Glücksrad, Geschenke und Spenden "
+                    "geben ebenfalls PSBox Gold."}},
             {"it", {"Come ottengo PSBox Gold?",
-                    "Puoi guadagnare PSBox Gold ogni giorno alla Ruota Giornaliera nel Loft e vincendo "
-                    "partite di UM, Kart, TCG e Poker (con puntate).\n\n"
-                    "Controlla gli eventi e i regali alla porta del Loft."}},
+                    "Guadagni +1 PSBox Gold ogni 5 minuti di utilizzo (streaming o AFK).\n\n"
+                    "Tutti i minigiochi (UM, Kart, TCG e Poker), Ruota Giornaliera, regali e donazioni "
+                    "assegnano PSBox Gold."}},
+            {"ko", {"PSBox Gold는 어떻게 얻나요?",
+                    "앱 사용 중 5분마다 +1 PSBox Gold를 획득합니다(스트리밍 또는 AFK).\n\n"
+                    "모든 미니게임(UM, Kart, TCG, Poker), 일일 룰렛, 선물, 후원으로도 얻을 수 있습니다."}},
         }),
         mk("use_gold", "gold", 20, {
             {"pt-BR", {"Para que serve o PSBox Gold?",
@@ -138,38 +142,47 @@ std::vector<FaqEntry> LoftFaqStore::embeddedFallbackEntries() {
                     "• Personalizzare l'avatar con abiti, costumi e accessori.\n"
                     "• Acquistare booster TCG (8 carte).\n"
                     "• Convertire in fiches da Poker (1 PSBox Gold = 1.000 fiches)."}},
+            {"ko", {"PSBox Gold는 어디에 사용하나요?",
+                    "• 가구, 장식, 음식 및 음료 구매.\n"
+                    "• 의상, 코스튬, 헤어, 액세서리로 아바타 꾸미기.\n"
+                    "• TCG 부스터 팩(8장) 및 주간 카드 구매.\n"
+                    "• Poker 칩 교환(1 PSBox Gold = 1,000칩)."}},
         }),
         mk("coop_friends", "multiplayer", 30, {
-            {"pt-BR", {"Como jogar co-op e visitar amigos no Loft?",
-                       "Abra o Menu do Loft e selecione Multiplayer:\n"
-                       "• Criar Sala: gera um código de 4 dígitos para compartilhar com seus amigos.\n"
-                       "• Entrar com Código: digite o código da sala de um amigo para visitar o Loft dele.\n\n"
-                       "Dentro da sala vocês podem sentar juntos nas mesas de UM e Poker (várias mesas "
-                       "independentes!), assistir partidas como espectador, desafiar no TCG e disputar "
-                       "corridas de Kart. Visitantes também podem posicionar comidas e bebidas para compartilhar!"}},
-            {"en", {"How do I play co-op and visit friends in the Loft?",
-                    "Open the Loft Menu and select Multiplayer:\n"
-                    "• Create Room: generates a 4-digit code to share with friends.\n"
-                    "• Join with Code: enter a friend's room code to visit their Loft.\n\n"
-                    "Inside the room you can sit together at UM and Poker tables (multiple independent "
-                    "tables!), spectate matches, duel in TCG, and race in Kart. Guests can also place "
-                    "food and drinks in the host's room to share!"}},
-            {"es", {"¿Cómo jugar en cooperativo y visitar amigos en el Loft?",
-                    "Abre el menú del Loft y selecciona Multijugador:\n"
-                    "• Crear sala: genera un código de 4 dígitos.\n"
-                    "• Unirse con código: entra al Loft de un amigo."}},
-            {"fr", {"Comment jouer en coop et visiter des amis dans le Loft ?",
-                    "Ouvrez le menu du Loft → Multijoueur :\n"
-                    "• Créer un salon : génère un code à 4 chiffres.\n"
-                    "• Rejoindre avec un code : visitez le Loft d'un ami."}},
-            {"de", {"Wie spiele ich Koop und besuche Freunde im Loft?",
-                    "Öffne das Loft-Menü → Multiplayer:\n"
-                    "• Raum erstellen: erzeugt einen 4-stelligen Code.\n"
-                    "• Mit Code beitreten: besuche das Loft eines Freundes."}},
-            {"it", {"Come gioco in co-op e visito gli amici nel Loft?",
-                    "Apri il menu del Loft → Multigiocatore:\n"
-                    "• Crea stanza: genera un codice di 4 cifre.\n"
-                    "• Entra con codice: visita il Loft di un amico."}},
+            {"pt-BR", {"Como criar uma partida multiplayer para jogos local co-op?",
+                       "1. Abra o Menu do Loft → Multiplayer → Criar Sala e passe o código de 4 dígitos para o amigo.\n"
+                       "2. Com o amigo dentro da sala, interaja com a TV ou com o sofá e inicie a transmissão do jogo.\n"
+                       "3. O outro jogador poderá se juntar à partida interagindo com a TV também (ele entra como P2 "
+                       "enquanto o anfitrião fica como P1).\n\n"
+                       "Na mesma sala vocês também podem jogar UM e Poker em mesas independentes, duelar no TCG, "
+                       "disputar corridas de Kart e compartilhar comidas e bebidas!"}},
+            {"en", {"How do I create a multiplayer match for local co-op games?",
+                    "1. Open the Loft Menu → Multiplayer → Create Room and share the 4-digit code with your friend.\n"
+                    "2. Once your friend joins, interact with the TV or the sofa and start the game stream.\n"
+                    "3. The other player can join the match by interacting with the TV as well (joining as P2 while "
+                    "the host stays P1).\n\n"
+                    "In the same room you can also play UM and Poker on independent tables, duel in TCG, race in "
+                    "Kart, and share food and drinks!"}},
+            {"es", {"¿Cómo crear una partida multijugador para juegos cooperativos locales?",
+                    "1. Abre el menú del Loft → Multijugador → Crear sala y pasa el código de 4 dígitos a tu amigo.\n"
+                    "2. Cuando entre, interactúa con el TV o el sofá e inicia la transmisión del juego.\n"
+                    "3. El otro jugador podrá unirse interactuando también con el TV (P2 / host P1)."}},
+            {"fr", {"Comment créer une partie multijoueur en coop local ?",
+                    "1. Ouvrez le menu du Loft → Multijoueur → Créer un salon et envoyez le code à 4 chiffres.\n"
+                    "2. Interagissez avec la TV ou le canapé et lancez le jeu.\n"
+                    "3. L'autre joueur rejoint via la TV (P2 / hôte P1)."}},
+            {"de", {"Wie erstelle ich ein Multiplayer-Match für lokales Koop?",
+                    "1. Loft-Menü → Multiplayer → Raum erstellen und 4-stelligen Code teilen.\n"
+                    "2. Mit dem TV oder Sofa interagieren und Stream starten.\n"
+                    "3. Der andere Spieler tritt über den TV bei (P2 / Host P1)."}},
+            {"it", {"Come creare una partita multiplayer per giochi co-op locali?",
+                    "1. Menu del Loft → Multigiocatore → Crea stanza e condividi il codice a 4 cifre.\n"
+                    "2. Interagisci con la TV o il divano e avvia lo streaming.\n"
+                    "3. L'altro giocatore si unisce tramite la TV (P2 / host P1)."}},
+            {"ko", {"로컬 협동 게임용 멀티플레이어 매치는 어떻게 만드나요?",
+                    "1. Loft 메뉴 → 멀티플레이어 → 방 만들기에서 4자리 코드를 친구에게 공유하세요.\n"
+                    "2. TV나 소파와 상호작용하여 스트리밍을 시작하세요.\n"
+                    "3. 상대 플레이어도 TV와 상호작용해 참가합니다(호스트 P1 / 참가자 P2)."}},
         }),
         mk("poker_chips", "minigames", 40, {
             {"pt-BR", {"Como funcionam as fichas do Poker?",
@@ -192,6 +205,8 @@ std::vector<FaqEntry> LoftFaqStore::embeddedFallbackEntries() {
                     "Casual (kostenlos) oder Mit Einsatz (online). Kurs: 1 PSBox Gold = 1.000 Chips."}},
             {"it", {"Come funzionano le fiches del Poker?",
                     "Casual (gratis) o Con puntate (online). Cambio: 1 PSBox Gold = 1.000 fiches."}},
+            {"ko", {"Poker 칩은 어떻게 작동하나요?",
+                    "캐주얼(무료) 또는 베팅(온라인). 환율: 1 PSBox Gold = 1,000칩."}},
         }),
         mk("tcg_boosters", "minigames", 50, {
             {"pt-BR", {"Como funciona o PSBox TCG e os Boosters?",
@@ -212,6 +227,8 @@ std::vector<FaqEntry> LoftFaqStore::embeddedFallbackEntries() {
                     "Jedes Booster enthält 8 Karten; die seltenste kommt zuletzt."}},
             {"it", {"Come funzionano PSBox TCG e i booster?",
                     "Ogni bustina contiene 8 carte, la più rara viene svelata per ultima."}},
+            {"ko", {"PSBox TCG와 부스터 팩은 어떻게 작동하나요?",
+                    "각 부스터 팩에는 8장의 카드가 들어 있으며 가장 희귀한 카드가 마지막에 나옵니다."}},
         }),
         mk("gifts_events", "loft", 60, {
             {"pt-BR", {"Como funcionam Presentes e Itens Sazonais?",
@@ -232,6 +249,8 @@ std::vector<FaqEntry> LoftFaqStore::embeddedFallbackEntries() {
                     "Geschenke erscheinen an der Tür; neue Items werden automatisch heruntergeladen."}},
             {"it", {"Come funzionano regali e oggetti stagionali?",
                     "I regali compaiono alla porta e i nuovi oggetti si scaricano automaticamente."}},
+            {"ko", {"선물과 시즌 아이템은 어떻게 작동하나요?",
+                    "선물은 문 앞에 도착하며 새 시즌 아이템은 자동으로 다운로드됩니다."}},
         }),
         mk("controls_ds", "loft", 70, {
             {"pt-BR", {"Controles, Mouse e Modo Duas Telas (Android DS)",
@@ -254,6 +273,72 @@ std::vector<FaqEntry> LoftFaqStore::embeddedFallbackEntries() {
                     "Unterstützt Gamepad, Maus/Tastatur und Touch. Dieses FAQ bleibt auf einem Bildschirm."}},
             {"it", {"Comandi, mouse e modalità doppio schermo (Android DS)",
                     "Supporta gamepad, mouse/tastiera e touch. Questa FAQ resta su un unico schermo."}},
+            {"ko", {"컨트롤러, 마우스 및 듀얼 스크린 모드(Android DS)",
+                    "게임패드, 키보드/마우스, 터치를 모두 지원하며 FAQ는 한 화면에 표시됩니다."}},
+        }),
+        mk("supported_devices", "general", 75, {
+            {"pt-BR", {"O PSBox está disponível em quais dispositivos?",
+                       "O PSBox Cloud Gaming está disponível para:\n"
+                       "• PlayStation 5 e PlayStation 4\n"
+                       "• Windows e Linux / Steam Deck\n"
+                       "• Android (celulares, Android TV e portáteis de duas telas)\n"
+                       "• macOS (Apple Silicon) e iOS (sideload experimental)\n"
+                       "• TVs LG webOS (Homebrew)"}},
+            {"en", {"Which devices is PSBox available on?",
+                    "PSBox Cloud Gaming is available on:\n"
+                    "• PlayStation 5 and PlayStation 4\n"
+                    "• Windows and Linux / Steam Deck\n"
+                    "• Android (phones, Android TV, and dual-screen handhelds)\n"
+                    "• macOS (Apple Silicon) and iOS (experimental sideload)\n"
+                    "• LG webOS TVs (Homebrew)"}},
+            {"es", {"¿En qué dispositivos está disponible PSBox?",
+                    "PS5, PS4, Windows, Linux / Steam Deck, Android (móviles, TV y doble pantalla), macOS, iOS y LG webOS."}},
+            {"fr", {"Sur quels appareils PSBox est-il disponible ?",
+                    "PS5, PS4, Windows, Linux / Steam Deck, Android (mobile, TV et double écran), macOS, iOS et LG webOS."}},
+            {"de", {"Auf welchen Geräten ist PSBox verfügbar?",
+                    "PS5, PS4, Windows, Linux / Steam Deck, Android (Handy, TV und Dual-Screen), macOS, iOS und LG webOS."}},
+            {"it", {"Su quali dispositivi è disponibile PSBox?",
+                    "PS5, PS4, Windows, Linux / Steam Deck, Android (smartphone, TV e doppio schermo), macOS, iOS e LG webOS."}},
+            {"ko", {"PSBox는 어떤 기기에서 사용할 수 있나요?",
+                    "PS5, PS4, Windows, Linux / Steam Deck, Android(휴대폰, TV, 듀얼 스크린), macOS, iOS, LG webOS."}},
+        }),
+        mk("new_services", "general", 80, {
+            {"pt-BR", {"Você vai adicionar novos serviços de streaming?",
+                       "Sim! Além do Xbox Cloud Gaming / Remote Play e GeForce NOW, o Steam Remote Play "
+                       "já está no roadmap e também estamos estudando outros candidatos de streaming."}},
+            {"en", {"Will you add new streaming services?",
+                    "Yes! Alongside Xbox Cloud Gaming / Remote Play and GeForce NOW, Steam Remote Play "
+                    "is on the roadmap and we are studying other streaming candidates as well."}},
+            {"es", {"¿Vas a añadir nuevos servicios de streaming?",
+                    "¡Sí! Además de Xbox Cloud Gaming / Remote Play y GeForce NOW, Steam Remote Play está en el roadmap."}},
+            {"fr", {"Allez-vous ajouter de nouveaux services de streaming ?",
+                    "Oui ! En plus de Xbox Cloud Gaming / Remote Play et GeForce NOW, Steam Remote Play est prévu."}},
+            {"de", {"Wird es neue Streaming-Dienste geben?",
+                    "Ja! Neben Xbox Cloud Gaming / Remote Play und GeForce NOW steht Steam Remote Play auf der Roadmap."}},
+            {"it", {"Aggiungerete nuovi servizi di streaming?",
+                    "Sì! Oltre a Xbox Cloud Gaming / Remote Play e GeForce NOW, Steam Remote Play è nella roadmap."}},
+            {"ko", {"새로운 스트리밍 서비스도 추가되나요?",
+                    "네! Xbox Cloud Gaming / Remote Play 및 GeForce NOW 외에 Steam Remote Play가 로드맵에 있습니다."}},
+        }),
+        mk("is_it_free", "general", 85, {
+            {"pt-BR", {"Eu preciso pagar para usar o PSBox?",
+                       "Não! O PSBox é gratuito e de código aberto. Você só precisa de uma conta/assinatura "
+                       "nos serviços de streaming escolhidos (Xbox Game Pass/jogos grátis ou GeForce NOW Free/pago).\n\n"
+                       "As doações são totalmente opcionais e ainda concedem PSBox Gold no Loft como agradecimento."}},
+            {"en", {"Do I need to pay to use PSBox?",
+                    "No! PSBox is free and open-source. You only need an account/subscription for the "
+                    "streaming services you choose to use (Xbox Game Pass / free games or GeForce NOW).\n\n"
+                    "Donations are completely optional and also grant PSBox Gold in the Loft as a thank you."}},
+            {"es", {"¿Necesito pagar para usar PSBox?",
+                    "¡No! PSBox es gratuito y de código abierto. Solo necesitas tu cuenta/suscripción de Xbox o GeForce NOW."}},
+            {"fr", {"Dois-je payer pour utiliser PSBox ?",
+                    "Non ! PSBox est gratuit et open source. Seul votre compte Xbox ou GeForce NOW est requis."}},
+            {"de", {"Muss ich für PSBox bezahlen?",
+                    "Nein! PSBox ist kostenlos und Open Source. Du brauchst nur dein Xbox- oder GeForce NOW-Konto."}},
+            {"it", {"Devo pagare per usare PSBox?",
+                    "No! PSBox è gratuito e open source. Serve solo il tuo account Xbox o GeForce NOW."}},
+            {"ko", {"PSBox를 사용하려면 결제해야 하나요?",
+                    "아니요! PSBox는 무료 오픈 소스입니다. Xbox 또는 GeForce NOW 계정만 있으면 됩니다."}},
         }),
     };
 }

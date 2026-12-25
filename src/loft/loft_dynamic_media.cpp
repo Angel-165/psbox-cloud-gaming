@@ -134,6 +134,10 @@ bool poll(const Fetch& fetch) {
     return updated;
 }
 
+void releaseCaches() {
+    g_images.clear();
+}
+
 void resetForTests() {
     g_active.reset();
     g_queue.clear();

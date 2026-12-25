@@ -125,8 +125,8 @@ struct LoftSpriteCacheState {
     static constexpr size_t kAtlasCount = sizeof(kEmbeddedAtlases) / sizeof(kEmbeddedAtlases[0]);
     std::array<ui::Image, kAtlasCount> atlases;
     std::array<bool, kAtlasCount> atlasLoaded{};
-    std::unordered_map<std::string, ui::Image> tintCache;
-    std::unordered_map<std::string, ui::Image> rotRugCache;
+    std::unordered_map<std::string, std::shared_ptr<const ui::Image>> tintCache;
+    std::unordered_map<std::string, std::shared_ptr<const ui::Image>> rotRugCache;
 
     // Static room shell cache (bezel + walls + floor + cutaway rims + doorway corridor)
     struct RoomShellCache {
@@ -2035,70 +2035,6 @@ void composeModularAvatar(std::array<uint32_t, kAvW * kAvH>& buf,
     }
 }
 
-void drawEmoteBubble(ui::Canvas& canvas,
-                     const ui::Fonts* fonts,
-                     int centerX,
-                     int headTopY,
-                     float scale,
-                     const std::string& emoteId) {
-    if (emoteId.empty()) return;
-    const int bw = std::max(26, static_cast<int>(std::round(28.0f * scale)));
-    const int bh = std::max(20, static_cast<int>(std::round(22.0f * scale)));
-    const int bx = centerX - bw / 2;
-    const int by = headTopY - bh - std::max(6, static_cast<int>(std::round(6.0f * scale)));
-
-    canvas.fillRect({bx, by, bw, bh}, ui::rgba(255, 255, 255, 240), bh / 3);
-    canvas.strokeRect({bx, by, bw, bh}, ui::rgba(20, 24, 34, 220), std::max(1, static_cast<int>(scale)), bh / 3);
-    canvas.fillRect({centerX - std::max(2, bw / 8), by + bh - 1, std::max(4, bw / 4), std::max(3, bh / 5)},
-                    ui::rgba(255, 255, 255, 240));
-
-    const float ecx = static_cast<float>(centerX);
-    const float ecy = static_cast<float>(by + bh / 2);
-    const float u = static_cast<float>(bh) / 14.0f;
-
-    if (emoteId == "heart") {
-        const ui::Color red = ui::rgba(239, 68, 68);
-        canvas.fillCircle(ecx - 2.0f * u, ecy - 1.2f * u, 2.2f * u, red);
-        canvas.fillCircle(ecx + 2.0f * u, ecy - 1.2f * u, 2.2f * u, red);
-        canvas.fillRect({static_cast<int>(ecx - 3.2f * u), static_cast<int>(ecy - 0.6f * u),
-                         static_cast<int>(6.4f * u), static_cast<int>(2.6f * u)}, red);
-        canvas.fillRect({static_cast<int>(ecx - 1.6f * u), static_cast<int>(ecy + 1.8f * u),
-                         static_cast<int>(3.2f * u), static_cast<int>(1.8f * u)}, red);
-    } else if (emoteId == "wave") {
-        const ui::Color gold = ui::rgba(245, 158, 11);
-        canvas.fillRect({static_cast<int>(ecx - 2.6f * u), static_cast<int>(ecy - 1.5f * u),
-                         static_cast<int>(5.2f * u), static_cast<int>(5.0f * u)}, gold, 2);
-        canvas.fillRect({static_cast<int>(ecx - 2.8f * u), static_cast<int>(ecy - 3.8f * u),
-                         static_cast<int>(1.4f * u), static_cast<int>(2.6f * u)}, gold);
-        canvas.fillRect({static_cast<int>(ecx - 0.5f * u), static_cast<int>(ecy - 4.2f * u),
-                         static_cast<int>(1.4f * u), static_cast<int>(3.0f * u)}, gold);
-        canvas.fillRect({static_cast<int>(ecx + 1.6f * u), static_cast<int>(ecy - 3.6f * u),
-                         static_cast<int>(1.4f * u), static_cast<int>(2.4f * u)}, gold);
-    } else if (emoteId == "dance") {
-        const ui::Color note = ui::rgba(139, 92, 246);
-        canvas.fillCircle(ecx - 2.4f * u, ecy + 2.2f * u, 1.8f * u, note);
-        canvas.fillCircle(ecx + 2.4f * u, ecy + 1.2f * u, 1.8f * u, note);
-        canvas.fillRect({static_cast<int>(ecx - 1.2f * u), static_cast<int>(ecy - 3.6f * u),
-                         static_cast<int>(1.4f * u), static_cast<int>(5.6f * u)}, note);
-        canvas.fillRect({static_cast<int>(ecx + 3.4f * u), static_cast<int>(ecy - 4.2f * u),
-                         static_cast<int>(1.4f * u), static_cast<int>(5.6f * u)}, note);
-        canvas.fillRect({static_cast<int>(ecx - 1.2f * u), static_cast<int>(ecy - 4.2f * u),
-                         static_cast<int>(6.0f * u), static_cast<int>(1.6f * u)}, note);
-    } else if (emoteId == "cool") {
-        const ui::Color dark = ui::rgba(15, 23, 42);
-        canvas.fillRect({static_cast<int>(ecx - 5.2f * u), static_cast<int>(ecy - 1.8f * u),
-                         static_cast<int>(4.5f * u), static_cast<int>(3.2f * u)}, dark, 1);
-        canvas.fillRect({static_cast<int>(ecx + 0.7f * u), static_cast<int>(ecy - 1.8f * u),
-                         static_cast<int>(4.5f * u), static_cast<int>(3.2f * u)}, dark, 1);
-        canvas.fillRect({static_cast<int>(ecx - 1.0f * u), static_cast<int>(ecy - 1.2f * u),
-                         static_cast<int>(2.0f * u), static_cast<int>(1.2f * u)}, dark);
-    } else if (fonts && fonts->bold.loaded()) {
-        const int px = std::clamp(bh / 2, 10, 18);
-        const int tw = fonts->bold.measure(emoteId, px);
-        fonts->bold.draw(canvas, emoteId, centerX - tw / 2, fonts->bold.centeredY(by, bh, px), px, ui::rgba(15, 23, 42));
-    }
-}
-
 // 26 x 17 pixels at 2x on a standard 180 px tabletop.
 void drawMatchIndicator(ui::Canvas& canvas, int x, int y, int width, float seconds) {
     static constexpr const char* sprite[] = {
@@ -2384,95 +2320,125 @@ void tintRugFallbackLuminance(ui::Image& dst, ui::Color tintColor) {
     }
 }
 
-const ui::Image* getTintedFurnitureSprite(const std::string& catalogId,
-                                          const std::string& spriteKey,
-                                          ui::Color primaryColor,
-                                          ui::Color secondaryColor) {
-    if (catalogId.starts_with("cab_")) return arcade::requestImage(arcadeRecord(catalogId)["cabinet"].str());
+std::shared_ptr<const ui::Image> getTintedFurnitureSprite(const std::string& catalogId,
+                                                          const std::string& spriteKey,
+                                                          ui::Color primaryColor,
+                                                          ui::Color secondaryColor,
+                                                          const ui::Image*& rawFallbackOut) {
+    rawFallbackOut = nullptr;
+    if (catalogId.starts_with("cab_")) {
+        rawFallbackOut = arcade::requestImage(arcadeRecord(catalogId)["cabinet"].str());
+        return nullptr;
+    }
     const ui::Image* base = getEmbeddedSprite(spriteKey);
     if (!base) return nullptr;
-    if (catalogId == "lamp_neon") return base; // primaryColor drives the LED tube & room light
-    if (primaryColor == 0 && secondaryColor == 0) return base;
+    if (catalogId == "lamp_neon" || (primaryColor == 0 && secondaryColor == 0)) {
+        rawFallbackOut = base;
+        return nullptr;
+    }
 
     const ui::Image* m1 = (primaryColor != 0) ? getEmbeddedSprite(spriteKey + "_mask1") : nullptr;
     const ui::Image* m2 = (secondaryColor != 0) ? getEmbeddedSprite(spriteKey + "_mask2") : nullptr;
     const bool rugFallback = !m1 && (primaryColor != 0) && isRugId(catalogId);
-    if (!m1 && !m2 && !rugFallback) return base;
+    if (!m1 && !m2 && !rugFallback) {
+        rawFallbackOut = base;
+        return nullptr;
+    }
 
-    auto& s_tintCache = loftSpriteCache().tintCache;
-#ifdef XC_LOFT_STUDIO
-    static unsigned version = 0;
-    if (version != studioArtVersion()) {
-        version = studioArtVersion();
-        s_tintCache.clear();
-    }
-#endif
-    if (s_tintCache.size() > 256) {
-        s_tintCache.clear();
-    }
     char keyBuf[128];
     std::snprintf(keyBuf, sizeof(keyBuf), "%s|%08X|%08X", spriteKey.c_str(),
                   static_cast<unsigned>(primaryColor), static_cast<unsigned>(secondaryColor));
     const std::string cacheKey(keyBuf);
-    auto it = s_tintCache.find(cacheKey);
-    if (it != s_tintCache.end()) {
-        return &it->second;
+
+    auto& state = loftSpriteCache();
+    {
+#ifndef XC_LOFT_STUDIO
+        std::lock_guard<std::mutex> lock(state.mutex);
+#endif
+#ifdef XC_LOFT_STUDIO
+        static unsigned version = 0;
+        if (version != studioArtVersion()) {
+            version = studioArtVersion();
+            state.tintCache.clear();
+        }
+#endif
+        auto it = state.tintCache.find(cacheKey);
+        if (it != state.tintCache.end()) {
+            return it->second;
+        }
     }
 
-    ui::Image composed = *base;
+    auto composed = std::make_shared<ui::Image>(*base);
     if (m1) {
-        overlayTintedMask(composed, *m1, primaryColor, false);
+        overlayTintedMask(*composed, *m1, primaryColor, false);
     } else if (rugFallback) {
-        tintRugFallbackLuminance(composed, primaryColor);
+        tintRugFallbackLuminance(*composed, primaryColor);
     }
-    if (m2) overlayTintedMask(composed, *m2, secondaryColor, furnitureSecondaryIsEmissive(catalogId));
-    auto [insIt, ok] = s_tintCache.emplace(cacheKey, std::move(composed));
-    return &insIt->second;
+    if (m2) overlayTintedMask(*composed, *m2, secondaryColor, furnitureSecondaryIsEmissive(catalogId));
+
+#ifndef XC_LOFT_STUDIO
+    std::lock_guard<std::mutex> lock(state.mutex);
+#endif
+    if (state.tintCache.size() > 256) {
+        state.tintCache.clear();
+    }
+    auto [insIt, ok] = state.tintCache.emplace(cacheKey, std::move(composed));
+    return insIt->second;
 }
 
-const ui::Image* getRotatedRugSprite(const ui::Image* src,
-                                     const std::string& spriteKey,
-                                     ui::Color primaryColor,
-                                     int rot) {
-    if (!src || src->w <= 0 || src->h <= 0) return src;
+std::shared_ptr<const ui::Image> getRotatedRugSprite(const ui::Image* src,
+                                                     const std::string& spriteKey,
+                                                     ui::Color primaryColor,
+                                                     int rot) {
+    if (!src || src->w <= 0 || src->h <= 0) return nullptr;
     const int r = ((rot % 4) + 4) % 4;
-    if ((r % 2) == 0) return src;
+    if ((r % 2) == 0) return nullptr;
 
-    auto& s_rotRugCache = loftSpriteCache().rotRugCache;
-#ifdef XC_LOFT_STUDIO
-    static unsigned version = 0;
-    if (version != studioArtVersion()) {
-        version = studioArtVersion();
-        s_rotRugCache.clear();
-    }
-#endif
-    if (s_rotRugCache.size() > 64) {
-        s_rotRugCache.clear();
-    }
     char keyBuf[128];
     std::snprintf(keyBuf, sizeof(keyBuf), "%s|%08X|r%d", spriteKey.c_str(),
                   static_cast<unsigned>(primaryColor), r);
     const std::string cacheKey(keyBuf);
-    auto it = s_rotRugCache.find(cacheKey);
-    if (it != s_rotRugCache.end()) {
-        return &it->second;
+
+    auto& state = loftSpriteCache();
+    {
+#ifndef XC_LOFT_STUDIO
+        std::lock_guard<std::mutex> lock(state.mutex);
+#endif
+#ifdef XC_LOFT_STUDIO
+        static unsigned version = 0;
+        if (version != studioArtVersion()) {
+            version = studioArtVersion();
+            state.rotRugCache.clear();
+        }
+#endif
+        auto it = state.rotRugCache.find(cacheKey);
+        if (it != state.rotRugCache.end()) {
+            return it->second;
+        }
     }
 
-    ui::Image rotated;
-    rotated.w = src->h;
-    rotated.h = src->w;
-    rotated.opaque = src->opaque;
-    rotated.px.resize(static_cast<size_t>(rotated.w) * static_cast<size_t>(rotated.h));
+    auto rotated = std::make_shared<ui::Image>();
+    rotated->w = src->h;
+    rotated->h = src->w;
+    rotated->opaque = src->opaque;
+    rotated->px.resize(static_cast<size_t>(rotated->w) * static_cast<size_t>(rotated->h));
     for (int y = 0; y < src->h; ++y) {
         for (int x = 0; x < src->w; ++x) {
             const uint32_t p = src->px[static_cast<size_t>(y) * static_cast<size_t>(src->w) + static_cast<size_t>(x)];
-            const int dx = (r == 1) ? (rotated.w - 1 - y) : y;
-            const int dy = (r == 1) ? x : (rotated.h - 1 - x);
-            rotated.px[static_cast<size_t>(dy) * static_cast<size_t>(rotated.w) + static_cast<size_t>(dx)] = p;
+            const int dx = (r == 1) ? (rotated->w - 1 - y) : y;
+            const int dy = (r == 1) ? x : (rotated->h - 1 - x);
+            rotated->px[static_cast<size_t>(dy) * static_cast<size_t>(rotated->w) + static_cast<size_t>(dx)] = p;
         }
     }
-    auto [insIt, ok] = s_rotRugCache.emplace(cacheKey, std::move(rotated));
-    return &insIt->second;
+
+#ifndef XC_LOFT_STUDIO
+    std::lock_guard<std::mutex> lock(state.mutex);
+#endif
+    if (state.rotRugCache.size() > 64) {
+        state.rotRugCache.clear();
+    }
+    auto [insIt, ok] = state.rotRugCache.emplace(cacheKey, std::move(rotated));
+    return insIt->second;
 }
 
 ui::Rect computeStoolDrawRect(const PlacedItem& item,
@@ -2944,11 +2910,17 @@ void LoftRenderer::drawPlacedFurniture(ui::Canvas& canvas,
     const std::string spriteKey = resolveFurnitureSpriteKey(id, item.rot, flipX);
 
     const ui::Image* spr = nullptr;
+    std::shared_ptr<const ui::Image> sprOwner;
     if (item.usesLeft > 0 && (id == "food_pizza" || id == "food_cake" || id == "food_choco" || id == "food_bread"))
         spr = getEmbeddedSprite(id + "_" + std::to_string(item.usesLeft));
-    if (!spr) spr = getTintedFurnitureSprite(id, spriteKey,
-        item.appearance ? item.appearance->primary : item.primaryColor,
-        item.appearance ? item.appearance->secondary : item.secondaryColor);
+    if (!spr) {
+        sprOwner = getTintedFurnitureSprite(
+            id, spriteKey,
+            item.appearance ? item.appearance->primary : item.primaryColor,
+            item.appearance ? item.appearance->secondary : item.secondaryColor,
+            spr);
+        if (sprOwner) spr = sprOwner.get();
+    }
     if (!spr) {
         // Clean fallback for any non-sprite item
         canvas.fillRect({screenX + 4, baseY + 4, std::max(4, footW - 8), std::max(4, footH - 8)},
@@ -3267,9 +3239,9 @@ void LoftRenderer::drawPlacedFurniture(ui::Canvas& canvas,
         drawScaledImage(canvas, *spr, dst, alpha, false);
     } else if (id == "rug_blue" || id == "rug_emerald") {
         // Render 1:1 with rotated grid footprint (cached 90-degree pixel rotation when item.rot % 2 != 0!)
-        const ui::Image* rugSpr = getRotatedRugSprite(spr, spriteKey, item.primaryColor, item.rot);
+        auto rugOwner = getRotatedRugSprite(spr, spriteKey, item.primaryColor, item.rot);
         dst = rugFootprint.w > 0 ? rugFootprint : ui::Rect{screenX, screenY, footW, footH};
-        drawScaledImage(canvas, *(rugSpr ? rugSpr : spr), dst, alpha, false);
+        drawScaledImage(canvas, *(rugOwner ? rugOwner.get() : spr), dst, alpha, false);
     } else if (isSofaId(id)) {
         // Concept-art proportioned 3-seat sofa (~0.785x -> ~126 x 57 world px horizontal, below avatar head!)
         constexpr float kSofaScale = 0.785f;
@@ -3608,7 +3580,7 @@ void drawModularAvatarCore(ui::Canvas& canvas,
     }
 
     if (!emoteId.empty()) {
-        drawEmoteBubble(canvas, fonts, centerX, dst.y + static_cast<int>(std::round(dstH * 0.05f)), scale, emoteId);
+        // Emotes removed temporarily for future rework.
     }
 }
 
@@ -3970,7 +3942,9 @@ void LoftRenderer::drawFurnitureThumbnail(ui::Canvas& canvas,
     bool flipX = false;
     const int previewRot = (isSofaId(spec.id) || isChairId(spec.id)) ? 2 : 0;
     const std::string spriteKey = resolveFurnitureSpriteKey(spec.id, previewRot, flipX);
-    const ui::Image* spr = getTintedFurnitureSprite(spec.id, spriteKey, primaryColor, secondaryColor);
+    const ui::Image* spr = nullptr;
+    auto sprOwner = getTintedFurnitureSprite(spec.id, spriteKey, primaryColor, secondaryColor, spr);
+    if (sprOwner) spr = sprOwner.get();
     if (!spr || spr->w <= 0 || spr->h <= 0) return;
 
     const float sc = std::min(static_cast<float>(inner.w) / static_cast<float>(spr->w),
@@ -4265,6 +4239,17 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
                 const int sillThick = std::max(2, tilePx / 10);
                 dst.fillRect({doorX, sillY, doorW, sillThick}, ui::rgba(0x3b, 0x1e, 0x0e));
                 dst.fillRect({doorX, sillY + sillThick, doorW, std::max(1, tilePx / 20)}, ui::rgba(0x7c, 0x48, 0x28, 195));
+
+                if (const ui::Image* doorSpr = getEmbeddedSprite("loft_door")) {
+                    if (doorSpr->w > 0 && doorSpr->h > 0 && !doorSpr->px.empty()) {
+                        const int drawW = doorW + jambW;
+                        const int drawH = std::max(1, std::min(corrH, (drawW * doorSpr->h) / doorSpr->w));
+                        const int drawX = doorX - jambW / 2;
+                        const int drawY = bY + std::max(0, (corrH - drawH) / 2);
+                        blitScaledSubImage(dst, *doorSpr, {0, 0, doorSpr->w, doorSpr->h},
+                                           {drawX, drawY, drawW, drawH}, 255, false);
+                    }
+                }
             }
         }
     };
@@ -4647,10 +4632,12 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
     int avScreenX = worldToScreenX(player.x());
     int avScreenY = worldToScreenY(player.y());
     const ui::Image* seatFgSpr = nullptr;
+    std::shared_ptr<const ui::Image> seatFgOwner;
     ui::Rect seatFgRect{};
     bool seatFgFlip = false;
     auto anchor = [&](const PlacedItem* seatItem, Facing facing, int avatarSubLayer,
                       int& avScreenX, int& avScreenY, const ui::Image*& seatFgSpr,
+                      std::shared_ptr<const ui::Image>& seatFgOwner,
                       ui::Rect& seatFgRect, bool& seatFgFlip) {
         if (seatItem && isSingleSeatId(seatItem->catalogId)) {
             bool seatFlip = false;
@@ -4674,9 +4661,12 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
     #endif
             // Optional foreground armrest overlay (<spriteKey>_fg) drawn OVER the seated avatar when avatar is in front
             if (avatarSubLayer >= 0) {
-                const ui::Image* fgSpr = getTintedFurnitureSprite(
-                    seatItem->catalogId, seatKey + "_fg", seatItem->primaryColor, seatItem->secondaryColor);
+                const ui::Image* fgSpr = nullptr;
+                auto fgOwner = getTintedFurnitureSprite(
+                    seatItem->catalogId, seatKey + "_fg", seatItem->primaryColor, seatItem->secondaryColor, fgSpr);
+                if (fgOwner) fgSpr = fgOwner.get();
                 if (fgSpr && fgSpr->w > 0 && fgSpr->h > 0) {
+                    seatFgOwner = std::move(fgOwner);
                     seatFgSpr = fgSpr;
                     seatFgRect = sRect;
                     seatFgFlip = seatFlip;
@@ -4684,7 +4674,7 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
             }
         }
     };
-    anchor(seatItem, player.facing(), avatarSubLayer, avScreenX, avScreenY, seatFgSpr, seatFgRect, seatFgFlip);
+    anchor(seatItem, player.facing(), avatarSubLayer, avScreenX, avScreenY, seatFgSpr, seatFgOwner, seatFgRect, seatFgFlip);
     const int avHeadTopY = avScreenY - static_cast<int>(std::round(74.0f * effZoom));
 
     // Pre-collect active lights BEFORE drawing furniture so dynamic directional shadows & lighting share exact sources
@@ -4784,7 +4774,7 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
                                   player.isMoving(),
                                   player.isSitting(),
                                   held,
-                                  player.activeEmote(),
+                                  "",
                                   sittingOnSingleSeat,
                                   deferHeldSortY > 0.0f,
                                   false);
@@ -4812,9 +4802,10 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
             const auto* peerSeat = e.remoteSeat;
             int x = worldToScreenX(peer->x), y = worldToScreenY(peer->y);
             const ui::Image* fg = nullptr;
+            std::shared_ptr<const ui::Image> fgOwner;
             ui::Rect rect{};
             bool flip = false;
-            anchor(peerSeat, peer->facing, e.subLayer, x, y, fg, rect, flip);
+            anchor(peerSeat, peer->facing, e.subLayer, x, y, fg, fgOwner, rect, flip);
             const HeldConsumable* peerHeld = peer->held.active() ? &peer->held : nullptr;
             drawModularAvatarCore(canvas, &fonts, x, y, effZoom, peer->config, peer->facing,
                                   peer->animPhase, peer->moving, peer->sitting, peerHeld, {},

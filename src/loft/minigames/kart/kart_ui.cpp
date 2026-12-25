@@ -3731,6 +3731,8 @@ void KartUi::renderRaceStandingsScene(ui::Canvas& canvas, const ui::Fonts& fonts
             return n + ". Platz";
         case ui::Language::Italian:
             return n + "° posto";
+        case ui::Language::Korean:
+            return n + "위";
         case ui::Language::PortugueseBR:
         default:
             return n + "º Lugar";
@@ -4981,15 +4983,26 @@ void KartUi::renderSecondary(ui::Canvas& canvas, const ui::Fonts& fonts, float n
             canvas.fillRect(seg, lit ? (ccTier == 3 ? kGold : light) : ui::rgba(24, 34, 52), 4);
         }
 
-        // Compact Controls Legend at bottom of Left Panel
+        // Compact Controls Legend at bottom of Left Panel (synced to active input device)
         const ui::Rect ctrlBox{leftCard.x + 22, leftCard.y + leftCard.h - 166, leftCard.w - 44, 144};
         angled(ctrlBox, 8, ink);
         pixel.draw(canvas, loftText("CONTROLES"), ctrlBox.x + 16, ctrlBox.y + 14, 15, light);
-        fonts.semibold.draw(canvas, loftText("A / R2: Acelerar   •   B / L2: Freiar"),
+        const bool kbLegend = ui::g_keyboardHints.load();
+        const bool xboxLegend = (ui::g_glyphStyle.load() == ui::GlyphStyle::Xbox);
+        const char* accelLine = kbLegend ? "W / Enter: Acelerar   •   S / Esc: Freiar"
+                              : xboxLegend ? "A / RT: Acelerar   •   B / LT: Freiar"
+                                           : "Cross / R2: Acelerar   •   Circle / L2: Freiar";
+        const char* driftLine = kbLegend ? "Shift / E: Drift / Turbo   •   Space / Q: Item"
+                              : xboxLegend ? "RB: Drift / Turbo   •   X / LB: Item"
+                                           : "R1: Drift / Turbo   •   Square / L1: Item";
+        const char* pauseLine = kbLegend ? "Tab / Esc: Pausa"
+                              : xboxLegend ? "Menu: Pausa"
+                                           : "OPTIONS: Pausa";
+        fonts.semibold.draw(canvas, loftText(accelLine),
                             ctrlBox.x + 16, ctrlBox.y + 50, 17, digits);
-        fonts.semibold.draw(canvas, loftText("R1: Drift / Turbo   •   X / L1: Item"),
+        fonts.semibold.draw(canvas, loftText(driftLine),
                             ctrlBox.x + 16, ctrlBox.y + 84, 17, labelCol);
-        fonts.semibold.draw(canvas, loftText("Start: Pausa"),
+        fonts.semibold.draw(canvas, loftText(pauseLine),
                             ctrlBox.x + 16, ctrlBox.y + 114, 16, labelCol);
 
         // Right Panel: Visual 2x2 Grand Prix Circuit Map Grid (real baked splines + per-circuit palettes!)

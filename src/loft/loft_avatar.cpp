@@ -42,15 +42,6 @@ void LoftAvatar::tickPassive(float dtSeconds) {
         }
     }
 
-    // Update emote expiration.
-    if (emoteRemainSec_ > 0.0f) {
-        emoteRemainSec_ -= dt;
-        if (emoteRemainSec_ <= 0.0f) {
-            emoteRemainSec_ = 0.0f;
-            activeEmote_.clear();
-        }
-    }
-
     // Brief grace window so render()-time update() calls never reset walk animPhase_
     // between consecutive input ticks, while releasing movement stops cleanly.
     if (moveHoldSec_ > 0.0f) {
@@ -77,15 +68,6 @@ void LoftAvatar::update(float dtSeconds, const ui::NavInput& input, const LoftMa
                 held_.sipping = !held_.sipping;
                 held_.sipTimer += held_.sipping ? 0.8f : 4.0f;
             }
-        }
-    }
-
-    // Update emote expiration.
-    if (emoteRemainSec_ > 0.0f) {
-        emoteRemainSec_ -= dt;
-        if (emoteRemainSec_ <= 0.0f) {
-            emoteRemainSec_ = 0.0f;
-            activeEmote_.clear();
         }
     }
 
@@ -273,16 +255,6 @@ bool LoftAvatar::tryHoldConsumable(const std::string& catalogId, const std::stri
     held_.sipping = true;
     held_.sipTimer = 0.8f;
     return true;
-}
-
-void LoftAvatar::triggerEmote(const std::string& emoteId, float durationSec) {
-    if (emoteId.empty() || durationSec <= 0.0f) {
-        activeEmote_.clear();
-        emoteRemainSec_ = 0.0f;
-        return;
-    }
-    activeEmote_ = emoteId;
-    emoteRemainSec_ = durationSec;
 }
 
 std::pair<float, float> LoftAvatar::interactionProbePoint() const {

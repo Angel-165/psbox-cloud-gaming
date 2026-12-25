@@ -14,46 +14,12 @@
 
 #include "ui/image_cache.h"
 #include "util/fs.h"
+#include "util/lru_cache.h"
 
 namespace xc::loft::tcg {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-
-template <typename Key, typename Val>
-struct LruCache {
-    size_t capacity = 128;
-    std::list<std::pair<Key, Val>> items;
-    std::unordered_map<Key, typename std::list<std::pair<Key, Val>>::iterator> index;
-
-    bool get(const Key& key, Val& out) {
-        auto it = index.find(key);
-        if (it == index.end()) return false;
-        items.splice(items.begin(), items, it->second);
-        out = it->second->second;
-        return true;
-    }
-
-    void put(const Key& key, Val val) {
-        auto it = index.find(key);
-        if (it != index.end()) {
-            it->second->second = std::move(val);
-            items.splice(items.begin(), items, it->second);
-            return;
-        }
-        items.emplace_front(key, std::move(val));
-        index[items.front().first] = items.begin();
-        while (items.size() > capacity) {
-            index.erase(items.back().first);
-            items.pop_back();
-        }
-    }
-
-    void clear() {
-        index.clear();
-        items.clear();
-    }
-};
 
 struct RenderedCardKey {
     std::string id;
@@ -87,45 +53,10 @@ struct RenderedCardKeyHash {
     }
 };
 
-struct RenderedCardLru {
-    size_t capacity = 96;
-    std::list<std::pair<RenderedCardKey, std::shared_ptr<ui::Image>>> items;
-    std::unordered_map<RenderedCardKey,
-                       std::list<std::pair<RenderedCardKey, std::shared_ptr<ui::Image>>>::iterator,
-                       RenderedCardKeyHash> index;
-
-    std::shared_ptr<const ui::Image> get(const RenderedCardKey& key) {
-        auto it = index.find(key);
-        if (it == index.end()) return nullptr;
-        items.splice(items.begin(), items, it->second);
-        return it->second->second;
-    }
-
-    void put(RenderedCardKey key, std::shared_ptr<ui::Image> val) {
-        auto it = index.find(key);
-        if (it != index.end()) {
-            it->second->second = std::move(val);
-            items.splice(items.begin(), items, it->second);
-            return;
-        }
-        items.emplace_front(std::move(key), std::move(val));
-        index[items.front().first] = items.begin();
-        while (items.size() > capacity) {
-            index.erase(items.back().first);
-            items.pop_back();
-        }
-    }
-
-    void clear() {
-        index.clear();
-        items.clear();
-    }
-};
-
 struct ArtCacheState {
     std::mutex mutex;
     // Key: "<cardId>|<fa:0/1>" -> raw decoded image (or empty image if missing on disk)
-    LruCache<std::string, std::shared_ptr<ui::Image>> rawCache{
+    util::LruCache<std::string, std::shared_ptr<ui::Image>> rawCache{
 #if defined(XC_TARGET_WEBOS)
         64
 #else
@@ -133,7 +64,7 @@ struct ArtCacheState {
 #endif
     };
     // Key: "<cardId>|<fa:0/1>|<w>x<h>" -> resized cover image
-    LruCache<std::string, std::shared_ptr<ui::Image>> sizedCache{
+    util::LruCache<std::string, std::shared_ptr<ui::Image>> sizedCache{
 #if defined(XC_TARGET_WEBOS)
         192
 #else
@@ -141,7 +72,7 @@ struct ArtCacheState {
 #endif
     };
     // Pre-rendered static TCG card faces (shadow/glow/foil/shield/dim composited live on top)
-    RenderedCardLru renderedCards{
+    util::LruCache<RenderedCardKey, std::shared_ptr<ui::Image>, RenderedCardKeyHash> renderedCards{
 #if defined(XC_TARGET_WEBOS)
         96
 #else
@@ -196,7 +127,7 @@ std::shared_ptr<ui::Image> loadRawCardArt(const TcgCatalog& catalog,
                         for (int x = 0; x < tmp.w; ++x) {
                             const float edge = static_cast<float>(std::min(x, tmp.w - 1 - x)) / tmp.w;
                             const float weight = std::clamp((edge - 0.055f) / 0.035f, 0.f, 1.f);
-                            const int sourceY = y - static_cast<int>(std::lround(offset * vertical * weight));
+                            const int sourceY = std::clamp(y - static_cast<int>(std::lround(offset * vertical * weight)), 0, tmp.h - 1);
                             tmp.px[y * tmp.w + x] = original[sourceY * tmp.w + x];
                         }
                     }
@@ -1390,7 +1321,8 @@ void drawTcgCard(ui::Canvas& canvas,
         std::shared_ptr<const ui::Image> cachedFace;
         {
             std::lock_guard<std::mutex> lock(cache.mutex);
-            cachedFace = cache.renderedCards.get(key);
+            std::shared_ptr<ui::Image> hit;
+            if (cache.renderedCards.get(key, hit)) cachedFace = std::move(hit);
         }
         if (!cachedFace) {
             ui::Canvas off(rect.w, rect.h, ui::rgba(9, 13, 26, 255));
@@ -1544,15 +1476,19 @@ void drawTcgCardBack(ui::Canvas& canvas,
     const int rad = std::min(12, std::min(rect.w, rect.h) / 10);
     if (rect.w <= rect.h) canvas.fillRect({rect.x + 3, rect.y + 5, rect.w, rect.h}, ui::rgba(0, 0, 0, 120), rad);
     if (rect.w > rect.h) {
-        if (auto portrait = loadResizedCardArt(TcgCatalog::shared(), "@back", false, rect.h, rect.w)) {
+        if (auto portrait = loadResizedCardArt(TcgCatalog::shared(), "@back", false, rect.h, rect.w);
+            portrait && portrait->w == rect.h && portrait->h == rect.w &&
+            portrait->px.size() == static_cast<size_t>(rect.w) * static_cast<size_t>(rect.h)) {
             static thread_local ui::Image landscape;
-            if (landscape.w != rect.w || landscape.h != rect.h) {
+            if (landscape.w != rect.w || landscape.h != rect.h ||
+                landscape.px.size() != portrait->px.size()) {
                 landscape.w = rect.w;
                 landscape.h = rect.h;
                 landscape.px.resize(portrait->px.size());
                 for (int y = 0; y < rect.h; ++y)
                     for (int x = 0; x < rect.w; ++x)
-                        landscape.px[y * rect.w + x] = portrait->px[(rect.w - 1 - x) * rect.h + y];
+                        landscape.px[static_cast<size_t>(y) * rect.w + x] =
+                            portrait->px[static_cast<size_t>(rect.w - 1 - x) * rect.h + y];
             }
             canvas.drawImage(landscape, rect.x, rect.y, 255, rad);
             canvas.strokeRect(rect, highlighted ? ui::rgba(250, 204, 21) : accent, highlighted ? 3 : 1, rad);

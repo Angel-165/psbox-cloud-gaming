@@ -1510,7 +1510,7 @@ Canvas StreamMenu::renderMenu(const StreamInfo& info) const {
                              : subItem              ? tr(Str::Adjust)
                                                     : tr(Str::Select);
 
-    const char* tabBadge = g_glyphStyle.load() == GlyphStyle::Xbox ? "LB / RB" : "L1 / R1";
+    const char* tabBadge = g_keyboardHints ? "Q / E" : (g_glyphStyle.load() == GlyphStyle::Xbox ? "LB / RB" : "L1 / R1");
     int x = kPad;
     int hintPx = 18;
     int hintGap = 20;

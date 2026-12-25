@@ -851,21 +851,35 @@ void drawZoneCornerBrackets(ui::Canvas& c, ui::Rect r, int len, int thick, ui::C
     c.fillRect({r.x + r.w - thick, r.y + r.h - len, thick, len}, col);
 }
 
+namespace {
+struct TcgMiscArtCache {
+    bool tavernLoaded = false;
+    ui::Image tavernTable;
+    ui::Image tavernEdge;
+    ui::Image lobbyBgResized;
+    ui::Image scaledBanner;
+    ui::Image casualCrest;
+};
+
+TcgMiscArtCache& tcgMiscArtCache() {
+    static TcgMiscArtCache s;
+    return s;
+}
+} // namespace
+
 bool drawTavernTable(ui::Canvas& mat, const std::array<std::string, 2>& fields) {
-    static const ui::Image table = [] {
-        ui::Image image;
+    auto& misc = tcgMiscArtCache();
+    if (!misc.tavernLoaded) {
+        misc.tavernLoaded = true;
         std::string bytes;
         if (fs::readFile(platform::assetDir() + "/loft/tcg/arena/tavern-aligned.jpg", bytes))
-            ui::decodeImage(bytes, image);
-        return image;
-    }();
-    static const ui::Image edge = [] {
-        ui::Image image;
-        std::string bytes;
+            ui::decodeImage(bytes, misc.tavernTable);
+        bytes.clear();
         if (fs::readFile(platform::assetDir() + "/loft/tcg/arena/table-edge.jpg", bytes))
-            ui::decodeImage(bytes, image);
-        return image;
-    }();
+            ui::decodeImage(bytes, misc.tavernEdge);
+    }
+    const auto& table = misc.tavernTable;
+    const auto& edge = misc.tavernEdge;
     if (table.w != mat.width() || table.h + edge.h != mat.height()) return false;
     mat.drawImage(edge, 0, table.h);
     mat.drawImage(table, 0, 0);
@@ -11215,7 +11229,7 @@ static void drawOnlineLobbyBackground(ui::Canvas& canvas) {
         if (art->w == width && art->h == height) {
             canvas.drawImage(*art, 0, 0);
         } else {
-            static ui::Image resized;
+            auto& resized = tcgMiscArtCache().lobbyBgResized;
             if (resized.w != width || resized.h != height) resized = ui::coverResize(*art, width, height);
             canvas.drawImage(resized, 0, 0);
         }
@@ -11317,7 +11331,10 @@ void TcgUi::renderOnlineLobbyDualScreenHeader(ui::Canvas& canvas, const ui::Font
 
     constexpr ui::Rect banner{centerX - 332, 105, 664, 889};
     if (const auto* art = online::loadOnlineUiArt(online::OnlineArtId::DuelistBanner)) {
-        static const ui::Image scaledBanner = ui::coverResize(*art, banner.w, banner.h);
+        auto& scaledBanner = tcgMiscArtCache().scaledBanner;
+        if (scaledBanner.w != banner.w || scaledBanner.h != banner.h) {
+            scaledBanner = ui::coverResize(*art, banner.w, banner.h);
+        }
         canvas.drawImage(scaledBanner, banner.x, banner.y);
     } else {
         canvas.fillRect({banner.x + 100, banner.y + 125, banner.w - 200, banner.h - 215},
@@ -11331,7 +11348,10 @@ void TcgUi::renderOnlineLobbyDualScreenHeader(ui::Canvas& canvas, const ui::Font
     };
     centeredFit(fonts.bold, tcgText("FILA CASUAL · 1V1"), banner.y + 148, 30, 352, cream);
     if (const auto* art = online::loadOnlineUiArt(online::OnlineArtId::InsigniaCasual168)) {
-        static const ui::Image crest = ui::coverResize(*art, 236, 236);
+        auto& crest = tcgMiscArtCache().casualCrest;
+        if (crest.w != 236 || crest.h != 236) {
+            crest = ui::coverResize(*art, 236, 236);
+        }
         const int offset = static_cast<int>(std::lround(std::sin(nowSec * (searching ? 3.4f : 1.8f)) * 5.0f));
         canvas.drawImage(crest, centerX - crest.w / 2, banner.y + 200 + offset);
     }
@@ -17205,6 +17225,15 @@ void TcgUi::releaseCaches() {
         ai.tierPanel = ui::Image{};
         for (auto& cr : ai.crests) cr = ui::Image{};
         ai.loaded = false;
+    }
+    {
+        auto& misc = tcgMiscArtCache();
+        misc.tavernLoaded = false;
+        misc.tavernTable = ui::Image{};
+        misc.tavernEdge = ui::Image{};
+        misc.lobbyBgResized = ui::Image{};
+        misc.scaledBanner = ui::Image{};
+        misc.casualCrest = ui::Image{};
     }
     clearTcgArtCache();
 }

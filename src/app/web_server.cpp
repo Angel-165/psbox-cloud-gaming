@@ -682,8 +682,8 @@ void WebServer::stop() {
         net::closeSocket(listenFd_);
     }
     {
-        std::lock_guard<std::mutex> lock(httpClientsMutex_);
-        for (net::Socket& fd : httpClients_) {
+        std::lock_guard<std::mutex> lock(clientTrack_->httpClientsMutex);
+        for (net::Socket& fd : clientTrack_->httpClients) {
             net::shutdownSocket(fd);
         }
     }
@@ -696,14 +696,14 @@ void WebServer::stop() {
     if (thread_.joinable()) {
         thread_.join();
     }
-    // Wait for detached client threads to finish unwinding before ~WebServer() destroys members.
+    // Wait for detached client threads to finish unwinding (longer than 2000ms socket timeout).
     const uint64_t waitStart = platform::nowMs();
-    while (activeClientThreads_.load() > 0 && (platform::nowMs() - waitStart) < 1000) {
+    while (clientTrack_->activeClientThreads.load() > 0 && (platform::nowMs() - waitStart) < 2500) {
         platform::sleepMs(5);
     }
     {
-        std::lock_guard<std::mutex> lock(httpClientsMutex_);
-        httpClients_.clear();
+        std::lock_guard<std::mutex> lock(clientTrack_->httpClientsMutex);
+        clientTrack_->httpClients.clear();
     }
     {
         std::lock_guard<std::mutex> lock(wsMutex_);
@@ -723,28 +723,48 @@ void WebServer::threadLoop() {
         if (!clientFd.valid()) continue;
 
         const std::string remoteIp = formatIpv4(clientAddr.sin_addr.s_addr);
-        int cur = activeHttpClients_.fetch_add(1) + 1;
+        auto track = clientTrack_;
+        int cur = track->activeHttpClients.fetch_add(1) + 1;
         if (cur > kMaxHttpClients) {
-            activeHttpClients_.fetch_sub(1);
+            track->activeHttpClients.fetch_sub(1);
             net::setSendTimeout(clientFd, 500);
             net::setNoSigpipe(clientFd);
             sendHttpResponseWire(clientFd, "GET", {503, "application/json", "Retry-After: 2\r\n", "{\"ok\":false,\"error\":\"too_busy\"}"});
             net::closeSocket(clientFd);
             continue;
         }
-        activeClientThreads_.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(track->httpClientsMutex);
+            track->httpClients.push_back(clientFd);
+        }
+        track->activeClientThreads.fetch_add(1);
         try {
-            std::thread([this, clientFd, remoteIp]() mutable {
+            std::thread([this, track, clientFd, remoteIp]() mutable {
                 struct ThreadExitGuard {
-                    std::atomic<int>* counter;
-                    ~ThreadExitGuard() { counter->fetch_sub(1); }
-                } exitGuard{&activeClientThreads_};
+                    std::shared_ptr<ClientTrackState> state;
+                    net::Socket fd;
+                    ~ThreadExitGuard() {
+                        {
+                            std::lock_guard<std::mutex> lock(state->httpClientsMutex);
+                            auto it = std::find(state->httpClients.begin(), state->httpClients.end(), fd);
+                            if (it != state->httpClients.end()) state->httpClients.erase(it);
+                        }
+                        state->activeHttpClients.fetch_sub(1);
+                        net::closeSocket(fd);
+                        state->activeClientThreads.fetch_sub(1);
+                    }
+                } exitGuard{track, clientFd};
+                if (!running_.load()) return;
                 handleClient(clientFd, std::move(remoteIp));
-                net::closeSocket(clientFd);
             }).detach();
         } catch (const std::exception& e) {
-            activeClientThreads_.fetch_sub(1);
-            activeHttpClients_.fetch_sub(1);
+            {
+                std::lock_guard<std::mutex> lock(track->httpClientsMutex);
+                auto it = std::find(track->httpClients.begin(), track->httpClients.end(), clientFd);
+                if (it != track->httpClients.end()) track->httpClients.erase(it);
+            }
+            track->activeClientThreads.fetch_sub(1);
+            track->activeHttpClients.fetch_sub(1);
             XC_LOGW("web server: failed to spawn client thread (%s)", e.what());
             net::closeSocket(clientFd);
         }
@@ -752,27 +772,21 @@ void WebServer::threadLoop() {
 }
 
 void WebServer::handleClient(net::Socket clientFd, std::string remoteIp) {
-    {
-        std::lock_guard<std::mutex> lock(httpClientsMutex_);
-        httpClients_.push_back(clientFd);
-    }
+    auto track = clientTrack_;
     struct ClientSlotGuard {
-        WebServer* self;
+        std::shared_ptr<ClientTrackState> state;
         net::Socket fd;
         bool active = true;
         void release() {
             if (active) {
                 active = false;
-                {
-                    std::lock_guard<std::mutex> lock(self->httpClientsMutex_);
-                    auto it = std::find(self->httpClients_.begin(), self->httpClients_.end(), fd);
-                    if (it != self->httpClients_.end()) self->httpClients_.erase(it);
-                }
-                self->activeHttpClients_.fetch_sub(1);
+                std::lock_guard<std::mutex> lock(state->httpClientsMutex);
+                auto it = std::find(state->httpClients.begin(), state->httpClients.end(), fd);
+                if (it != state->httpClients.end()) state->httpClients.erase(it);
             }
         }
         ~ClientSlotGuard() { release(); }
-    } slotGuard{this, clientFd};
+    } slotGuard{track, clientFd};
 
     net::setRecvTimeout(clientFd, 2000);
     net::setSendTimeout(clientFd, 2000);

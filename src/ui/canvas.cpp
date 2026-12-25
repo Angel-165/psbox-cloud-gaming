@@ -193,7 +193,7 @@ uint32_t Canvas::cornerCoverage(Rect r, int radius, int px, int py) {
 
     if (ix < 0 || iy < 0) return 255;
 
-    if (radius <= kMaxLutRadius) {
+    if (radius > 0 && radius <= kMaxLutRadius && ix >= 0 && ix < radius && iy >= 0 && iy < radius) {
         return s_cornerLut.get(radius, ix, iy);
     }
 
@@ -274,7 +274,7 @@ void Canvas::strokeRect(Rect r, Color c, int t, int radius) {
     }
 
     Rect inner{r.x + t, r.y + t, r.w - 2 * t, r.h - 2 * t};
-    int innerRadius = std::max(0, radius - t);
+    int innerRadius = (inner.w > 0 && inner.h > 0) ? std::min(std::max(0, radius - t), std::min(inner.w, inner.h) / 2) : 0;
     const int bxEnd = b.x + b.w;
     const int topCornerEnd = r.y + radius;
     const int botCornerStart = r.y + r.h - radius;

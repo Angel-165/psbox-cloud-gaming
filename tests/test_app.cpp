@@ -4501,6 +4501,8 @@ static void testMultiProviderAccountSwitchingFlows() {
         CHECK(app::normalizeGfnStore("  all \t").empty());
         CHECK(app::normalizeGfnStore("Steam") == "steam");
         CHECK(app::normalizeGfnStore("  EPIC  ") == "epic");
+        CHECK(app::normalizeGfnStore("Steam, epic, STEAM") == "epic,steam");
+        CHECK(app::normalizeGfnStore("uplay, all") .empty());
 
         gfn::GfnCatalog base;
         gfn::GfnGame steamOnly;

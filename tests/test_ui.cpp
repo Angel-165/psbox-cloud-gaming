@@ -131,12 +131,23 @@ static void testStrings() {
         CHECK(std::string(tr(Str::Settings)) != "Settings");
         setLanguage(Language::Italian);
         CHECK(std::string(tr(Str::Settings)) != "Settings");
+        setLanguage(Language::Korean);
+        CHECK(std::string(tr(Str::Settings)) != "Settings");
+        CHECK(std::string(languageCode(Language::Korean)) == "ko");
+        CHECK(localizeGenre("FIRST_PERSON_SHOOTER") == "1인칭 슈팅");
+        {
+            ui::Fonts koFonts;
+            if (koFonts.load("assets/fonts")) {
+                CHECK(koFonts.cjkFallback.loaded());
+                CHECK(koFonts.regular.measure("한국어", 24) > 0);
+            }
+        }
         setLanguage(Language::English);
 
         // Verify sorted unique ordering and non-empty translations of Loft & TCG catalogs
         struct CatalogRow {
             std::string_view source;
-            std::array<const char*, 5> translations;
+            std::array<const char*, 6> translations;
         };
         static constexpr CatalogRow kLoftRows[] = {
 #include "loft/loft_catalog_messages.inc"
@@ -149,7 +160,7 @@ static void testStrings() {
             for (size_t i = 0; i < count; ++i) {
                 CHECK(!rows[i].source.empty());
                 if (i > 0) CHECK(rows[i - 1].source < rows[i].source);
-                for (size_t l = 0; l < 5; ++l) {
+                for (size_t l = 0; l < 6; ++l) {
                     CHECK(rows[i].translations[l] != nullptr && rows[i].translations[l][0] != '\0');
                 }
             }
@@ -2042,12 +2053,21 @@ static void testMultiProviderM4Ui() {
         CHECK(app.effectiveLoftDisplayName() == "XboxHero");
         // Symmetric 2-column Account Center when both connected:
         // Left column (Xbox): 10 (Region), 11 (LoginCountry), 12 (StoreCountry), 13 (CheckSignIn), 1 (SignOutXbox)
-        // Right column (GFN): 2 (Reconnect), 3 (Zone), 4 (Store), 5 (Refresh), 6 (SignOutGfn)
-        ui::NavInput down, r1, l1, right;
+        // Right column (GFN): 2 (Reconnect), 3 (Server region), 4 (GFN Stores), 6 (SignOutGfn)
+        ui::NavInput down, r1, l1, right, left;
         down.down = true;
         r1.r1 = true;
         l1.l1 = true;
         right.right = true;
+        left.left = true;
+
+        // Left/Right on a cycleable row (10) MUST switch columns freely instead of changing the value!
+        right.nowMs = 315;
+        CHECK(app.handle(right).action == ui::Action::None);
+        accept.nowMs = 316;
+        CHECK(app.handle(accept).action == ui::Action::SignInGfn);  // jumped to row 2 (GFN Reconnect)
+        left.nowMs = 317;
+        app.handle(left);  // back to row 10 (Xbox Region)
 
         // Walk down left column to row 1 (SignOutXbox): 4 downs from row 10
         for (int i = 0; i < 4; ++i) {
@@ -2057,7 +2077,7 @@ static void testMultiProviderM4Ui() {
         accept.nowMs = 330;
         CHECK(app.handle(accept).action == ui::Action::SignOutXbox);
 
-        // Jump right via R1 to row 6 (SignOutGfn) at matching row index 4
+        // Jump right via R1 to row 6 (SignOutGfn, last row in right column)
         r1.nowMs = 335;
         app.handle(r1);
         accept.nowMs = 340;
@@ -2069,29 +2089,31 @@ static void testMultiProviderM4Ui() {
         accept.nowMs = 350;
         CHECK(app.handle(accept).action == ui::Action::SignInGfn);
 
-        // Down to row 3 (GFN zone)
+        // Down to row 3 (GFN server region): Left/Right switches column until Accept enters edit mode
         down.nowMs = 360;
         app.handle(down);
+        accept.nowMs = 365;
+        CHECK(app.handle(accept).action == ui::Action::None);  // enters edit mode
         right.nowMs = 370;
         const auto zoneEv = app.handle(right);
         CHECK(zoneEv.action == ui::Action::SaveGfnSettings);
         CHECK(zoneEv.gfnRegion == "LATAM South");
+        accept.nowMs = 372;
+        app.handle(accept);  // exits edit mode
 
-        // Down to row 4 (GFN preferred store)
+        // Down to row 4 (GFN stores modal): Accept opens modal, Accept toggles first store (STEAM)
         down.nowMs = 380;
         app.handle(down);
-        right.nowMs = 390;
-        const auto storeEv = app.handle(right);
+        accept.nowMs = 385;
+        CHECK(app.handle(accept).action == ui::Action::None);  // opens GFN stores modal
+        accept.nowMs = 390;
+        const auto storeEv = app.handle(accept);
         CHECK(storeEv.action == ui::Action::SaveGfnSettings);
-        CHECK(!storeEv.gfnPreferredStore.empty() && storeEv.gfnPreferredStore != "ALL");
-        app.setGfnSettings(zoneEv.gfnRegion, "steam");  // key restored from settings.json
-        CHECK(app.handle(right).gfnPreferredStore == "EPIC");
-
-        // Down to row 5 (RefreshGfnLibrary)
-        down.nowMs = 400;
-        app.handle(down);
-        accept.nowMs = 410;
-        CHECK(app.handle(accept).action == ui::Action::RefreshGfnLibrary);
+        CHECK(!storeEv.gfnPreferredStore.empty() && storeEv.gfnPreferredStore.find("steam") == std::string::npos);
+        ui::NavInput modalBack;
+        modalBack.back = true;
+        modalBack.nowMs = 395;
+        app.handle(modalBack);  // closes modal
 
         // Back returns cleanly to Settings (since Account Center was opened from Settings)
         ui::NavInput back;

@@ -142,6 +142,22 @@ Font::Latin1Page* Font::glyphPageLocked(int px) const {
     return raw;
 }
 
+bool Font::rasterizeCodepoint(uint32_t cp, int px, Glyph& out) const {
+    if (!loaded_ || cp == ' ') return false;
+    if (stbtt_FindGlyphIndex(&impl_->info, static_cast<int>(cp)) == 0) return false;
+    float s = scale(px);
+    int advance = 0, lsb = 0;
+    stbtt_GetCodepointHMetrics(&impl_->info, static_cast<int>(cp), &advance, &lsb);
+    out.advance = static_cast<int>(std::lround(advance * s));
+    unsigned char* bmp =
+        stbtt_GetCodepointBitmap(&impl_->info, 0, s, static_cast<int>(cp), &out.w, &out.h, &out.xoff, &out.yoff);
+    if (bmp) {
+        out.bitmap.assign(bmp, bmp + static_cast<size_t>(out.w) * out.h);
+        stbtt_FreeBitmap(bmp, nullptr);
+    }
+    return true;
+}
+
 const Font::Glyph& Font::glyphLocked(uint32_t cp, int px, Latin1Page* page) const {
     if (cp < 256u && page) {
         if (const Glyph* cached = (*page)[cp]) return *cached;
@@ -153,8 +169,9 @@ const Font::Glyph& Font::glyphLocked(uint32_t cp, int px, Latin1Page* page) cons
         return it->second;
     }
     Glyph g;
-    // Characters the font lacks are skipped instead of drawn as boxes.
+    // Characters the font lacks try the fallback font (e.g. Korean Hangul) before skipping.
     if (cp != ' ' && stbtt_FindGlyphIndex(&impl_->info, static_cast<int>(cp)) == 0) {
+        if (fallback_) fallback_->rasterizeCodepoint(cp, px, g);
         const Glyph& ref = cache_.emplace(key, std::move(g)).first->second;
         if (cp < 256u && page) (*page)[cp] = &ref;
         return ref;
@@ -347,6 +364,28 @@ bool Fonts::load(const std::string& dir) {
         XC_LOGW("fonts: %s not usable in %s; the copy inside the app %s", f.file, dir.c_str(), ok ? "is used" : "failed too");
         usedBuiltin = true;
         all = all && ok;
+    }
+    const std::string cjkCandidates[] = {
+        dir + "/NanumGothic-Regular.ttf",
+        "assets/fonts/NanumGothic-Regular.ttf",
+        "../assets/fonts/NanumGothic-Regular.ttf",
+        "../../assets/fonts/NanumGothic-Regular.ttf",
+    };
+    bool cjkOk = false;
+    for (const auto& p : cjkCandidates) {
+        if (cjkFallback.load(p)) {
+            cjkOk = true;
+            break;
+        }
+    }
+    if (cjkOk) {
+        regular.setFallback(&cjkFallback);
+        semibold.setFallback(&cjkFallback);
+        bold.setFallback(&cjkFallback);
+    } else {
+        regular.setFallback(nullptr);
+        semibold.setFallback(nullptr);
+        bold.setFallback(nullptr);
     }
     return all;
 }

@@ -106,6 +106,7 @@ LoftPresenceMeta collectPresenceMeta() {
     }
     meta.subscription = normalizeLoftSubscription(rawSub);
     meta.appVersion = XC_APP_VERSION;
+    meta.language = ui::languageCode(ui::language());
     if (g_ui) {
         switch (g_ui->screen()) {
             case ui::Screen::Loft:
@@ -336,6 +337,7 @@ json::Value sendEdit(json::Value edit) {
         id += hex[byte & 15];
     }
     const bool refreshMe = edit["refreshSnapshot"].asBool();
+    const bool profileName = edit.has("profileName");
     const bool stripeOrder = edit.has("stripeOrder");
     const bool giftConsumable = edit.has("giftConsumable");
     const bool liveCheckout = edit["stripeLiveCheckout"].asBool();
@@ -353,8 +355,9 @@ json::Value sendEdit(json::Value edit) {
     const bool tcgTutorialClaim = edit.has("tcgTutorialClaim");
     if (refreshMe) {
         edit = json::Value{};
-    } else if (stripeOrder || giftConsumable || uno || poker || pokerWallet || pokerStakes || giftClaim || kart || kartOnline || tcg || tcgOnline || tcgTutorialClaim) {
-        edit = json::Value(edit[stripeOrder       ? "stripeOrder"
+    } else if (profileName || stripeOrder || giftConsumable || uno || poker || pokerWallet || pokerStakes || giftClaim || kart || kartOnline || tcg || tcgOnline || tcgTutorialClaim) {
+        edit = json::Value(edit[profileName         ? "profileName"
+                                : stripeOrder       ? "stripeOrder"
                                 : giftConsumable  ? "giftConsumable"
                                 : uno             ? "uno"
                                 : poker           ? "poker"
@@ -377,6 +380,7 @@ json::Value sendEdit(json::Value edit) {
     request.method = refreshMe ? "GET" : "POST";
     request.url = std::string(PSBOX_LOFT_ECONOMY_ORIGIN) +
                   (refreshMe       ? "/v1/me"
+                   : profileName   ? "/v1/profile/name"
                    : stripeOrder   ? "/v1/stripe/order"
                    : giftConsumable ? "/v1/room/gift-consumable"
                    : liveCheckout  ? "/v1/stripe/checkout"
@@ -457,14 +461,17 @@ json::Value sendEdit(json::Value edit) {
     }
     if (!ownerStillMatches) return {};
     if (!reply.ok()) {
-        if ((tcgOnline || kartOnline || pokerWallet || pokerStakes || giftClaim || kart) && reply.status > 0) {
+        if ((profileName || tcgOnline || kartOnline || pokerWallet || pokerStakes || giftClaim || kart) && reply.status > 0) {
             auto errObj = json::Value::object();
             errObj.set("xuid", currentOwner);
             errObj.set("httpStatus", reply.status);
             auto parsed = json::parse(reply.body);
-            if (parsed && (*parsed)["error"].isString()) {
-                errObj.set("error", (*parsed)["error"].str());
-            } else {
+            if (parsed && parsed->isObject()) {
+                if ((*parsed)["error"].isString()) errObj.set("error", (*parsed)["error"].str());
+                if ((*parsed)["suggestion"].isString()) errObj.set("suggestion", (*parsed)["suggestion"].str());
+                if ((*parsed)["suggestions"].isArray()) errObj.set("suggestions", (*parsed)["suggestions"]);
+            }
+            if (!errObj.has("error")) {
                 errObj.set("error", "http_" + std::to_string(reply.status));
             }
             return errObj;
