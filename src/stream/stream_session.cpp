@@ -641,7 +641,8 @@ struct StreamSession::Impl {
         });
     }
 
-    void attachVideoTrackCallbacks(const std::shared_ptr<rtc::Track>& track) {
+    void attachVideoTrackCallbacks(const std::shared_ptr<rtc::Track>& track,
+                                   media::VideoCodec codec = media::VideoCodec::H264) {
         guard->self = this;
         auto rx = std::make_shared<H264Receiver>(
             [g = guard] {
@@ -651,7 +652,7 @@ struct StreamSession::Impl {
                 // (which holds mSslMutex in MbedTLS).
                 g->self->keyframePending.store(true, std::memory_order_relaxed);
             },
-            videoStats);
+            videoStats, 90, codec);
         rx->setSimulatedLoss(opt.simulatedVideoLoss);
         this->videoReceiver = rx;
         videoReporter = std::make_shared<RtcpReporter>(90000, opt.maxBitrate);
@@ -893,11 +894,12 @@ struct StreamSession::Impl {
                 XC_LOGI("server track: type=%s mid=%s", mediaType.c_str(), mid.c_str());
 
                 if (mediaType == "video" || mid.find("video") != std::string::npos) {
-                    // Prefer H.264 so H264Receiver + VideoDecoder decode the stream,
-                    // and strip any orphaned RTX payload types whose apt= belonged to
-                    // removed codecs (H.265/HEVC, AV1, VP8/VP9).
-                    bool hasH264 = false;
-                    std::set<int> keptPts;
+                    // Select H.265/HEVC when allowed and offered by the server; otherwise H.264.
+                    // Strip unselected codecs and any orphaned RTX payload types whose apt=
+                    // belonged to removed codecs (AV1, VP8/VP9, etc.).
+                    std::vector<int> h264Pts;
+                    std::vector<int> hevcPts;
+                    std::vector<int> auxPts;
                     std::vector<int> rtxPts;
                     std::vector<int> toRemove;
                     for (int pt : desc.payloadTypes()) {
@@ -906,18 +908,29 @@ struct StreamSession::Impl {
                         std::string fmt = rtpMap->format;
                         for (char& ch : fmt) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
                         if (fmt == "H264") {
-                            hasH264 = true;
-                            keptPts.insert(pt);
+                            h264Pts.push_back(pt);
+                        } else if (fmt == "H265" || fmt == "HEVC") {
+                            hevcPts.push_back(pt);
                         } else if (fmt == "RED" || fmt == "ULPFEC") {
-                            keptPts.insert(pt);
+                            auxPts.push_back(pt);
                         } else if (fmt == "RTX") {
                             rtxPts.push_back(pt);
                         } else {
                             toRemove.push_back(pt);
                         }
                     }
-                    if (!hasH264) {
-                        fail("GeForce NOW did not offer H.264 video", false);
+                    media::VideoCodec chosenCodec = media::VideoCodec::H264;
+                    std::set<int> keptPts(auxPts.begin(), auxPts.end());
+                    if (opt.allowHevc && !hevcPts.empty()) {
+                        chosenCodec = media::VideoCodec::Hevc;
+                        keptPts.insert(hevcPts.begin(), hevcPts.end());
+                        toRemove.insert(toRemove.end(), h264Pts.begin(), h264Pts.end());
+                    } else if (!h264Pts.empty()) {
+                        chosenCodec = media::VideoCodec::H264;
+                        keptPts.insert(h264Pts.begin(), h264Pts.end());
+                        toRemove.insert(toRemove.end(), hevcPts.begin(), hevcPts.end());
+                    } else {
+                        fail("GeForce NOW did not offer a supported video codec (H.264/H.265)", false);
                         return;
                     }
                     for (int pt : rtxPts) {
@@ -930,14 +943,17 @@ struct StreamSession::Impl {
                     if (!toRemove.empty()) {
                         for (int pt : toRemove) desc.removeRtpMap(pt);
                         track->setDescription(std::move(desc));
-                        XC_LOGI("video track: kept H.264, stripped %zu non-H.264/orphaned RTX payload types",
-                                toRemove.size());
+                        XC_LOGI("video track: kept %s, stripped %zu unselected/orphaned payload types",
+                                media::videoCodecName(chosenCodec), toRemove.size());
+                    } else {
+                        XC_LOGI("video track: kept %s", media::videoCodecName(chosenCodec));
                     }
+                    if (cb.videoCodec) cb.videoCodec(chosenCodec);
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         video = track;
                     }
-                    attachVideoTrackCallbacks(track);
+                    attachVideoTrackCallbacks(track, chosenCodec);
                 } else if (mediaType == "audio" || mid.find("audio") != std::string::npos) {
                     // Keep standard stereo Opus only; strip RED / multiopus / CN /
                     // telephone-event / RTX payload types so non-Opus RTP payloads

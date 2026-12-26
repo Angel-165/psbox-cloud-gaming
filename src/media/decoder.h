@@ -13,6 +13,7 @@ struct AVFrame;
 struct AVPacket;
 
 #include "media/hw_decoder.h"
+#include "media/video_codec.h"
 
 namespace xc::media {
 
@@ -111,7 +112,9 @@ public:
     // frame of latency per thread).
     // `preferHw` enables hardware video decoding (libSceVideodec2 on PS5,
     // FFmpeg HWAccel on Desktop) with automatic software CPU fallback.
-    bool init(int threads = 1, bool preferHw = true);
+    bool init(int threads = 1, bool preferHw = true, VideoCodec codec = VideoCodec::H264);
+    VideoCodec codec() const { return codec_; }
+    static bool supportsHardwareHevc();
     // One Annex-B access unit in; true with `out` filled when a picture is
     // ready. A false return without a picture is normal at stream start.
     // `tag` travels with the access unit and comes back on its picture
@@ -150,6 +153,7 @@ private:
     int hwPixFmt_ = -1;           // enum AVPixelFormat
     HwDecoder hw_;
     H264BitstreamParser h264Parser_;
+    VideoCodec codec_ = VideoCodec::H264;
     bool preferHw_ = true;
     bool isHw_ = false;
     int threads_ = 1;

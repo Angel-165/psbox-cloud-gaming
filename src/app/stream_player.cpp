@@ -159,6 +159,8 @@ struct StreamPlayer::Impl {
     // Reconnecting after a lost connection, as the xbox.com client does: up
     // to 20 attempts a second apart while the cloud session is still there.
     std::atomic<bool> reconnecting{false};
+    std::atomic<media::VideoCodec> activeVideoCodec{media::VideoCodec::H264};
+    bool spsProfileLogged = false;
     enum class TitleFocus { Unknown, Unfocused, Focused };
     std::atomic<TitleFocus> titleFocus{TitleFocus::Unknown};
     int reconnectAttempts = 0;
@@ -720,8 +722,9 @@ struct StreamPlayer::Impl {
             }
         }
         auto decoder = std::make_unique<media::VideoDecoder>();
-        if (!decoder->init(decodeThreads, preferHwDecode)) {
-            end("could not start the H.264 decoder");
+        if (!decoder->init(decodeThreads, preferHwDecode, activeVideoCodec.load(std::memory_order_acquire))) {
+            end(std::string("could not start the ") +
+                media::videoCodecName(activeVideoCodec.load(std::memory_order_acquire)) + " decoder");
             return;
         }
         isHwDecode = decoder->isHardware();
@@ -872,10 +875,25 @@ struct StreamPlayer::Impl {
             // Measurements (autoplay "bench", hwcfg.req): the hardware decoder
             // made again with HwDecoder::tuning(), the old one gone first so
             // the new one can take the same compute pipe.
+            const media::VideoCodec wantCodec = activeVideoCodec.load(std::memory_order_acquire);
+            if (decoder->codec() != wantCodec) {
+                decoder.reset();
+                auto next = std::make_unique<media::VideoDecoder>();
+                if (!next->init(decodeThreads, preferHwDecode, wantCodec)) {
+                    end(std::string("could not start the ") + media::videoCodecName(wantCodec) + " decoder");
+                    return;
+                }
+                decoder = std::move(next);
+                isHwDecode = decoder->isHardware();
+                keyframeWanted = true;
+                requestKeyframeIfWanted();
+                XC_LOGI("stream: decoder reinitialized for %s (%s)", media::videoCodecName(wantCodec),
+                        decoder->isHardware() ? "hardware" : "software");
+            }
             if (hwRecreate.exchange(false)) {
                 decoder.reset();
                 auto next = std::make_unique<media::VideoDecoder>();
-                next->init(decodeThreads, true);
+                next->init(decodeThreads, true, wantCodec);
                 decoder = std::move(next);
                 keyframeWanted = true;
                 requestKeyframeIfWanted();
@@ -887,7 +905,7 @@ struct StreamPlayer::Impl {
                 XC_LOGI("stream: decoder already hardware");
             } else if (want >= 0) {
                 auto next = std::make_unique<media::VideoDecoder>();
-                if (next->init(decodeThreads, want == 1)) {
+                if (next->init(decodeThreads, want == 1, wantCodec)) {
                     decoder = std::move(next);
                     keyframeWanted = true;
                     requestKeyframeIfWanted();
@@ -1087,7 +1105,13 @@ struct StreamPlayer::Impl {
         if (!audioDecoder.init()) XC_LOGW("no audio decoder: playing without sound");
         if (!media::audioStart()) XC_LOGW("no audio output: playing without sound");
 
+        activeVideoCodec.store(media::VideoCodec::H264, std::memory_order_release);
+        spsProfileLogged = false;
         stream::StreamCallbacks cb;
+        cb.videoCodec = [this](media::VideoCodec codec) {
+            activeVideoCodec.store(codec, std::memory_order_release);
+            XC_LOGI("stream: negotiated video codec: %s", media::videoCodecName(codec));
+        };
         cb.video = [this](const uint8_t* d, size_t n, uint32_t rtpTimestamp, uint64_t firstPacketUs) {
             if (n == 0) {  // the depacketizer emits these after loss
                 keyframeWanted = true;
@@ -1095,20 +1119,17 @@ struct StreamPlayer::Impl {
             }
             if (++videoFrames == 1) XC_LOGI("first video frame received: %zu bytes", n);
             recorder.frame(d, n);
-            shareLoftVideo(d, n, rtpTimestamp);
-            static int lastProfile = -1, lastLevel = -1;
-            if (lastProfile == -1) {
+            const bool isH264 = (activeVideoCodec.load(std::memory_order_relaxed) == media::VideoCodec::H264);
+            if (isH264) shareLoftVideo(d, n, rtpTimestamp);
+            if (!spsProfileLogged && isH264) {
                 // The H.264 profile the server encodes with (from the first SPS).
                 for (size_t i = 0; i + 6 < n; ++i)
                     if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1F) == 7) {
                         int profile = d[i + 4], level = d[i + 6];
-                        if (profile != lastProfile || level != lastLevel) {
-                            lastProfile = profile;
-                            lastLevel = level;
-                            XC_LOGI("video: H.264 profile %d (%s), level %d.%d", profile,
-                                    profile == 66 ? "Baseline" : profile == 77 ? "Main" : profile == 100 ? "High" : "?",
-                                    level / 10, level % 10);
-                        }
+                        spsProfileLogged = true;
+                        XC_LOGI("video: H.264 profile %d (%s), level %d.%d", profile,
+                                profile == 66 ? "Baseline" : profile == 77 ? "Main" : profile == 100 ? "High" : "?",
+                                level / 10, level % 10);
                         break;
                     }
             }
@@ -1229,6 +1250,8 @@ struct StreamPlayer::Impl {
             opts.maxBitrate = std::min(opts.maxBitrate, deviceCap);
         }
         if (legacy) opts.keyframeIntervalSec = 5;
+        opts.allowHevc = tcfg.remoteOffersFirst && !tcfg.requiresXboxHandshake && preferHwDecode &&
+                         !isLoftRtcHostActive() && media::VideoDecoder::supportsHardwareHevc();
         opts.simulatedVideoLoss = simulatedLoss;
         if (const char* loss = std::getenv("XC_SIM_LOSS")) opts.simulatedVideoLoss = std::atoi(loss);
         callbacks = cb;

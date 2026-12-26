@@ -1312,6 +1312,19 @@ static void testBurstDecodeAndAudioCutAheadStress() {
     q.close();
 }
 
+static void testVideoDecoderHevc() {
+    // Must never crash on any platform/build.
+    (void)media::VideoDecoder::supportsHardwareHevc();
+    media::VideoDecoder h264;
+    CHECK(h264.init(1, false, media::VideoCodec::H264));
+    CHECK(h264.codec() == media::VideoCodec::H264);
+#if (defined(__linux__) && !defined(__ANDROID__) && !defined(XC_TARGET_WEBOS)) || defined(_WIN32)
+    media::VideoDecoder hevc;
+    CHECK(hevc.init(1, false, media::VideoCodec::Hevc));
+    CHECK(hevc.codec() == media::VideoCodec::Hevc);
+#endif
+}
+
 void runMediaTests() {
     testAutoDeband();
     testAudioEncoder();
@@ -1330,4 +1343,5 @@ void runMediaTests() {
     testHwPictureContract();
     testAudioOutputPortController();
     testBurstDecodeAndAudioCutAheadStress();
+    testVideoDecoderHevc();
 }

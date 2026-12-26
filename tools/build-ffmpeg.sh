@@ -22,12 +22,20 @@ src=$cache/src
 work=$cache/build
 stage=$cache/install
 
+if [[ $target == host || $target == windows ]]; then
+    decoders=h264,hevc,opus
+    parsers=h264,hevc,opus
+else
+    decoders=h264,opus
+    parsers=h264,opus
+fi
+
 common=(
     --prefix="$stage" --enable-static --disable-shared --enable-pic
     --disable-programs --disable-doc --disable-network --disable-autodetect
     --disable-everything --disable-avdevice --disable-avformat --disable-avfilter
     --disable-swscale --disable-postproc
-    --enable-decoder=h264,opus --enable-encoder=opus --enable-parser=h264,opus
+    --enable-decoder="$decoders" --enable-encoder=opus --enable-parser="$parsers"
     # (the Opus decoder needs libswresample)
     --disable-debug
 )
@@ -108,8 +116,8 @@ elif [[ $target == windows ]]; then
     "$src/configure" "${common[@]}" \
         --enable-cross-compile --target-os=mingw32 --arch=x86_64 \
         --cross-prefix="$mingw/bin/x86_64-w64-mingw32-" --cc="$mingw/bin/x86_64-w64-mingw32-clang" \
-        --enable-vulkan --enable-hwaccel=h264_vulkan \
-        --enable-d3d11va --enable-hwaccel=h264_d3d11va "${vkflags[@]}"
+        --enable-vulkan --enable-hwaccel=h264_vulkan,hevc_vulkan \
+        --enable-d3d11va --enable-hwaccel=h264_d3d11va,hevc_d3d11va "${vkflags[@]}"
 elif [[ $target == android-* ]]; then
     abi=${target#android-}
     ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
@@ -200,16 +208,21 @@ else
         # X11 and Steam Deck Game Mode without pulling X11/libdrm deps.
         # cmake/deps/ffmpeg.cmake links src/media/vaapi_dlopen.c instead of
         # -lva -lva-drm so the Linux AppImage has zero DT_NEEDED on libva*.
-        vaflags=(--enable-vaapi --enable-hwaccel=h264_vaapi)
+        vaflags=(--enable-vaapi --enable-hwaccel=h264_vaapi,hevc_vaapi)
     fi
     if [[ $(uname -s) == Darwin ]]; then
         "$src/configure" "${common[@]}" --cc=clang
     else
-        "$src/configure" "${common[@]}" --cc=clang --enable-vulkan --enable-hwaccel=h264_vulkan ${vkflags[@]+"${vkflags[@]}"} ${vaflags[@]+"${vaflags[@]}"}
+        "$src/configure" "${common[@]}" --cc=clang --enable-vulkan --enable-hwaccel=h264_vulkan,hevc_vulkan ${vkflags[@]+"${vkflags[@]}"} ${vaflags[@]+"${vaflags[@]}"}
     fi
 fi
 make -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)" >/dev/null
 make install >/dev/null
 rm -rf "$prefix"
 cp -r "$stage" "$prefix"
+if [[ ($target == host || $target == windows) && -n ${vkhdr:-} && -d "$vkhdr/include/vulkan" ]]; then
+    mkdir -p "$prefix/include"
+    cp -r "$vkhdr/include/vulkan" "$prefix/include/"
+    [[ -d "$vkhdr/include/vk_video" ]] && cp -r "$vkhdr/include/vk_video" "$prefix/include/"
+fi
 echo "FFmpeg installed in $prefix"

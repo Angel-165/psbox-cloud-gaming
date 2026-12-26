@@ -17,6 +17,9 @@
 
 namespace xc::gfn {
 
+// Returns 1 when the m=video section of `answerSdp` negotiates H265/HEVC, 0 otherwise (H.264).
+int gfnBitstreamFormatForSdp(const std::string& answerSdp);
+
 struct GfnSessionConfig {
     std::string accessToken;
     std::string authScheme = "GFNJWT";

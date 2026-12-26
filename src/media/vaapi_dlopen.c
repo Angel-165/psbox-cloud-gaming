@@ -421,3 +421,20 @@ VAMessageCallback vaSetInfoCallback(VADisplay dpy, VAMessageCallback callback, v
     return g_va.vaSetInfoCallback ? g_va.vaSetInfoCallback(dpy, callback, user_context) : NULL;
 }
 #endif
+
+__attribute__((visibility("default")))
+int xc_vaapi_display_supports_hevc(void* vaDisplay) {
+    if (!vaDisplay) return 0;
+    vaapi_ensure_loaded();
+    if (!g_va.vaMaxNumProfiles || !g_va.vaQueryConfigProfiles) return 0;
+    int maxProfiles = g_va.vaMaxNumProfiles((VADisplay)vaDisplay);
+    if (maxProfiles <= 0 || maxProfiles > 1024) return 0;
+    VAProfile profiles[1024];
+    int numProfiles = 0;
+    if (g_va.vaQueryConfigProfiles((VADisplay)vaDisplay, profiles, &numProfiles) != VA_STATUS_SUCCESS)
+        return 0;
+    for (int i = 0; i < numProfiles && i < maxProfiles; ++i) {
+        if (profiles[i] == VAProfileHEVCMain) return 1;
+    }
+    return 0;
+}

@@ -36,6 +36,32 @@ constexpr uint8_t kStartCode[] = {0, 0, 0, 1};
 // NAL types that begin a decodable access unit after loss.
 bool isKeyNal(uint8_t type) { return type == 5 || type == 7; }
 
+// RFC 7798 HEVC NAL types: VPS (32), SPS (33), PPS (34), BLA/IDR/CRA IRAP (16..21).
+bool isHevcKeyNal(uint8_t type) {
+    return type == 32 || type == 33 || type == 34 || (type >= 16 && type <= 21);
+}
+
+// Whether an HEVC (RFC 7798) RTP payload is the first of a decodable access unit.
+bool startsHevcKeyAccessUnit(const uint8_t* p, size_t n, bool paramSetsSeen) {
+    if (n < 2) return false;
+    const uint8_t type = (p[0] >> 1) & 0x3F;
+    auto firstNal = [&](uint8_t t, const uint8_t* body, size_t bodyLen) {
+        if (t == 32 || t == 33 || t == 35) return true;  // VPS, SPS, AUD
+        return (t >= 16 && t <= 21) && paramSetsSeen && bodyLen >= 1 && (body[0] & 0x80) != 0;
+    };
+    if (type <= 47) return firstNal(type, p + 2, n - 2);
+    if (type == 48) {  // AP (RFC 7798 §4.4.2)
+        if (n < 6) return false;
+        const size_t len = (static_cast<size_t>(p[2]) << 8) | p[3];
+        if (len < 2 || 4 + len > n) return false;
+        return firstNal((p[4] >> 1) & 0x3F, p + 6, len - 2);
+    }
+    if (type == 49 && n > 3 && (p[2] & 0x80) != 0) {  // FU start (RFC 7798 §4.4.3)
+        return firstNal(p[2] & 0x3F, p + 3, n - 3);
+    }
+    return false;
+}
+
 // Whether an RTP payload is the first of an access unit a decoder can start at, told from the
 // payload alone: parameter sets or an access unit delimiter come first in a frame, and so does
 // the key slice whose first macroblock is 0 (first_mb_in_slice, ue(v): one set bit). A key
@@ -70,10 +96,12 @@ const std::byte* asBytes(const std::vector<uint8_t>& v) { return reinterpret_cas
 
 }  // namespace
 
-H264Receiver::H264Receiver(std::function<void()> onKeyframeNeeded, VideoReceiveStats& stats, uint64_t waitMs)
+H264Receiver::H264Receiver(std::function<void()> onKeyframeNeeded, VideoReceiveStats& stats, uint64_t waitMs,
+                           media::VideoCodec codec)
     : onKeyframeNeeded_(std::move(onKeyframeNeeded)),
       stats_(stats),
       waitMs_(waitMs),
+      codec_(codec),
       ring_(std::make_unique<PacketSlot[]>(kRingSize)) {
     clearRing();
 }
@@ -215,6 +243,37 @@ bool H264Receiver::assemble(int64_t first, int64_t last, std::vector<uint8_t>& o
         if (slot->length == 0) continue;  // padding only: nothing to add, the frame goes on
         const uint8_t* p = slot->payload;
         size_t pLen = slot->length;
+        if (codec_ == media::VideoCodec::Hevc) {
+            if (pLen < 2) continue;
+            uint8_t type = (p[0] >> 1) & 0x3F;
+            if (type <= 47) {  // Single NAL unit
+                out.insert(out.end(), kStartCode, kStartCode + 4);
+                out.insert(out.end(), p, p + pLen);
+                keyframe |= isHevcKeyNal(type);
+            } else if (type == 48) {  // Aggregation Packet (AP, RFC 7798 §4.4.2)
+                size_t i = 2;
+                while (i + 2 <= pLen) {
+                    size_t n = (static_cast<size_t>(p[i]) << 8) | p[i + 1];
+                    i += 2;
+                    if (n == 0 || i + n > pLen) break;
+                    out.insert(out.end(), kStartCode, kStartCode + 4);
+                    out.insert(out.end(), p + i, p + i + n);
+                    if (n >= 2) keyframe |= isHevcKeyNal((p[i] >> 1) & 0x3F);
+                    i += n;
+                }
+            } else if (type == 49 && pLen > 3) {  // Fragmentation Unit (FU, RFC 7798 §4.4.3)
+                bool start = (p[2] & 0x80) != 0;
+                uint8_t fuType = p[2] & 0x3F;
+                if (start) {
+                    out.insert(out.end(), kStartCode, kStartCode + 4);
+                    out.push_back(static_cast<uint8_t>((p[0] & 0x81) | (fuType << 1)));
+                    out.push_back(p[1]);
+                    keyframe |= isHevcKeyNal(fuType);
+                }
+                out.insert(out.end(), p + 3, p + pLen);
+            }
+            continue;
+        }
         uint8_t type = p[0] & 0x1F;
         if (type >= 1 && type <= 23) {  // single NAL unit
             out.insert(out.end(), kStartCode, kStartCode + 4);
@@ -257,7 +316,10 @@ bool H264Receiver::resync(rtc::message_vector& out) {
         if (!cur) continue;
         const auto* prev = getPacket(s - 1);
         if (!prev) {
-            if (!startsKeyAccessUnit(cur->payload, cur->length, paramSetsSeen_)) continue;
+            const bool isStart = (codec_ == media::VideoCodec::Hevc)
+                                     ? startsHevcKeyAccessUnit(cur->payload, cur->length, paramSetsSeen_)
+                                     : startsKeyAccessUnit(cur->payload, cur->length, paramSetsSeen_);
+            if (!isStart) continue;
         } else if (!prev->marker && prev->timestamp == cur->timestamp) {
             continue;
         }

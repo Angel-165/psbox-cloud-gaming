@@ -15,9 +15,35 @@ extern "C" {
 #include <libavutil/video_enc_params.h>
 }
 
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+#if defined(__has_include)
+#if __has_include(<vulkan/vulkan.h>)
+#define XC_HAS_FFMPEG_VULKAN_HEADER 1
+extern "C" {
+#include <libavutil/hwcontext_vulkan.h>
+}
+#endif
+#endif
+#endif
+
+#if defined(XC_HAS_VAAPI_SHIM) && defined(__linux__) && !defined(__ANDROID__)
+extern "C" {
+#include <libavutil/hwcontext_vaapi.h>
+int xc_vaapi_display_supports_hevc(void* vaDisplay);
+}
+#endif
+
+#if defined(_WIN32)
+#include <d3d11.h>
+extern "C" {
+#include <libavutil/hwcontext_d3d11va.h>
+}
+#endif
+
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -62,6 +88,114 @@ bool codecHasHwConfig(const AVCodec* codec, enum AVHWDeviceType devType, enum AV
             cfg->pix_fmt == pixFmt) {
             return true;
         }
+    }
+}
+
+struct HwAccelCandidate {
+    enum AVHWDeviceType devType;
+    enum AVPixelFormat pixFmt;
+};
+
+const HwAccelCandidate* hwAccelCandidates(size_t& outCount) {
+    static const HwAccelCandidate kHwConfigs[] = {
+#if defined(__linux__) && !defined(__ANDROID__)
+        // On Linux / Steam Deck, probe VA-API before Vulkan Video:
+        // 1. AMD (Mesa RadeonSI/Steam Deck) and Intel (iHD/i965) have mature,
+        //    low-latency decode via VA-API over /dev/dri/renderD*.
+        // 2. av_hwdevice_ctx_create(VULKAN) succeeds on any Vulkan-capable GPU
+        //    (even llvmpipe or GPUs lacking VK_KHR_video_decode_*) and only
+        //    fails later in get_format(), which would fall straight to CPU and
+        //    skip VA-API if Vulkan were probed first.
+        // 3. On NVIDIA proprietary drivers (no native VA-API), VA-API fails
+        //    cleanly here and falls through to Vulkan Video.
+        {AV_HWDEVICE_TYPE_VAAPI,  AV_PIX_FMT_VAAPI},
+        {AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN},
+        {AV_HWDEVICE_TYPE_CUDA,   AV_PIX_FMT_CUDA},
+        {AV_HWDEVICE_TYPE_VDPAU,  AV_PIX_FMT_VDPAU},
+#else
+        // Prefer native D3D11VA on Windows (works on virtually all GPUs even without
+        // Vulkan Video); on other platforms D3D11VA is not compiled in and it
+        // falls through immediately to Vulkan Video / VA-API / CUDA / VDPAU.
+        {AV_HWDEVICE_TYPE_D3D11VA, AV_PIX_FMT_D3D11},
+        {AV_HWDEVICE_TYPE_VULKAN,  AV_PIX_FMT_VULKAN},
+        {AV_HWDEVICE_TYPE_VAAPI,   AV_PIX_FMT_VAAPI},
+        {AV_HWDEVICE_TYPE_CUDA,    AV_PIX_FMT_CUDA},
+        {AV_HWDEVICE_TYPE_VDPAU,   AV_PIX_FMT_VDPAU},
+#endif
+    };
+    outCount = sizeof(kHwConfigs) / sizeof(kHwConfigs[0]);
+    return kHwConfigs;
+}
+
+bool vulkanDeviceSupportsHevc(AVBufferRef* hwCtx) {
+#if defined(XC_HAS_FFMPEG_VULKAN_HEADER)
+    if (!hwCtx || !hwCtx->data) return false;
+    const auto* devCtx = reinterpret_cast<const AVHWDeviceContext*>(hwCtx->data);
+    const auto* vkCtx = static_cast<const AVVulkanDeviceContext*>(devCtx->hwctx);
+    if (!vkCtx || !vkCtx->enabled_dev_extensions) return false;
+    for (int i = 0; i < vkCtx->nb_enabled_dev_extensions; ++i) {
+        const char* ext = vkCtx->enabled_dev_extensions[i];
+        if (ext && std::strcmp(ext, "VK_KHR_video_decode_h265") == 0) return true;
+    }
+    return false;
+#else
+    (void)hwCtx;
+    return false;
+#endif
+}
+
+bool vaapiDeviceSupportsHevc(AVBufferRef* hwCtx) {
+#if defined(XC_HAS_VAAPI_SHIM) && defined(__linux__) && !defined(__ANDROID__)
+    if (!hwCtx || !hwCtx->data) return false;
+    const auto* devCtx = reinterpret_cast<const AVHWDeviceContext*>(hwCtx->data);
+    const auto* vaCtx = static_cast<const AVVAAPIDeviceContext*>(devCtx->hwctx);
+    if (!vaCtx || !vaCtx->display) return false;
+    return xc_vaapi_display_supports_hevc(vaCtx->display) != 0;
+#else
+    (void)hwCtx;
+    return false;
+#endif
+}
+
+bool d3d11DeviceSupportsHevc(AVBufferRef* hwCtx) {
+#if defined(_WIN32)
+    if (!hwCtx || !hwCtx->data) return false;
+    const auto* devCtx = reinterpret_cast<const AVHWDeviceContext*>(hwCtx->data);
+    const auto* d3dCtx = static_cast<const AVD3D11VADeviceContext*>(devCtx->hwctx);
+    if (!d3dCtx || !d3dCtx->device) return false;
+    ID3D11VideoDevice* videoDevice = nullptr;
+    HRESULT hr = d3dCtx->device->QueryInterface(__uuidof(ID3D11VideoDevice),
+                                                reinterpret_cast<void**>(&videoDevice));
+    if (FAILED(hr) || !videoDevice) return false;
+    bool found = false;
+    UINT count = videoDevice->GetVideoDecoderProfileCount();
+    for (UINT i = 0; i < count; ++i) {
+        GUID guid{};
+        if (SUCCEEDED(videoDevice->GetVideoDecoderProfile(i, &guid)) &&
+            IsEqualGUID(guid, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN)) {
+            found = true;
+            break;
+        }
+    }
+    videoDevice->Release();
+    return found;
+#else
+    (void)hwCtx;
+    return false;
+#endif
+}
+
+bool hwDeviceSupportsCodec(enum AVHWDeviceType devType, AVBufferRef* hwCtx, VideoCodec codec) {
+    if (codec == VideoCodec::H264) return true;
+    switch (devType) {
+        case AV_HWDEVICE_TYPE_VAAPI:
+            return vaapiDeviceSupportsHevc(hwCtx);
+        case AV_HWDEVICE_TYPE_VULKAN:
+            return vulkanDeviceSupportsHevc(hwCtx);
+        case AV_HWDEVICE_TYPE_D3D11VA:
+            return d3d11DeviceSupportsHevc(hwCtx);
+        default:
+            return false;
     }
 }
 
@@ -585,8 +719,45 @@ VideoDecoder::~VideoDecoder() {
     }
 }
 
-bool VideoDecoder::init(int threads, bool preferHw) {
+bool VideoDecoder::supportsHardwareHevc() {
+    if (const char* env = std::getenv("XC_DISABLE_HEVC"); env && env[0] == '1') return false;
+    static std::once_flag once;
+    static bool supported = false;
+    std::call_once(once, [] {
+        installLogCallback();
+        const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+        if (!codec) return;
+        size_t hwCount = 0;
+        const HwAccelCandidate* hwConfigs = hwAccelCandidates(hwCount);
+        for (size_t i = 0; i < hwCount; ++i) {
+            const auto& cfg = hwConfigs[i];
+            if (cfg.devType != AV_HWDEVICE_TYPE_VAAPI && cfg.devType != AV_HWDEVICE_TYPE_VULKAN &&
+                cfg.devType != AV_HWDEVICE_TYPE_D3D11VA) {
+                continue;
+            }
+            if (!codecHasHwConfig(codec, cfg.devType, cfg.pixFmt)) continue;
+            AVBufferRef* hwCtx = nullptr;
+            int rc = av_hwdevice_ctx_create(&hwCtx, cfg.devType, nullptr, nullptr, 0);
+            if (rc >= 0 && hwCtx) {
+                const bool ok = hwDeviceSupportsCodec(cfg.devType, hwCtx, VideoCodec::Hevc);
+                av_buffer_unref(&hwCtx);
+                if (ok) {
+                    XC_LOGI("hevc probe: hardware H.265/HEVC decode available (%s)",
+                            av_hwdevice_get_type_name(cfg.devType));
+                    supported = true;
+                    return;
+                }
+            }
+        }
+        XC_LOGI("hevc probe: hardware H.265/HEVC decode unavailable; using H.264");
+    });
+    return supported;
+}
+
+bool VideoDecoder::init(int threads, bool preferHw, VideoCodec codec) {
     installLogCallback();
+    codec_ = codec;
+    const char* cname = videoCodecName(codec_);
     preferHw_ = preferHw;
     isHw_ = false;
     threads_ = std::max(1, threads);
@@ -598,63 +769,44 @@ bool VideoDecoder::init(int threads, bool preferHw) {
     qpSampleCounter_ = 0;
     h264Parser_.reset();
 
-    // 1. Hardware video decoder (PS5 libSceVideodec2 via HwDecoder)
-    if (preferHw_) {
+    // 1. Platform hardware video decoder (H.264-only backends: PS5/PS4/Android/Apple/webOS)
+    if (preferHw_ && codec_ == VideoCodec::H264) {
         if (hw_.init(1920, 1088)) {
             isHw_ = true;
-            XC_LOGI("h264 decoder: hardware decoder active");
+            XC_LOGI("%s decoder: hardware decoder active", cname);
         } else {
-            XC_LOGI("h264 decoder: hardware decoder not available");
+            XC_LOGI("%s decoder: hardware decoder not available", cname);
         }
     }
 
-    // 2. FFmpeg context (primary software decoder or fallback)
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    if (!codec) {
-        XC_LOGE("no H.264 decoder in this FFmpeg build");
+    // 2. FFmpeg context (primary software decoder or fallback / desktop HWAccel)
+    const AVCodecID codecId = (codec_ == VideoCodec::Hevc) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    const AVCodec* avCodec = avcodec_find_decoder(codecId);
+    if (!avCodec) {
+        XC_LOGE("no %s decoder in this FFmpeg build", cname);
         return isHw_;
     }
-    ctx_ = avcodec_alloc_context3(codec);
+    ctx_ = avcodec_alloc_context3(avCodec);
     frame_ = av_frame_alloc();
     packet_ = av_packet_alloc();
     if (!ctx_ || !frame_ || !packet_) return isHw_;
 
-    // 3. If hardware requested and PS5 hardware decoder is not available, try FFmpeg HWAccel
+    // 3. If hardware requested and platform hardware decoder is not available, try FFmpeg HWAccel
     if (preferHw_ && !isHw_) {
-        static const struct {
-            enum AVHWDeviceType devType;
-            enum AVPixelFormat pixFmt;
-        } kHwConfigs[] = {
-#if defined(__linux__) && !defined(__ANDROID__)
-            // On Linux / Steam Deck, probe VA-API before Vulkan Video:
-            // 1. AMD (Mesa RadeonSI/Steam Deck) and Intel (iHD/i965) have mature,
-            //    low-latency H.264 decode via VA-API over /dev/dri/renderD*.
-            // 2. av_hwdevice_ctx_create(VULKAN) succeeds on any Vulkan-capable GPU
-            //    (even llvmpipe or GPUs lacking VK_KHR_video_decode_h264) and only
-            //    fails later in get_format(), which would fall straight to CPU and
-            //    skip VA-API if Vulkan were probed first.
-            // 3. On NVIDIA proprietary drivers (no native VA-API), VA-API fails
-            //    cleanly here and falls through to Vulkan Video.
-            {AV_HWDEVICE_TYPE_VAAPI,  AV_PIX_FMT_VAAPI},
-            {AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN},
-            {AV_HWDEVICE_TYPE_CUDA,   AV_PIX_FMT_CUDA},
-            {AV_HWDEVICE_TYPE_VDPAU,  AV_PIX_FMT_VDPAU},
-#else
-            // Prefer native D3D11VA on Windows (works on virtually all GPUs even without
-            // Vulkan Video); on other platforms D3D11VA is not compiled in and it
-            // falls through immediately to Vulkan Video / VA-API / CUDA / VDPAU.
-            {AV_HWDEVICE_TYPE_D3D11VA, AV_PIX_FMT_D3D11},
-            {AV_HWDEVICE_TYPE_VULKAN,  AV_PIX_FMT_VULKAN},
-            {AV_HWDEVICE_TYPE_VAAPI,   AV_PIX_FMT_VAAPI},
-            {AV_HWDEVICE_TYPE_CUDA,    AV_PIX_FMT_CUDA},
-            {AV_HWDEVICE_TYPE_VDPAU,   AV_PIX_FMT_VDPAU},
-#endif
-        };
-        for (const auto& cfg : kHwConfigs) {
-            if (!codecHasHwConfig(codec, cfg.devType, cfg.pixFmt)) continue;
+        size_t hwCount = 0;
+        const HwAccelCandidate* hwConfigs = hwAccelCandidates(hwCount);
+        for (size_t i = 0; i < hwCount; ++i) {
+            const auto& cfg = hwConfigs[i];
+            if (!codecHasHwConfig(avCodec, cfg.devType, cfg.pixFmt)) continue;
             AVBufferRef* hwCtx = nullptr;
             int rc = av_hwdevice_ctx_create(&hwCtx, cfg.devType, nullptr, nullptr, 0);
             if (rc >= 0 && hwCtx) {
+                if (!hwDeviceSupportsCodec(cfg.devType, hwCtx, codec_)) {
+                    XC_LOGD("%s decoder: FFmpeg hwaccel (%s) lacks codec support",
+                            cname, av_hwdevice_get_type_name(cfg.devType));
+                    av_buffer_unref(&hwCtx);
+                    continue;
+                }
                 hwDeviceCtx_ = hwCtx;
                 hwPixFmt_ = cfg.pixFmt;
                 swFrame_ = av_frame_alloc();
@@ -662,12 +814,12 @@ bool VideoDecoder::init(int threads, bool preferHw) {
                 ctx_->opaque = this;
                 ctx_->get_format = getHwFormat;
                 isHw_ = true;
-                XC_LOGI("h264 decoder: FFmpeg hardware acceleration (%s) active",
-                        av_hwdevice_get_type_name(cfg.devType));
+                XC_LOGI("%s decoder: FFmpeg hardware acceleration (%s) active",
+                        cname, av_hwdevice_get_type_name(cfg.devType));
                 break;
             }
-            XC_LOGD("h264 decoder: FFmpeg hwaccel (%s) unavailable: %s",
-                    av_hwdevice_get_type_name(cfg.devType), averr(rc).c_str());
+            XC_LOGD("%s decoder: FFmpeg hwaccel (%s) unavailable: %s",
+                    cname, av_hwdevice_get_type_name(cfg.devType), averr(rc).c_str());
         }
     }
 
@@ -679,12 +831,12 @@ bool VideoDecoder::init(int threads, bool preferHw) {
         ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx_->thread_type = FF_THREAD_SLICE;
     }
-    XC_LOGI("h264 decoder: cpu flags 0x%x, %d thread(s), mode: %s",
-            av_get_cpu_flags(), ctx_->thread_count, isHw_ ? "Hardware" : "Software");
+    XC_LOGI("%s decoder: cpu flags 0x%x, %d thread(s), mode: %s",
+            cname, av_get_cpu_flags(), ctx_->thread_count, isHw_ ? "Hardware" : "Software");
     ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
-    int rc = avcodec_open2(ctx_, codec, nullptr);
+    int rc = avcodec_open2(ctx_, avCodec, nullptr);
     if (rc < 0 && isHw_ && !hw_.ready()) {
-        XC_LOGW("h264 decoder: avcodec_open2 with hwaccel failed (%s), retrying software", averr(rc).c_str());
+        XC_LOGW("%s decoder: avcodec_open2 with hwaccel failed (%s), retrying software", cname, averr(rc).c_str());
         isHw_ = false;
         hwPixFmt_ = -1;
         if (swFrame_) { av_frame_free(&swFrame_); swFrame_ = nullptr; }
@@ -694,17 +846,17 @@ bool VideoDecoder::init(int threads, bool preferHw) {
             hwDeviceCtx_ = nullptr;
         }
         avcodec_free_context(&ctx_);
-        ctx_ = avcodec_alloc_context3(codec);
+        ctx_ = avcodec_alloc_context3(avCodec);
         if (!ctx_) return false;
         ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
         ctx_->thread_count = std::max(1, threads);
         ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx_->thread_type = FF_THREAD_SLICE;
         ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
-        rc = avcodec_open2(ctx_, codec, nullptr);
+        rc = avcodec_open2(ctx_, avCodec, nullptr);
     }
     if (rc < 0) {
-        XC_LOGE("avcodec_open2(h264): %s", averr(rc).c_str());
+        XC_LOGE("avcodec_open2(%s): %s", cname, averr(rc).c_str());
         if (!hw_.ready()) return false;
     }
     return true;
@@ -712,8 +864,9 @@ bool VideoDecoder::init(int threads, bool preferHw) {
 
 bool VideoDecoder::fallbackFfmpegHwToSoftware() {
     if (hw_.ready()) return false;
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    if (!codec) return false;
+    const AVCodecID codecId = (codec_ == VideoCodec::Hevc) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    const AVCodec* avCodec = avcodec_find_decoder(codecId);
+    if (!avCodec) return false;
     isHw_ = false;
     hwPixFmt_ = -1;
     if (swFrame_) {
@@ -726,7 +879,7 @@ bool VideoDecoder::fallbackFfmpegHwToSoftware() {
         hwDeviceCtx_ = nullptr;
     }
     avcodec_free_context(&ctx_);
-    ctx_ = avcodec_alloc_context3(codec);
+    ctx_ = avcodec_alloc_context3(avCodec);
     if (!ctx_) return false;
     ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
     ctx_->thread_count = std::max(1, threads_);
@@ -737,9 +890,9 @@ bool VideoDecoder::fallbackFfmpegHwToSoftware() {
         ctx_->thread_type = FF_THREAD_SLICE;
     }
     ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
-    const int rc = avcodec_open2(ctx_, codec, nullptr);
+    const int rc = avcodec_open2(ctx_, avCodec, nullptr);
     if (rc < 0) {
-        XC_LOGE("h264 decoder: software fallback avcodec_open2 failed (%s)", averr(rc).c_str());
+        XC_LOGE("%s decoder: software fallback avcodec_open2 failed (%s)", videoCodecName(codec_), averr(rc).c_str());
         avcodec_free_context(&ctx_);
         return false;
     }
@@ -895,7 +1048,8 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
     }
     if (rc < 0 && rc != AVERROR(EAGAIN)) {
         needsKeyframe_ = true;
-        if (failuresLogged_++ == 0) XC_LOGD("h264 send failed: %s (%zu bytes)", averr(rc).c_str(), len);
+        if (failuresLogged_++ == 0)
+            XC_LOGD("%s send failed: %s (%zu bytes)", videoCodecName(codec_), averr(rc).c_str(), len);
         return false;
     }
     int sent = rc;
@@ -906,9 +1060,12 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
     }
     if (rc < 0) {
         needsKeyframe_ = true;
-        if (failuresLogged_++ == 0)
-            XC_LOGD("h264 no picture: send=%d receive=%s (%zu bytes, first NAL type %d)", sent, averr(rc).c_str(),
-                    len, len > 4 ? data[4] & 0x1f : -1);
+        if (failuresLogged_++ == 0) {
+            int firstNal = -1;
+            if (len > 4) firstNal = (codec_ == VideoCodec::Hevc) ? ((data[4] >> 1) & 0x3f) : (data[4] & 0x1f);
+            XC_LOGD("%s no picture: send=%d receive=%s (%zu bytes, first NAL type %d)", videoCodecName(codec_),
+                    sent, averr(rc).c_str(), len, firstNal);
+        }
         return false;
     }
     if (sent == AVERROR(EAGAIN)) {
@@ -954,7 +1111,7 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
     }
     if (encQp > 0.0) {
         lastQp_ = encQp;
-    } else {
+    } else if (codec_ == VideoCodec::H264) {
         double parsedQp = h264Parser_.parseAccessUnitQp(data, len);
         if (parsedQp >= 0) {
             lastQp_ = parsedQp;
@@ -993,7 +1150,7 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
 
     if (!profileLogged_) {
         profileLogged_ = true;
-        XC_LOGI("h264 stream: profile %d, level %d (%s)", ctx_->profile, ctx_->level,
+        XC_LOGI("%s stream: profile %d, level %d (%s)", videoCodecName(codec_), ctx_->profile, ctx_->level,
                 out.format == Picture::Format::Nv12 ? "NV12" : "YUV420P");
     }
     out.tag = targetFrame->pts == AV_NOPTS_VALUE ? 0 : static_cast<uint32_t>(targetFrame->pts);

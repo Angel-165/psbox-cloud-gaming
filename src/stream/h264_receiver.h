@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <atomic>
 
+#include "media/video_codec.h"
 #include "stream/video_repair.h"
 #include "stream/video_stats.h"
 
@@ -31,7 +32,9 @@ namespace xc::stream {
 class H264Receiver final : public rtc::MediaHandler {
 public:
     // `onKeyframeNeeded` runs on libdatachannel's thread.
-    H264Receiver(std::function<void()> onKeyframeNeeded, VideoReceiveStats& stats, uint64_t waitMs = 90);
+    H264Receiver(std::function<void()> onKeyframeNeeded, VideoReceiveStats& stats, uint64_t waitMs = 90,
+                 media::VideoCodec codec = media::VideoCodec::H264);
+    media::VideoCodec codec() const { return codec_; }
 
     void incoming(rtc::message_vector& messages, const rtc::message_callback& send) override;
 
@@ -106,6 +109,7 @@ private:
     std::array<uint32_t, kNackHistBins> nackReturnHist_{};
     uint32_t nackReturnSamples_ = 0;
     uint64_t waitMs_ = 300;
+    media::VideoCodec codec_ = media::VideoCodec::H264;
     std::atomic<int> rttMs_{-1};
     std::unique_ptr<PacketSlot[]> ring_;
     size_t packetCount_ = 0;

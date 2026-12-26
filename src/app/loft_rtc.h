@@ -12,6 +12,7 @@ namespace xc::app {
 void tickLoftRtc();
 bool drawLoftRtcGuest(const ui::Fonts& fonts);
 bool isLoftRtcGuestWatching();
+bool isLoftRtcHostActive();
 bool requestLoftRtcGuestBack();
 void noteLoftHostInput(const input::ControllerState& pad);
 bool loftRemoteP2Active();
@@ -20,6 +21,7 @@ input::ControllerState loftRemoteP2State();
 inline void shareLoftVideo(const uint8_t*, std::size_t, uint32_t) {}
 inline void shareLoftAudio(const uint8_t*, std::size_t, uint32_t) {}
 inline void endLoftHostStream() {}
+inline bool isLoftRtcHostActive() { return false; }
 #else
 void shareLoftVideo(const uint8_t* data, std::size_t size, uint32_t timestamp);
 void shareLoftAudio(const uint8_t* data, std::size_t size, uint32_t timestamp);

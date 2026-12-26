@@ -2901,6 +2901,150 @@ static void testXCloud4StreamQualityAndRepair() {
     }
 }
 
+static void testHevcReceiverAndGfnBitstreamFormat() {
+    using namespace xc::stream;
+    using xc::media::VideoCodec;
+
+    // 1. GFN nvstSdp bitStreamFormat helper
+    {
+        const std::string h264Sdp =
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n"
+            "a=rtpmap:96 H264/90000\r\na=rtpmap:97 rtx/90000\r\n";
+        const std::string h265Sdp =
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 102 103\r\n"
+            "a=rtpmap:102 H265/90000\r\na=rtpmap:103 rtx/90000\r\n";
+        const std::string hevcLowerSdp =
+            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=rtpmap:104 hevc/90000\r\n";
+        const std::string audioOnlySdp =
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 H265/90000\r\n";
+        CHECK(xc::gfn::gfnBitstreamFormatForSdp(h264Sdp) == 0);
+        CHECK(xc::gfn::gfnBitstreamFormatForSdp(h265Sdp) == 1);
+        CHECK(xc::gfn::gfnBitstreamFormatForSdp(hevcLowerSdp) == 1);
+        CHECK(xc::gfn::gfnBitstreamFormatForSdp(audioOnlySdp) == 0);
+        CHECK(xc::gfn::gfnBitstreamFormatForSdp("") == 0);
+    }
+
+    auto makeRtp = [](uint16_t seq, uint32_t ts, bool marker, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> b = {0x80, static_cast<uint8_t>((marker ? 0x80 : 0) | 102),
+                                  static_cast<uint8_t>(seq >> 8), static_cast<uint8_t>(seq),
+                                  static_cast<uint8_t>(ts >> 24), static_cast<uint8_t>(ts >> 16),
+                                  static_cast<uint8_t>(ts >> 8), static_cast<uint8_t>(ts), 0, 0, 0, 42};
+        b.insert(b.end(), payload.begin(), payload.end());
+        return rtc::make_message(reinterpret_cast<const std::byte*>(b.data()),
+                                 reinterpret_cast<const std::byte*>(b.data()) + b.size());
+    };
+    auto hevcHdr = [](uint8_t nalType) -> std::vector<uint8_t> {
+        return {static_cast<uint8_t>((nalType & 0x3F) << 1), 0x01};
+    };
+    auto countStartCodes = [](const rtc::message_ptr& m) {
+        size_t cnt = 0;
+        const auto* d = reinterpret_cast<const uint8_t*>(m->data());
+        for (size_t i = 0; i + 4 <= m->size(); ++i) {
+            if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1) ++cnt;
+        }
+        return cnt;
+    };
+
+    // 2. Single NAL VPS(32), SPS(33), PPS(34), IDR_W_RADL(19)
+    {
+        VideoReceiveStats stats;
+        int kf = 0;
+        H264Receiver rx([&] { ++kf; }, stats, 60, VideoCodec::Hevc);
+        CHECK(rx.codec() == VideoCodec::Hevc);
+        auto vps = hevcHdr(32); vps.push_back(0xAA);
+        auto sps = hevcHdr(33); sps.push_back(0xBB);
+        auto pps = hevcHdr(34); pps.push_back(0xCC);
+        auto idr = hevcHdr(19); idr.push_back(0x80); idr.push_back(0xDD);
+        rtc::message_vector mv{makeRtp(0, 1000, false, vps), makeRtp(1, 1000, false, sps),
+                              makeRtp(2, 1000, false, pps), makeRtp(3, 1000, true, idr)};
+        rx.incoming(mv, [](rtc::message_ptr) { return true; });
+        CHECK(mv.size() == 1);
+        CHECK(stats.framesOut == 1);
+        if (!mv.empty()) CHECK(countStartCodes(mv[0]) == 4);
+    }
+
+    // 3. AP (type 48, RFC 7798 §4.4.2) packing VPS + SPS + PPS
+    {
+        VideoReceiveStats stats;
+        H264Receiver rx([] {}, stats, 60, VideoCodec::Hevc);
+        std::vector<uint8_t> ap = hevcHdr(48);
+        auto appendNal = [&](uint8_t nalType, uint8_t b) {
+            auto n = hevcHdr(nalType);
+            n.push_back(b);
+            ap.push_back(0);
+            ap.push_back(static_cast<uint8_t>(n.size()));
+            ap.insert(ap.end(), n.begin(), n.end());
+        };
+        appendNal(32, 0x11);
+        appendNal(33, 0x22);
+        appendNal(34, 0x33);
+        rtc::message_vector mv{makeRtp(10, 2000, true, ap)};
+        rx.incoming(mv, [](rtc::message_ptr) { return true; });
+        CHECK(mv.size() == 1);
+        if (!mv.empty()) CHECK(countStartCodes(mv[0]) == 3);
+    }
+
+    // 4. FU (type 49, RFC 7798 §4.4.3) 3-packet fragmented IDR_W_RADL (19)
+    {
+        VideoReceiveStats stats;
+        H264Receiver rx([] {}, stats, 60, VideoCodec::Hevc);
+        // Prime parameter-set state with a preceding VPS frame (seq 19) so FU IDR starts cleanly.
+        auto vps = hevcHdr(32); vps.push_back(0x01);
+        rtc::message_vector prime{makeRtp(19, 2500, true, vps)};
+        rx.incoming(prime, [](rtc::message_ptr) { return true; });
+        CHECK(prime.size() == 1);
+
+        std::vector<uint8_t> fu1 = hevcHdr(49);
+        fu1[0] = static_cast<uint8_t>((49 << 1) | 0x01);  // preserve layerId MSB bit
+        fu1[1] = 0x05;                                    // layerId/tid
+        fu1.push_back(static_cast<uint8_t>(0x80 | 19));   // S=1, fuType=19
+        fu1.push_back(0xDE);
+        fu1.push_back(0xAD);
+
+        std::vector<uint8_t> fu2 = {fu1[0], fu1[1], 19, 0xBE, 0xEF};
+        std::vector<uint8_t> fu3 = {fu1[0], fu1[1], static_cast<uint8_t>(0x40 | 19), 0xCA, 0xFE};
+
+        rtc::message_vector mv{makeRtp(20, 3000, false, fu1), makeRtp(21, 3000, false, fu2),
+                              makeRtp(22, 3000, true, fu3)};
+        rx.incoming(mv, [](rtc::message_ptr) { return true; });
+        CHECK(mv.size() == 1);
+        const std::vector<uint8_t> expected = {0x00, 0x00, 0x00, 0x01,
+                                               static_cast<uint8_t>((fu1[0] & 0x81) | (19 << 1)), 0x05,
+                                               0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+        if (mv.size() == 1) {
+            const auto* out = reinterpret_cast<const uint8_t*>(mv[0]->data());
+            CHECK(mv[0]->size() == expected.size());
+            if (mv[0]->size() == expected.size()) {
+                CHECK(std::memcmp(out, expected.data(), expected.size()) == 0);
+            }
+        }
+    }
+
+    // 5. Loss + resync on HEVC keyframe after missing predecessor
+    {
+        VideoReceiveStats stats;
+        int kf = 0;
+        H264Receiver rx([&] { ++kf; }, stats, 60, VideoCodec::Hevc);
+        auto vps = hevcHdr(32); vps.push_back(0x01);
+        auto idr = hevcHdr(19); idr.push_back(0x80); idr.push_back(0x02);
+        auto pSlice = hevcHdr(1); pSlice.push_back(0x80); pSlice.push_back(0x03);
+        rtc::message_vector mv{makeRtp(0, 0, false, vps), makeRtp(1, 0, true, idr), makeRtp(2, 1500, false, pSlice)};
+        rx.incoming(mv, [](rtc::message_ptr) { return true; });
+        CHECK(mv.size() == 1);
+        // Drop seq 3; next packets are a complete IDR (first_slice_segment_in_pic_flag=1) + trailing P slice
+        rtc::message_vector mv2{makeRtp(4, 3000, true, idr), makeRtp(5, 4500, true, pSlice)};
+        rx.incoming(mv2, [](rtc::message_ptr) { return true; });
+        CHECK(mv2.empty());
+        xc::platform::sleepMs(100);
+        rtc::message_vector mv3;
+        rx.incoming(mv3, [](rtc::message_ptr) { return true; });
+        CHECK(mv3.size() == 2);
+        CHECK(kf >= 1);
+    }
+}
+
 void runStreamTests() {
     testInputPacket();
     testTeredo();
@@ -2919,4 +3063,5 @@ void runStreamTests() {
     testGfnSessionClient();
     testServerOfferWebRtcAndIStreamSignaling();
     testXCloud4StreamQualityAndRepair();
+    testHevcReceiverAndGfnBitstreamFormat();
 }

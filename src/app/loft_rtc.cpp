@@ -1817,6 +1817,11 @@ bool drawLoftRtcGuest(const ui::Fonts& fonts) { return room().drawGuest(fonts); 
 
 bool isLoftRtcGuestWatching() { return guestTvOpen.load(); }
 
+bool isLoftRtcHostActive() {
+    const auto viewers = std::atomic_load(&mediaViewers);
+    return viewers && !viewers->empty();
+}
+
 bool requestLoftRtcGuestBack() {
     if (!guestTvOpen.load()) return false;
     guestBackRequested.store(true);

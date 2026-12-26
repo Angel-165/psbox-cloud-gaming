@@ -88,6 +88,20 @@ XC_VK_GLOBAL(XC_VK_DECLARE)
 XC_VK_INSTANCE(XC_VK_DECLARE)
 XC_VK_DEVICE(XC_VK_DECLARE)
 
+// Collision-proof local definitions for VK_KHR_present_mode_fifo_latest_ready /
+// VK_EXT_present_mode_fifo_latest_ready so PS5 RADV, Android NDK, and older
+// Vulkan headers compile cleanly without macro/typedef collisions.
+constexpr VkPresentModeKHR kPresentModeFifoLatestReady = static_cast<VkPresentModeKHR>(1000361000);
+constexpr VkStructureType kStructureTypePresentModeFifoLatestReadyFeatures =
+    static_cast<VkStructureType>(1000361000);
+constexpr const char* kExtFifoLatestReadyKhr = "VK_KHR_present_mode_fifo_latest_ready";
+constexpr const char* kExtFifoLatestReadyExt = "VK_EXT_present_mode_fifo_latest_ready";
+struct PresentModeFifoLatestReadyFeatures {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 presentModeFifoLatestReady;
+};
+
 constexpr uint32_t kUiW = 1920, kUiH = 1080;  // the menus' canvas, and the overlay's
 
 struct Image {
@@ -139,6 +153,7 @@ struct State {
     VkFence fence = VK_NULL_HANDLE;
     bool fencePending = false;
     bool presentId = false, presentWait = false;
+    bool fifoLatestReady = false;
     uint64_t presented = 0;  // the last present id
 
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
@@ -411,6 +426,7 @@ bool createDevice() {
     for (uint32_t i = 0; i < n; ++i)
         XC_LOGI("gpu: queue family %u: flags 0x%x, %u queue(s)%s", i, families[i].queueFlags, families[i].queueCount,
                 (families[i].queueFlags & kQueueVideoDecode) ? " (video decode)" : "");
+    const char* fifoLatestReadyExtName = nullptr;
     {
         uint32_t count = 0;
         std::string video;
@@ -425,10 +441,16 @@ bool createDevice() {
             const char* name = ext[i].extensionName;
             if (std::strcmp(name, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0) g.presentWait = true;
             if (std::strcmp(name, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) g.presentId = true;
+            if (std::strcmp(name, kExtFifoLatestReadyKhr) == 0) {
+                fifoLatestReadyExtName = kExtFifoLatestReadyKhr;
+            } else if (!fifoLatestReadyExtName && std::strcmp(name, kExtFifoLatestReadyExt) == 0) {
+                fifoLatestReadyExtName = kExtFifoLatestReadyExt;
+            }
             if (std::strstr(name, "video") || std::strstr(name, "present") || std::strstr(name, "swapchain") ||
                 std::strstr(name, "display"))
                 video += std::string(" ") + name;
         }
+        g.fifoLatestReady = (fifoLatestReadyExtName != nullptr);
         XC_LOGI("gpu: %u device extensions; video/present/swapchain/display:%s", count,
                 video.empty() ? " none" : video.c_str());
     }
@@ -450,23 +472,44 @@ bool createDevice() {
     VkPhysicalDevicePresentWaitFeaturesKHR presentWaitFeature{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     presentWaitFeature.presentWait = VK_TRUE;
-    presentWaitFeature.pNext = &presentIdFeature;
-    if (g.presentWait) v13.pNext = &presentWaitFeature;
-    const char* const ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PRESENT_ID_EXTENSION_NAME,
-                               VK_KHR_PRESENT_WAIT_EXTENSION_NAME};
-    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    info.pNext = &v13;
-    info.queueCreateInfoCount = 1;
-    info.pQueueCreateInfos = &queue;
-    info.enabledExtensionCount = g.presentWait ? 3 : 1;
-    info.ppEnabledExtensionNames = ext;
-    info.pEnabledFeatures = &features;
-    r = vkCreateDevice(g.physical, &info, nullptr, &g.device);
+    PresentModeFifoLatestReadyFeatures fifoLatestReadyFeature{
+        kStructureTypePresentModeFifoLatestReadyFeatures, nullptr, VK_TRUE};
+    const char* fifoExtSelected = fifoLatestReadyExtName;
+    auto tryCreateDevice = [&](bool withPresentWait, bool withFifoLatestReady) -> VkResult {
+        const char* devExt[4]{};
+        uint32_t extCount = 0;
+        devExt[extCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        void* pNext = nullptr;
+        if (withFifoLatestReady && fifoExtSelected) {
+            devExt[extCount++] = fifoExtSelected;
+            fifoLatestReadyFeature.pNext = pNext;
+            pNext = &fifoLatestReadyFeature;
+        }
+        if (withPresentWait) {
+            devExt[extCount++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+            devExt[extCount++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+            presentIdFeature.pNext = pNext;
+            presentWaitFeature.pNext = &presentIdFeature;
+            pNext = &presentWaitFeature;
+        }
+        v13.pNext = pNext;
+        VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        info.pNext = &v13;
+        info.queueCreateInfoCount = 1;
+        info.pQueueCreateInfos = &queue;
+        info.enabledExtensionCount = extCount;
+        info.ppEnabledExtensionNames = devExt;
+        info.pEnabledFeatures = &features;
+        return vkCreateDevice(g.physical, &info, nullptr, &g.device);
+    };
+    r = tryCreateDevice(g.presentWait, g.fifoLatestReady);
+    if (r != VK_SUCCESS && g.fifoLatestReady) {
+        g.fifoLatestReady = false;
+        r = tryCreateDevice(g.presentWait, false);
+    }
     if (r != VK_SUCCESS && g.presentWait) {
         g.presentWait = false;
-        v13.pNext = nullptr;
-        info.enabledExtensionCount = 1;
-        r = vkCreateDevice(g.physical, &info, nullptr, &g.device);
+        r = tryCreateDevice(false, false);
     }
     if (r != VK_SUCCESS) return fail("vkCreateDevice", r);
 #define XC_VK_LOAD_DEVICE(name) vk##name = reinterpret_cast<PFN_vk##name>(vkGetDeviceProcAddr(g.device, "vk" #name));
@@ -499,12 +542,13 @@ bool buildSwapchain(bool first) {
     }
     updateBox();
     if (first) {
-        VkPresentModeKHR modes[8];
-        uint32_t count = 8;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical, g.surface, &count, modes);
+        VkPresentModeKHR modes[16]{};
+        uint32_t count = 16;
         std::string list;
-        for (uint32_t i = 0; i < count; ++i) list += " " + std::to_string(static_cast<int>(modes[i]));
-        XC_LOGI("gpu: present modes:%s (0 immediate, 1 mailbox, 2 fifo, 3 fifo relaxed); %u..%u images",
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical, g.surface, &count, modes) >= VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; ++i) list += " " + std::to_string(static_cast<int>(modes[i]));
+        }
+        XC_LOGI("gpu: present modes:%s (0 immediate, 1 mailbox, 2 fifo, 3 fifo relaxed, 1000361000 fifo latest ready); %u..%u images",
                 list.c_str(), caps.minImageCount, caps.maxImageCount);
     }
     const VkImageUsageFlags usage =
@@ -568,16 +612,31 @@ bool buildSwapchain(bool first) {
     info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     const bool mailboxWanted = g_mailbox;
     if (mailboxWanted) {
-        VkPresentModeKHR modes[8];
-        uint32_t count = 8;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical, g.surface, &count, modes);
-        for (uint32_t i = 0; i < count; ++i)
-            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        VkPresentModeKHR modes[16]{};
+        uint32_t count = 16;
+        bool hasMailbox = false;
+        bool hasFifoLatestReady = false;
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical, g.surface, &count, modes) >= VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) hasMailbox = true;
+                if (modes[i] == kPresentModeFifoLatestReady) hasFifoLatestReady = true;
+            }
+        }
+        if (hasMailbox) {
+            info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        } else if (g.fifoLatestReady && hasFifoLatestReady) {
+            info.presentMode = kPresentModeFifoLatestReady;
+        }
     }
-    if (first || mailboxWanted != g_mailboxBuilt)
-        XC_LOGI("gpu: present mode %s", info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo");
+    if (first || mailboxWanted != g_mailboxBuilt) {
+        const char* modeName = info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR
+                                   ? "mailbox"
+                                   : (info.presentMode == kPresentModeFifoLatestReady ? "fifo_latest_ready" : "fifo");
+        XC_LOGI("gpu: present mode %s", modeName);
+    }
     g_mailboxBuilt = mailboxWanted;
-    g.mailboxActive = (info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
+    g.mailboxActive = (info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
+                       info.presentMode == kPresentModeFifoLatestReady);
     info.clipped = VK_TRUE;
     VkResult r = vkCreateSwapchainKHR(g.device, &info, nullptr, &g.swapchain);
     if (r != VK_SUCCESS) {

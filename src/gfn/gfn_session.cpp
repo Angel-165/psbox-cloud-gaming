@@ -15,6 +15,33 @@
 
 namespace xc::gfn {
 
+int gfnBitstreamFormatForSdp(const std::string& answerSdp) {
+    bool inVideo = false;
+    size_t pos = 0;
+    while (pos < answerSdp.size()) {
+        size_t end = answerSdp.find('\n', pos);
+        if (end == std::string::npos) end = answerSdp.size();
+        size_t len = end - pos;
+        if (len > 0 && answerSdp[pos + len - 1] == '\r') --len;
+        const std::string_view line(answerSdp.data() + pos, len);
+        pos = (end < answerSdp.size()) ? end + 1 : answerSdp.size();
+
+        if (line.rfind("m=", 0) == 0) {
+            inVideo = (line.rfind("m=video", 0) == 0);
+            continue;
+        }
+        if (inVideo && line.rfind("a=rtpmap:", 0) == 0) {
+            std::string upper;
+            upper.reserve(line.size());
+            for (char ch : line) upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+            if (upper.find(" H265/") != std::string::npos || upper.find(" HEVC/") != std::string::npos) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 namespace {
 
 std::string upperAscii(std::string s) {
@@ -1214,7 +1241,10 @@ bool GfnSessionClient::sendSdpAnswer(const std::string& answer, std::string& err
     line("a=video.dynamicRangeMode:0");
     line("a=video.bitDepth:8");
     line("a=video.chromaFormat:1");
-    line("a=video.bitStreamFormat:0");
+    const int bitStreamFormat = gfnBitstreamFormatForSdp(answer);
+    line("a=video.bitStreamFormat:" + std::to_string(bitStreamFormat));
+    XC_LOGI("GFN signaling answer: bitStreamFormat=%d (%s)", bitStreamFormat,
+            bitStreamFormat == 1 ? "H.265/HEVC" : "H.264");
     line("a=video.scalingFeature1:0");
     line("a=video.prefilterParams.prefilterMode:0");
     line("a=video.prefilterParams.prefilterModel:0");

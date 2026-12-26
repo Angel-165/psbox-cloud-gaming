@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstddef>
+#include "media/video_codec.h"
 #include "stream/input_packet.h"
 #include "stream/stream_transport.h"
 #include "stream/video_stats.h"
@@ -42,6 +43,8 @@ inline SessionEndCause streamingTimeEndCause(const std::string& code) {
 struct StreamCallbacks {
     // `firstPacketUs`: when the frame's first packet came (platform::nowUs()), 0 if unknown.
     std::function<void(const uint8_t* data, size_t len, uint32_t rtpTimestamp, uint64_t firstPacketUs)> video;
+    // Fired before the first video frame when a track codec is negotiated.
+    std::function<void(media::VideoCodec codec)> videoCodec;
     std::function<void(const uint8_t* data, size_t len, uint32_t rtpTimestamp)> audio;
     std::function<void(const Vibration&)> vibration;
     // The server will end the session for inactivity in `seconds` unless
@@ -88,6 +91,8 @@ struct StreamOptions {
     uint32_t sdpVideoBitrateKbps = 0;
     // Signaling keepalive interval in ms (0 = provider default: 5000 ms for GFN, 30000 ms for Xbox).
     int keepaliveIntervalMs = 0;
+    // Allow negotiating H.265/HEVC on server-offer streams (e.g. GFN) when HW HEVC decode is available.
+    bool allowHevc = false;
 };
 
 // "a=candidate:..." with a Teredo (2001::/32) address -> the IPv4 address and

@@ -42,6 +42,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND EXISTS "${XC_FFMPEG_DI
         add_library(xc_vaapi_loader STATIC "${CMAKE_SOURCE_DIR}/src/media/vaapi_dlopen.c")
         set_target_properties(xc_vaapi_loader PROPERTIES C_VISIBILITY_PRESET hidden)
         target_include_directories(xc_vaapi_loader PRIVATE ${XC_LIBVA_INCLUDE_DIRS})
+        target_include_directories(xc_vaapi_loader INTERFACE ${XC_LIBVA_INCLUDE_DIRS})
+        target_compile_definitions(xc_vaapi_loader INTERFACE XC_HAS_VAAPI_SHIM=1)
         target_link_libraries(xc_vaapi_loader PRIVATE ${CMAKE_DL_LIBS})
         target_link_libraries(xc_ffmpeg INTERFACE xc_vaapi_loader)
         message(STATUS "FFmpeg VA-API enabled (runtime dlopen shim for libva.so.2 / libva-drm.so.2)")
@@ -49,6 +51,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND EXISTS "${XC_FFMPEG_DI
 endif()
 if(NOT XCLOUD_PS5 AND NOT XC_TARGET_PS4 AND NOT WIN32)
     target_link_libraries(xc_ffmpeg INTERFACE m)
+endif()
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT XC_TARGET_WEBOS) OR WIN32)
+    find_path(XC_VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h
+        HINTS
+            "${XC_FFMPEG_DIR}/include"
+            "$ENV{XDG_CACHE_HOME}/xcloud-ps5/vulkan-headers-1.4.309/include"
+            "$ENV{HOME}/.cache/xcloud-ps5/vulkan-headers-1.4.309/include"
+    )
+    if(XC_VULKAN_INCLUDE_DIR)
+        target_include_directories(xc_ffmpeg INTERFACE "${XC_VULKAN_INCLUDE_DIR}")
+    endif()
 endif()
 if(WIN32)
     target_link_libraries(xc_ffmpeg INTERFACE bcrypt d3d11 dxgi)
