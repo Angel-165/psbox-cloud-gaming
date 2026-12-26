@@ -823,7 +823,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                         ev.action = Action::OpenUrl;
                         ev.url = "https://play.geforcenow.com/mall/#/layout/settings";
                     } else {
-                        showToast(tr(Str::GfnStoreLinkAccount));
+                        showToastLocked(tr(Str::GfnStoreLinkAccount));
                     }
                     dirty_ = true;
                     return ev;
@@ -866,6 +866,15 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     gfnStoresModalOpen_ = true;
                     gfnStoresModalFocus_ = 0;
                     dirty_ = true;
+                    return ev;
+                }
+                const bool isCycleable = (rowId == 10 || rowId == 11 || rowId == 12 || rowId == 5 || rowId == 3);
+                if (isCycleable) {
+                    accountCenterEditing_ = true;
+                    NavInput sim;
+                    sim.right = true;
+                    handleAccountCenter(sim, ev);
+                    accountCenterEditing_ = false;
                     return ev;
                 }
                 NavInput sim;
@@ -920,7 +929,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     ev.url += (ev.url.find('?') == std::string::npos ? "?otc=" : "&otc=") + code_;
                 }
             }
-            showToast(tr(Str::BrowserOpenedHint));
+            showToastLocked(tr(Str::BrowserOpenedHint));
             return ev;
         }
         if (!code_.empty() && signInCodeRect_.w > 0 && signInCodeRect_.h > 0 &&
@@ -2793,7 +2802,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
                 ev.action = Action::OpenUrl;
                 ev.url = "https://play.geforcenow.com/mall/#/layout/settings";
             } else {
-                showToast("play.geforcenow.com");
+                showToastLocked("play.geforcenow.com");
             }
             dirty_ = true;
             return;

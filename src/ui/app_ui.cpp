@@ -2610,13 +2610,17 @@ void AppUi::showHome(const std::string& toast) {
     dirty_ = true;
 }
 
-void AppUi::showToast(const std::string& toast) {
-    std::lock_guard<std::mutex> lock(mutex_);
+void AppUi::showToastLocked(const std::string& toast) {
     if (!toast.empty()) {
         toast_ = toast;
         toastUntil_ = 0;
         dirty_ = true;
     }
+}
+
+void AppUi::showToast(const std::string& toast) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    showToastLocked(toast);
 }
 
 void AppUi::markTileOwned(const std::string& rawProductId, const std::string& titleId) {

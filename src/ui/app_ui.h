@@ -705,6 +705,7 @@ private:
     void drawHints(Canvas& c, const std::vector<Hint>& hints);
     void drawSpinner(Canvas& c, float cx, float cy, float r, uint64_t nowMs);
     void drawToast(Canvas& c, uint64_t nowMs);
+    void showToastLocked(const std::string& toast);
     void drawPads(Canvas& c);
     void drawSplash(Canvas& c, uint64_t nowMs);
     void drawSignIn(Canvas& c, uint64_t nowMs);

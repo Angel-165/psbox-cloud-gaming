@@ -2129,12 +2129,52 @@ static void testMultiProviderM4Ui() {
         modalBack.nowMs = 395;
         app.handle(modalBack);  // closes modal
 
+        // Mouse click on Account Center row 5 (Provedor GFN) cycles immediately (NVIDIA -> ABYA).
+        app.render(canvas, 398);
+        const auto clickProvEv = app.onMouseDown(1402.0f, 369.0f, 1);
+        CHECK(clickProvEv.action == ui::Action::SaveGfnSettings);
+        CHECK(clickProvEv.gfnProvider == "ABYA");
+
         // Back returns cleanly to Settings (since Account Center was opened from Settings)
         ui::NavInput back;
         back.back = true;
         back.nowMs = 420;
         app.handle(back);
         CHECK(app.screen() == ui::Screen::Settings);
+    }
+
+    // 3a2. Regression: GFN Sign-In "Open in browser" mouse click must not self-deadlock on mutex_
+    // and GFN Stores modal link fallback with openUrl=false must not deadlock either.
+    {
+        ui::AppUi signInApp(fonts, images);
+        ui::UiCaps deskCaps;
+        deskCaps.openUrl = true;
+        signInApp.setCaps(deskCaps);
+        const std::string gfnPinUrl = "https://static-login.nvidia.com/service/gfn/pin?code=69373111";
+        signInApp.showSignInProvider(provider::ProviderKind::GeForceNow, "69373111", gfnPinUrl);
+        signInApp.render(canvas, 500);
+        const auto openEv = signInApp.onMouseDown(1490.0f, 800.0f, 1);
+        CHECK(openEv.action == ui::Action::OpenUrl);
+        CHECK(openEv.url == gfnPinUrl);
+
+        ui::AppUi consoleApp(fonts, images);
+        ui::UiCaps conCaps;
+        conCaps.openUrl = false;
+        conCaps.console = true;
+        consoleApp.setCaps(conCaps);
+        consoleApp.showAccountCenter();
+        consoleApp.render(canvas, 510);
+        // Right column row 4 (GFN Stores) is index 3 when disconnected: rows {2, 5, 3, 4}
+        ui::NavInput r1, down, accept, tri;
+        r1.r1 = true; down.down = true; accept.accept = true; tri.triangle = true;
+        r1.nowMs = 511; consoleApp.handle(r1);
+        down.nowMs = 512; consoleApp.handle(down);
+        down.nowMs = 513; consoleApp.handle(down);
+        down.nowMs = 514; consoleApp.handle(down);
+        accept.nowMs = 515; consoleApp.handle(accept);  // opens GFN stores modal
+        tri.nowMs = 516;
+        const auto linkEv = consoleApp.handle(tri);     // calls showToastLocked("play.geforcenow.com")
+        CHECK(linkEv.action == ui::Action::None);
     }
 
     // 3b. Wave 2: Two-level Home tabs (L2/R2 + L1/R1), contextual GFN Search, Details store selector

@@ -907,6 +907,7 @@ void AppUi::drawSignIn(Canvas& c, uint64_t nowMs) {
         drawHints(c, {{kIconCircle, tr(Str::Back)}});
     }
     drawPads(c);
+    drawToast(c, nowMs);
 }
 
 void AppUi::drawTabs(Canvas& c) {
