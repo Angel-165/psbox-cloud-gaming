@@ -2173,8 +2173,9 @@ static void testMultiProviderM4Ui() {
         down.nowMs = 514; consoleApp.handle(down);
         accept.nowMs = 515; consoleApp.handle(accept);  // opens GFN stores modal
         tri.nowMs = 516;
-        const auto linkEv = consoleApp.handle(tri);     // calls showToastLocked("play.geforcenow.com")
-        CHECK(linkEv.action == ui::Action::None);
+        const auto linkEv = consoleApp.handle(tri);     // triggers ALS device-code store link on consoles
+        CHECK(linkEv.action == ui::Action::LinkGfnStore);
+        CHECK(linkEv.gfnStoreTarget == "steam");
     }
 
     // 3b. Wave 2: Two-level Home tabs (L2/R2 + L1/R1), contextual GFN Search, Details store selector
@@ -2585,6 +2586,8 @@ extern const unsigned char xc_icon_store_gog_png[];
 extern const std::size_t xc_icon_store_gog_png_size;
 extern const unsigned char xc_icon_store_battlenet_png[];
 extern const std::size_t xc_icon_store_battlenet_png_size;
+extern const unsigned char xc_icon_store_gaijin_png[];
+extern const std::size_t xc_icon_store_gaijin_png_size;
 
 static void testGearAndStoreIconsTransparencyAndGfnLibraryUx() {
     // 1. Gear icon MUST have genuine alpha transparency on corners AND center hole (no baked checkerboard).
@@ -2599,7 +2602,7 @@ static void testGearAndStoreIconsTransparencyAndGfnLibraryUx() {
         CHECK(cornerA == 0);
         CHECK(centerA == 0);
     }
-    // 2. All 7 store icons must decode cleanly with transparent corners.
+    // 2. All 8 store icons must decode cleanly with transparent corners.
     const std::pair<const unsigned char*, std::size_t> storeIcons[] = {
         {::xc_icon_store_steam_png, ::xc_icon_store_steam_png_size},
         {::xc_icon_store_epic_png, ::xc_icon_store_epic_png_size},
@@ -2608,6 +2611,7 @@ static void testGearAndStoreIconsTransparencyAndGfnLibraryUx() {
         {::xc_icon_store_ubisoft_png, ::xc_icon_store_ubisoft_png_size},
         {::xc_icon_store_gog_png, ::xc_icon_store_gog_png_size},
         {::xc_icon_store_battlenet_png, ::xc_icon_store_battlenet_png_size},
+        {::xc_icon_store_gaijin_png, ::xc_icon_store_gaijin_png_size},
     };
     for (const auto& [ptr, sz] : storeIcons) {
         CHECK(sz > 16);
@@ -2705,6 +2709,200 @@ static void testGearAndStoreIconsTransparencyAndGfnLibraryUx() {
     }
 }
 
+static void testGfnStoresModalAndSearchFilterM3() {
+    // 1. Canonical slug normalization & display names including Battle.net and Gaijin
+    CHECK(ui::gfnStoreTokenLower("GAIJIN_ENTERTAINMENT") == "gaijin");
+    CHECK(ui::gfnStoreTokenLower("gaijin.net") == "gaijin");
+    CHECK(ui::gfnStoreTokenLower("BATTLE_NET") == "battlenet");
+    CHECK(ui::gfnStoreTokenLower("blizzard") == "battlenet");
+    CHECK(ui::gfnStoreTokenLower("UPLAY") == "ubisoft");
+    CHECK(ui::gfnStoreTokenLower("EGS") == "epic");
+    CHECK(std::string(ui::gfnStoreDisplayName("gaijin")) == "Gaijin");
+    CHECK(std::string(ui::gfnStoreDisplayName("battlenet")) == "Battle.net");
+    CHECK(std::size(ui::kGfnStoreChoices) == 8);
+    CHECK(std::size(ui::kGfnStores) == 9);
+
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+    ui::UiCaps caps;
+    caps.openUrl = true;
+    app.setCaps(caps);
+
+    ui::AccountUiStatus st;
+    st.gfnConnected = true;
+    st.gfnDisplayName = "Tester";
+    st.gfnTier = "Free";
+    st.gfnLinkableStoreCount = 7;
+    st.gfnSyncedGamesTotal = 304;
+    st.gfnLinkedStores = {"steam", "epic", "ubisoft", "xbox", "gog"};
+    st.gfnLinkedStoreDetails = {
+        {"steam", "STEAM", "Steam", true, true, "SteamUser", "1", "SYNC_SUCCESS", 200, "", 0},
+        {"epic", "EPIC", "Epic Games", true, true, "EpicUser", "2", "SYNC_SUCCESS", 50, "", 0},
+        {"ubisoft", "UPLAY", "Ubisoft", true, true, "UbiUser", "3", "SYNC_SUCCESS", 30, "", 0},
+        {"xbox", "XBOX", "Xbox", true, true, "XboxUser", "4", "SYNC_SUCCESS", 24, "", 0},
+        {"ea", "EA_APP", "EA", false, false, "", "", "", 0, "", 0},
+        {"gog", "GOG", "GOG", true, true, "GogUser", "5", "SYNC_SUCCESS", 0, "", 0},
+        {"battlenet", "BATTLENET", "Battle.net", false, true, "", "", "", 0, "", 0},
+        {"gaijin", "GAIJIN", "Gaijin", false, true, "", "", "", 0, "", 0},
+    };
+    app.setAccountStatus(st);
+
+    // 2. Search Filter::GfnStore range 0..8 including Battle.net (7) and Gaijin (8)
+    ui::GameTile bnetTile;
+    bnetTile.provider = provider::ProviderKind::GeForceNow;
+    bnetTile.productId = "gfn:bnet1";
+    bnetTile.titleId = "bnet1";
+    bnetTile.name = "Diablo IV";
+    bnetTile.storePlatform = "BATTLE.NET";
+    bnetTile.playable = true;
+
+    ui::GameTile gaijinTile;
+    gaijinTile.provider = provider::ProviderKind::GeForceNow;
+    gaijinTile.productId = "gfn:gj1";
+    gaijinTile.titleId = "gj1";
+    gaijinTile.name = "War Thunder";
+    gaijinTile.storePlatform = "GAIJIN";
+    gaijinTile.playable = true;
+    gaijinTile.freeToPlay = true;
+
+    ui::GameTile steamTile;
+    steamTile.provider = provider::ProviderKind::GeForceNow;
+    steamTile.productId = "gfn:st1";
+    steamTile.titleId = "st1";
+    steamTile.name = "The Forest";
+    steamTile.storePlatform = "STEAM";
+    steamTile.playable = true;
+
+    app.setCatalogState({{"GFN", {bnetTile, gaijinTile, steamTile}, false, false}},
+                        {bnetTile, gaijinTile, steamTile}, {}, true, false,
+                        {bnetTile, gaijinTile, steamTile}, {bnetTile, gaijinTile, steamTile});
+    app.showHome();
+
+    {
+        const std::vector<std::pair<ui::AppUi::Filter, int>> fBnet = {{ui::AppUi::Filter::GfnStore, 7}};
+        app.setSearchState(nullptr, nullptr, &fBnet);
+        CHECK(app.filterSelectedPublic(ui::AppUi::Filter::GfnStore) == 7);
+        auto res = app.searchResults(10);
+        CHECK(res.size() == 1 && res[0].first == "Diablo IV");
+
+        const std::vector<std::pair<ui::AppUi::Filter, int>> fGaijin = {{ui::AppUi::Filter::GfnStore, 8}};
+        app.setSearchState(nullptr, nullptr, &fGaijin);
+        CHECK(app.filterSelectedPublic(ui::AppUi::Filter::GfnStore) == 8);
+        res = app.searchResults(10);
+        CHECK(res.size() == 1 && res[0].first == "War Thunder");
+
+        const std::vector<std::pair<ui::AppUi::Filter, int>> fAll = {{ui::AppUi::Filter::GfnStore, 0}};
+        app.setSearchState(nullptr, nullptr, &fAll);
+    }
+
+    // 3. GfnStoresModal navigation, Link/Sync/Unlink confirmation, RefreshGfnLibrary, and QR challenge overlay
+    app.showAccountCenter();
+    ui::Canvas canvas(1920, 1080);
+    app.render(canvas, 1000);
+
+    // Focus Account Center row 4 (GFN Stores) in right column: rows {2, 5, 3, 4, 6}
+    app.handle(ui::NavInput{.r1 = true, .nowMs = 1001});
+    app.handle(ui::NavInput{.down = true, .nowMs = 1002});
+    app.handle(ui::NavInput{.down = true, .nowMs = 1003});
+    app.handle(ui::NavInput{.down = true, .nowMs = 1004});
+    app.handle(ui::NavInput{.accept = true, .nowMs = 1005});  // opens GfnStoresModal at row 0 (Steam, linked)
+    app.render(canvas, 1010);
+
+    // Row 0 (Steam): col 0 toggles catalog filter -> SaveGfnSettings
+    {
+        const auto ev = app.handle(ui::NavInput{.accept = true, .nowMs = 1011});
+        CHECK(ev.action == ui::Action::SaveGfnSettings);
+        // Toggle back so all stores are enabled
+        const auto ev2 = app.handle(ui::NavInput{.accept = true, .nowMs = 1012});
+        CHECK(ev2.action == ui::Action::SaveGfnSettings);
+    }
+
+    // Row 0 (Steam): col 1 triggers Resync -> SyncGfnStore("steam")
+    {
+        app.handle(ui::NavInput{.right = true, .nowMs = 1013});
+        const auto ev = app.handle(ui::NavInput{.accept = true, .nowMs = 1014});
+        CHECK(ev.action == ui::Action::SyncGfnStore);
+        CHECK(ev.gfnStoreTarget == "steam");
+    }
+
+    // Row 0 (Steam): col 2 requires explicit confirmation before emitting UnlinkGfnStore("steam")
+    {
+        app.handle(ui::NavInput{.right = true, .nowMs = 1015});
+        const auto evConfirm = app.handle(ui::NavInput{.accept = true, .nowMs = 1016});
+        CHECK(evConfirm.action == ui::Action::None);
+        app.render(canvas, 1017);
+        const auto evUnlink = app.handle(ui::NavInput{.accept = true, .nowMs = 1018});
+        CHECK(evUnlink.action == ui::Action::UnlinkGfnStore);
+        CHECK(evUnlink.gfnStoreTarget == "steam");
+    }
+
+    // Navigate to EA (index 4, catalog-only): Triangle must NOT emit LinkGfnStore
+    for (int i = 0; i < 4; ++i) app.handle(ui::NavInput{.down = true, .nowMs = 1020 + static_cast<uint64_t>(i)});
+    {
+        const auto ev = app.handle(ui::NavInput{.triangle = true, .nowMs = 1025});
+        CHECK(ev.action == ui::Action::None);
+    }
+
+    // Navigate to Gaijin (index 7, unlinked): Triangle emits LinkGfnStore("gaijin")
+    for (int i = 0; i < 3; ++i) app.handle(ui::NavInput{.down = true, .nowMs = 1030 + static_cast<uint64_t>(i)});
+    {
+        const auto ev = app.handle(ui::NavInput{.triangle = true, .nowMs = 1035});
+        CHECK(ev.action == ui::Action::LinkGfnStore);
+        CHECK(ev.gfnStoreTarget == "gaijin");
+    }
+
+    // Global "Resync all & refresh library" row (index 8) emits RefreshGfnLibrary
+    app.handle(ui::NavInput{.down = true, .nowMs = 1036});
+    {
+        const auto ev = app.handle(ui::NavInput{.accept = true, .nowMs = 1037});
+        CHECK(ev.action == ui::Action::RefreshGfnLibrary);
+    }
+
+    // Active device_code QR challenge overlay: Open in browser + Cancel + Back closes & cancels
+    st.gfnStoreLink.active = true;
+    st.gfnStoreLink.store = "gaijin";
+    st.gfnStoreLink.mode = "device_code";
+    st.gfnStoreLink.userCode = "ABCD-1234";
+    st.gfnStoreLink.verificationUri = "https://geforcenow.com/connect";
+    st.gfnStoreLink.verificationUriComplete = "https://geforcenow.com/connect?user_code=ABCD-1234";
+    st.gfnStoreLink.statusText = "Waiting for confirmation...";
+    app.setAccountStatus(st);
+    app.render(canvas, 1040);
+
+    {
+        const auto openEv = app.handle(ui::NavInput{.accept = true, .nowMs = 1041});
+        CHECK(openEv.action == ui::Action::OpenUrl);
+        CHECK(openEv.url == st.gfnStoreLink.verificationUriComplete);
+
+        app.handle(ui::NavInput{.right = true, .nowMs = 1042});
+        const auto cancelEv = app.handle(ui::NavInput{.accept = true, .nowMs = 1043});
+        CHECK(cancelEv.action == ui::Action::CancelGfnStoreLink);
+    }
+
+    // Console (openUrl = false): Accept defaults to Cancel (never OpenUrl), and Back emits CancelGfnStoreLink
+    {
+        ui::UiCaps conCaps;
+        conCaps.openUrl = false;
+        conCaps.console = true;
+        app.setCaps(conCaps);
+        app.render(canvas, 1044);
+        const auto cancelEv = app.handle(ui::NavInput{.accept = true, .nowMs = 1045});
+        CHECK(cancelEv.action == ui::Action::CancelGfnStoreLink);
+        const auto closeEv = app.handle(ui::NavInput{.back = true, .nowMs = 1046});
+        CHECK(closeEv.action == ui::Action::CancelGfnStoreLink);
+    }
+
+    // Compact 4:3 render with modal open
+    st.gfnStoreLink = {};
+    app.setAccountStatus(st);
+    app.setCompact43(true);
+    app.handle(ui::NavInput{.accept = true, .nowMs = 1050});  // reopen modal
+    app.render(canvas, 1051);
+    app.handle(ui::NavInput{.options = true, .nowMs = 1052});
+}
+
 void runUiTests() {
     testStrings();
     testAccentColor();
@@ -2731,4 +2929,5 @@ void runUiTests() {
     testMultiProviderM4Ui();
     testKbmEmbeddedIcon();
     testGearAndStoreIconsTransparencyAndGfnLibraryUx();
+    testGfnStoresModalAndSearchFilterM3();
 }

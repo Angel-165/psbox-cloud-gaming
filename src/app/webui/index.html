@@ -996,7 +996,35 @@
               <option value="XBOX">Xbox</option>
               <option value="EA">EA</option>
               <option value="GOG">GOG</option>
+              <option value="BATTLENET">Battle.net</option>
+              <option value="GAIJIN">Gaijin</option>
             </select>
+          </div>
+          <div class="gfn-stores-section" id="acctGfnStoresSection">
+            <div class="gfn-stores-hdr">
+              <div class="gfn-stores-summary">
+                <span>Lojas GFN</span>
+                <strong id="acctGfnStoresCount">0 / 7</strong>
+                <span class="gfn-synced-badge" id="acctGfnSyncedTotal">0 jogos</span>
+              </div>
+              <div class="gfn-stores-hdr-actions">
+                <button type="button" class="btn ds-svc-btn gfn-mini-btn" id="acctGfnSyncAllBtn" onclick="syncGfnStoreFromWeb('')">Sincronizar</button>
+                <button type="button" class="btn btn-primary ds-svc-btn gfn-mini-btn" id="acctGfnRefreshBtn" onclick="refreshGfnLibraryFromWeb()">Ressincronizar Biblioteca</button>
+              </div>
+            </div>
+            <div class="gfn-link-box" id="acctGfnLinkBox" style="display:none;">
+              <div class="gfn-link-top">
+                <strong id="acctGfnLinkTitle">Vinculando loja...</strong>
+                <button type="button" class="btn gfn-mini-btn gfn-cancel-btn" id="acctGfnLinkCancelBtn" onclick="cancelGfnStoreLinkFromWeb()">Cancelar</button>
+              </div>
+              <div class="gfn-link-status" id="acctGfnLinkStatus"></div>
+              <div class="gfn-link-code-row" id="acctGfnLinkCodeRow" style="display:none;">
+                <code class="gfn-link-code" id="acctGfnLinkCode"></code>
+                <a class="btn btn-primary gfn-mini-btn" id="acctGfnLinkUrl" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">Abrir link</a>
+              </div>
+            </div>
+            <div class="gfn-link-error" id="acctGfnLinkError" style="display:none;"></div>
+            <div class="gfn-stores-list" id="acctGfnStoresList"></div>
           </div>
           <div class="ds-svc-kv"><span>Nome no PSBox Loft</span><strong id="acctPsboxName">--</strong></div>
           <div class="input-group" id="acctPsboxEdit" style="margin-bottom:0;">

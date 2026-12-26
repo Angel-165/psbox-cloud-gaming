@@ -1710,6 +1710,229 @@ static void testWebServerSecurityAndHardening() {
 
         app::setWebServerHooks({});
     }
+
+    // 9. GFN store linking, syncing, unlinking, cancel & refresh WebUI endpoints + busy guard + HTML controls
+    {
+        app::WebServer srv;
+        const std::string authTok = srv.sessionToken();
+        std::atomic<bool> linkActive{false};
+        std::atomic<bool> directCancelFlag{false};
+        std::string lastAction;
+        json::Value lastBody;
+        std::vector<std::string> linkedStores = {"steam", "epic"};
+        int syncedGamesTotal = 42;
+
+        app::WebServerHooks hooks;
+        hooks.isStreaming = []() { return false; };
+        hooks.getAccounts = [&](json::Value& out) {
+            json::Value gfn = json::Value::object();
+            gfn.set("connected", true);
+            gfn.set("needsReauth", false);
+            gfn.set("displayName", "TestGfnUser");
+            gfn.set("userId", "gfn-u-1");
+            gfn.set("tier", "Free");
+            gfn.set("maxSessionSeconds", 3600);
+            gfn.set("providerName", "ABYA");
+
+            json::Value lsArr = json::Value::array();
+            for (const auto& s : linkedStores) lsArr.push(json::Value(s));
+            gfn.set("linkedStores", std::move(lsArr));
+
+            json::Value sdArr = json::Value::array();
+            auto pushDetail = [&](const char* store, const char* als, const char* name, bool linked, int synced) {
+                json::Value d = json::Value::object();
+                d.set("store", store);
+                d.set("alsPlatform", als);
+                d.set("displayName", name);
+                d.set("linked", linked);
+                d.set("linkingSupported", true);
+                d.set("syncState", linked ? "SYNC_SUCCESS" : "");
+                d.set("syncedGames", synced);
+                d.set("userDisplayName", linked ? "StorePlayer" : "");
+                d.set("expiresIn", 0);
+                sdArr.push(std::move(d));
+            };
+            pushDetail("steam", "STEAM", "Steam", std::find(linkedStores.begin(), linkedStores.end(), "steam") != linkedStores.end(), 30);
+            pushDetail("epic", "EPIC", "Epic Games", std::find(linkedStores.begin(), linkedStores.end(), "epic") != linkedStores.end(), 12);
+            pushDetail("battlenet", "BATTLENET", "Battle.net", false, 0);
+            pushDetail("gaijin", "GAIJIN", "Gaijin", std::find(linkedStores.begin(), linkedStores.end(), "gaijin") != linkedStores.end(), 0);
+            gfn.set("storeDetails", std::move(sdArr));
+            gfn.set("syncedGamesTotal", syncedGamesTotal);
+            gfn.set("linkableStoreCount", 7);
+
+            json::Value linkObj = json::Value::object();
+            linkObj.set("active", linkActive.load());
+            linkObj.set("cancelling", directCancelFlag.load());
+            linkObj.set("store", linkActive.load() ? "gaijin" : "");
+            linkObj.set("mode", linkActive.load() ? "device_code" : "");
+            linkObj.set("userCode", linkActive.load() ? "WXYZ-9876" : "");
+            linkObj.set("verificationUri", linkActive.load() ? "https://geforcenow.com/connect" : "");
+            linkObj.set("verificationUriComplete", linkActive.load() ? "https://geforcenow.com/connect?code=WXYZ-9876" : "");
+            linkObj.set("statusText", linkActive.load() ? "Waiting" : "");
+            linkObj.set("error", "");
+            linkObj.set("busy", linkActive.load());
+            gfn.set("storeLink", std::move(linkObj));
+
+            out.set("gfn", std::move(gfn));
+        };
+        hooks.accountAction = [&](const std::string& action, const json::Value& body, std::string& err) -> bool {
+            lastAction = action;
+            lastBody = body;
+            if (action == "gfn_store_cancel") {
+                directCancelFlag.store(true);
+                linkActive.store(false);
+                return true;
+            }
+            if (linkActive.load()) {
+                err = "busy";
+                return false;
+            }
+            if (action == "gfn_store_link") {
+                directCancelFlag.store(false);
+                linkActive.store(true);
+                return true;
+            }
+            if (action == "gfn_store_sync") {
+                syncedGamesTotal += 1;
+                return true;
+            }
+            if (action == "gfn_store_unlink") {
+                const std::string st = body["store"].str();
+                linkedStores.erase(std::remove(linkedStores.begin(), linkedStores.end(), st), linkedStores.end());
+                return true;
+            }
+            if (action == "gfn_refresh") {
+                return true;
+            }
+            err = "unknown action";
+            return false;
+        };
+        app::setWebServerHooks(hooks);
+
+        // Unauthenticated requests rejected with 401
+        CHECK(srv.handleRequest("POST", "/api/accounts/gfn/stores/link", R"({"store":"gaijin"})").status == 401);
+        CHECK(srv.handleRequest("POST", "/api/accounts/gfn/stores/sync", "{}").status == 401);
+        CHECK(srv.handleRequest("POST", "/api/accounts/gfn/stores/unlink", R"({"store":"steam"})").status == 401);
+        CHECK(srv.handleRequest("POST", "/api/accounts/gfn/stores/cancel", "{}").status == 401);
+        CHECK(srv.handleRequest("POST", "/api/accounts/gfn/refresh", "{}").status == 401);
+
+        // Cross-origin POST rejected with 403
+        {
+            app::WebServer::HttpRequest crossReq{
+                "POST", "/api/accounts/gfn/stores/link", R"({"store":"gaijin"})",
+                {{"Host", "127.0.0.1:8080"}, {"Origin", "https://evil.example"}, {"X-PSBox-Token", authTok}},
+                "127.0.0.1"};
+            CHECK(srv.handleRequest(crossReq).status == 403);
+        }
+
+        auto postAuthed = [&](const std::string& path, const std::string& body) {
+            app::WebServer::HttpRequest req{
+                "POST", path, body,
+                {{"Host", "127.0.0.1:8080"}, {"Origin", "http://127.0.0.1:8080"}, {"X-PSBox-Token", authTok}},
+                "127.0.0.1"};
+            return srv.handleRequest(req);
+        };
+        auto getAuthed = [&](const std::string& path) {
+            app::WebServer::HttpRequest req{
+                "GET", path, "",
+                {{"Host", "127.0.0.1:8080"}, {"X-PSBox-Token", authTok}},
+                "127.0.0.1"};
+            return srv.handleRequest(req);
+        };
+
+        // Invalid JSON -> 400
+        CHECK(postAuthed("/api/accounts/gfn/stores/link", "{bad").status == 400);
+
+        // GET /api/accounts returns GFN storeDetails, counts & storeLink
+        {
+            auto r = getAuthed("/api/accounts");
+            CHECK(r.status == 200);
+            auto j = json::parse(r.body);
+            CHECK(j && (*j)["ok"].asBool());
+            const auto& gfn = (*j)["gfn"];
+            CHECK(gfn["linkedStores"].size() == 2);
+            CHECK(gfn["storeDetails"].size() == 4);
+            CHECK(gfn["syncedGamesTotal"].asInt() == 42);
+            CHECK(gfn["linkableStoreCount"].asInt() == 7);
+            CHECK(gfn["storeLink"]["active"].asBool() == false);
+        }
+
+        // POST /api/accounts/gfn/stores/link -> starts active link; concurrent requests return 400 {"ok":false,"error":"busy"}
+        {
+            auto r = postAuthed("/api/accounts/gfn/stores/link", R"({"store":"gaijin"})");
+            CHECK(r.status == 200);
+            CHECK(lastAction == "gfn_store_link");
+            CHECK(lastBody["store"].str() == "gaijin");
+            auto j = json::parse(r.body);
+            CHECK(j && (*j)["gfn"]["storeLink"]["active"].asBool() == true);
+            CHECK((*j)["gfn"]["storeLink"]["userCode"].str() == "WXYZ-9876");
+
+            for (const char* busyPath : {"/api/accounts/gfn/stores/link",
+                                         "/api/accounts/gfn/stores/sync",
+                                         "/api/accounts/gfn/stores/unlink",
+                                         "/api/accounts/gfn/refresh",
+                                         "/api/accounts/gfn/signin"}) {
+                auto rb = postAuthed(busyPath, R"({"store":"steam"})");
+                CHECK(rb.status == 400);
+                auto jb = json::parse(rb.body);
+                CHECK(jb && !(*jb)["ok"].asBool() && (*jb)["error"].str() == "busy");
+            }
+        }
+
+        // POST /api/accounts/gfn/stores/cancel MUST succeed even while linkActive is true
+        {
+            auto rc = postAuthed("/api/accounts/gfn/stores/cancel", "");
+            CHECK(rc.status == 200);
+            CHECK(lastAction == "gfn_store_cancel");
+            CHECK(directCancelFlag.load());
+            CHECK(!linkActive.load());
+        }
+
+        // Sync (targeted & empty -> all), unlink, and refresh
+        {
+            auto rs1 = postAuthed("/api/accounts/gfn/stores/sync", R"({"store":"steam"})");
+            CHECK(rs1.status == 200);
+            CHECK(lastAction == "gfn_store_sync");
+            CHECK(lastBody["store"].str() == "steam");
+
+            auto rsAll = postAuthed("/api/accounts/gfn/stores/sync", "");
+            CHECK(rsAll.status == 200);
+            CHECK(lastAction == "gfn_store_sync");
+            CHECK(lastBody["store"].str().empty());
+
+            auto ru = postAuthed("/api/accounts/gfn/stores/unlink", R"({"store":"epic"})");
+            CHECK(ru.status == 200);
+            CHECK(lastAction == "gfn_store_unlink");
+            auto ju = json::parse(ru.body);
+            CHECK(ju && (*ju)["gfn"]["linkedStores"].size() == 1);
+
+            auto rr = postAuthed("/api/accounts/gfn/refresh", "{}");
+            CHECK(rr.status == 200);
+            CHECK(lastAction == "gfn_refresh");
+        }
+
+        // Embedded WebUI HTML contains BATTLENET, GAIJIN, and dynamic GFN store controls
+        {
+            std::string html = app::webServerIndexHtml();
+            CHECK(html.find("value=\"BATTLENET\"") != std::string::npos);
+            CHECK(html.find("value=\"GAIJIN\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnStoresSection\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnStoresList\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnStoresCount\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnSyncedTotal\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnLinkBox\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnLinkCode\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnLinkCancelBtn\"") != std::string::npos);
+            CHECK(html.find("id=\"acctGfnRefreshBtn\"") != std::string::npos);
+            CHECK(html.find("/api/accounts/gfn/stores/link") != std::string::npos);
+            CHECK(html.find("/api/accounts/gfn/stores/sync") != std::string::npos);
+            CHECK(html.find("/api/accounts/gfn/stores/unlink") != std::string::npos);
+            CHECK(html.find("/api/accounts/gfn/stores/cancel") != std::string::npos);
+            CHECK(html.find("/api/accounts/gfn/refresh") != std::string::npos);
+        }
+
+        app::setWebServerHooks({});
+    }
 }
 
 void runWebUiTests() {

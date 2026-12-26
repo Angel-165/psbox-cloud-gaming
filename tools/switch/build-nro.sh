@@ -34,6 +34,10 @@ items = [
     ("assets/icons/store_xbox.png", "xc_icon_store_xbox_png", "icon_store_xbox_png.cpp"),
     ("assets/icons/store_epic.png", "xc_icon_store_epic_png", "icon_store_epic_png.cpp"),
     ("assets/icons/store_gog.png", "xc_icon_store_gog_png", "icon_store_gog_png.cpp"),
+    ("assets/icons/store_ubisoft.png", "xc_icon_store_ubisoft_png", "icon_store_ubisoft_png.cpp"),
+    ("assets/icons/store_ea.png", "xc_icon_store_ea_png", "icon_store_ea_png.cpp"),
+    ("assets/icons/store_battlenet.png", "xc_icon_store_battlenet_png", "icon_store_battlenet_png.cpp"),
+    ("assets/icons/store_gaijin.png", "xc_icon_store_gaijin_png", "icon_store_gaijin_png.cpp"),
 ]
 
 for rel, sym, out_name in items:

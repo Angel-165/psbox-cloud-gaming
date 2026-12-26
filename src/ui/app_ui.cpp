@@ -196,7 +196,15 @@ void AppUi::setAccountStatus(const AccountUiStatus& status) {
     const bool changedProviders = accountStatus_.gfnConnected != status.gfnConnected ||
                                   accountStatus_.xboxConnected != status.xboxConnected;
     accountStatusInitialized_ = true;
+    const bool prevLinkActive = accountStatus_.gfnStoreLink.active;
     accountStatus_ = status;
+    if (!gfnStoresUnlinkConfirmStore_.empty() &&
+        !isGfnStoreLinkedStatus(accountStatus_, gfnStoresUnlinkConfirmStore_)) {
+        gfnStoresUnlinkConfirmStore_.clear();
+    }
+    if (prevLinkActive != accountStatus_.gfnStoreLink.active) {
+        gfnStoresChallengeFocus_ = 0;
+    }
     const bool xboxChanged = (prevUiXbox != xboxConnectedForUiLocked());
     // Keep a verified GFN session across catalog refreshes, but drop the
     // previous wallet immediately on sign-out or a change of account.
@@ -251,6 +259,16 @@ void AppUi::setAccountStatus(const AccountUiStatus& status) {
         (!gamertag_.empty() || !status.psboxDisplayName.empty() || !status.gfnDisplayName.empty())) {
         const std::string tag = effectiveLoftDisplayNameLocked();
         if (!tag.empty()) loft_->map().wallet().gamertag = tag;
+    }
+    dirty_ = true;
+}
+
+void AppUi::closeGfnStoresModalLocked(UiEvent& ev) {
+    gfnStoresModalOpen_ = false;
+    gfnStoresUnlinkConfirmStore_.clear();
+    gfnStoresChallengeFocus_ = 0;
+    if (accountStatus_.gfnStoreLink.active) {
+        ev.action = Action::CancelGfnStoreLink;
     }
     dirty_ = true;
 }

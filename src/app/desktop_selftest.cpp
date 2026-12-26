@@ -239,9 +239,36 @@ int desktopSelftest(const std::string& dir) {
             status.gfnDisplayName = status.gfnConnected ? "PlayerGFN" : "";
             status.gfnTier = status.gfnConnected ? "Free" : "";
             status.gfnMaxSessionSeconds = 3600;
+            if (status.gfnConnected) {
+                status.gfnLinkableStoreCount = 7;
+                status.gfnSyncedGamesTotal = 304;
+                status.gfnLinkedStores = {"steam", "epic", "ubisoft", "xbox", "gog"};
+                status.gfnLinkedStoreDetails = {
+                    {"steam", "STEAM", "Steam", true, true, "PlayerSteam", "7656119", "SYNC_SUCCESS", 210, "", 0},
+                    {"epic", "EPIC", "Epic Games", true, true, "PlayerEpic", "epic1", "SYNC_SUCCESS", 54, "", 0},
+                    {"ubisoft", "UPLAY", "Ubisoft", true, true, "PlayerUbi", "ubi1", "SYNC_SUCCESS", 22, "", 0},
+                    {"xbox", "XBOX", "Xbox", true, true, "PlayerXbox", "xuid1", "SYNC_SUCCESS", 18, "", 0},
+                    {"ea", "EA_APP", "EA", false, false, "", "", "", 0, "", 0},
+                    {"gog", "GOG", "GOG", true, true, "PlayerGOG", "gog1", "SYNC_SUCCESS", 0, "", 0},
+                    {"battlenet", "BATTLENET", "Battle.net", false, true, "", "", "", 0, "", 0},
+                    {"gaijin", "GAIJIN", "Gaijin", false, true, "", "", "", 0, "", 0},
+                };
+            }
             ui.setAccountStatus(status);
             ui.showAccountCenter();
             capture(mask == 1 ? "accounts-xbox.png" : mask == 2 ? "accounts-gfn.png" : "accounts-both.png");
+        }
+        {
+            ui::NavInput r1, down, accept;
+            r1.r1 = true; down.down = true; accept.accept = true;
+            r1.nowMs = platform::nowMs(); ui.handle(r1);
+            for (int k = 0; k < 3; ++k) { down.nowMs = platform::nowMs(); ui.handle(down); }
+            accept.nowMs = platform::nowMs(); ui.handle(accept);
+            capture("accounts-gfn-stores.png");
+            ui::NavInput back;
+            back.back = true;
+            back.nowMs = platform::nowMs();
+            ui.handle(back);
         }
         {
             ui.showHome();

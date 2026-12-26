@@ -1750,7 +1750,12 @@ WebServer::HttpResponse WebServer::handleRequest(const HttpRequest& req) {
         if (path == "/api/accounts/xbox/signin" || path == "/api/accounts/xbox/signout" ||
             path == "/api/accounts/gfn/signin" ||
             path == "/api/accounts/gfn/signout" || path == "/api/accounts/psbox-profile" ||
-            path == "/api/accounts/gfn/settings") {
+            path == "/api/accounts/gfn/settings" ||
+            path == "/api/accounts/gfn/stores/link" ||
+            path == "/api/accounts/gfn/stores/sync" ||
+            path == "/api/accounts/gfn/stores/unlink" ||
+            path == "/api/accounts/gfn/stores/cancel" ||
+            path == "/api/accounts/gfn/refresh") {
             json::Value payload = json::Value::object();
             if (!body.empty()) {
                 auto j = json::parse(body);
@@ -1765,6 +1770,11 @@ WebServer::HttpResponse WebServer::handleRequest(const HttpRequest& req) {
             else if (path == "/api/accounts/gfn/signin") action = "gfn_signin";
             else if (path == "/api/accounts/gfn/signout") action = "gfn_signout";
             else if (path == "/api/accounts/gfn/settings") action = "gfn_settings";
+            else if (path == "/api/accounts/gfn/stores/link") action = "gfn_store_link";
+            else if (path == "/api/accounts/gfn/stores/sync") action = "gfn_store_sync";
+            else if (path == "/api/accounts/gfn/stores/unlink") action = "gfn_store_unlink";
+            else if (path == "/api/accounts/gfn/stores/cancel") action = "gfn_store_cancel";
+            else if (path == "/api/accounts/gfn/refresh") action = "gfn_refresh";
             else if (path == "/api/accounts/psbox-profile") action = "psbox_profile";
             if (!s_hooks.accountAction) {
                 return {501, "application/json", "", "{\"ok\":false,\"error\":\"not configured\"}"};

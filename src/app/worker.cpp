@@ -104,6 +104,9 @@ std::mutex s_libraryMutex;
 std::string playGfn(auth::GfnAuthManager& gfnAm, const ui::GameTile& game, bool& failed);
 void publishCurrentCatalog();
 
+std::string g_gfnStoreArg;
+std::atomic<bool> g_gfnLinkCancel{false};
+
 namespace {
 
 std::string gfnTierLabel(provider::GfnTier tier) {
@@ -113,6 +116,59 @@ std::string gfnTierLabel(provider::GfnTier tier) {
     case provider::GfnTier::Free: return "Free";
     default: return "Free";
     }
+}
+
+void computeGfnCatalogOwnedCounts(const gfn::GfnCatalog* cat, int& outOwnedTotal,
+                                  std::map<std::string, int>& outByStore) {
+    outOwnedTotal = 0;
+    outByStore.clear();
+    if (!cat) return;
+    for (const auto& g : cat->games()) {
+        bool anyVariantOwned = false;
+        std::unordered_set<std::string> gameStores;
+        for (const auto& v : g.variants) {
+            if (!v.owned) continue;
+            anyVariantOwned = true;
+            const std::string slug = normalizeGfnStore(v.appStore);
+            if (!slug.empty()) gameStores.insert(slug);
+        }
+        const bool isOwned = anyVariantOwned || g.owned;
+        if (!isOwned) continue;
+        ++outOwnedTotal;
+        if (!anyVariantOwned && !g.storePlatform.empty()) {
+            const std::string slug = normalizeGfnStore(g.storePlatform);
+            if (!slug.empty()) gameStores.insert(slug);
+        }
+        for (const auto& slug : gameStores) {
+            ++outByStore[slug];
+        }
+    }
+}
+
+std::vector<provider::GfnLinkedStoreInfo> fallbackStoreDetailsFromSlugs(
+    const std::vector<std::string>& linkedSlugs) {
+    struct Meta { const char* store; const char* als; const char* label; };
+    static constexpr Meta kStores[] = {
+        {"steam",     "STEAM",     "Steam"},
+        {"epic",      "EPIC",      "Epic Games"},
+        {"ubisoft",   "UPLAY",     "Ubisoft"},
+        {"xbox",      "XBOX",      "Xbox"},
+        {"gog",       "GOG",       "GOG"},
+        {"battlenet", "BATTLENET", "Battle.net"},
+        {"gaijin",    "GAIJIN",    "Gaijin"},
+    };
+    std::vector<provider::GfnLinkedStoreInfo> out;
+    out.reserve(sizeof(kStores) / sizeof(kStores[0]));
+    for (const auto& m : kStores) {
+        provider::GfnLinkedStoreInfo info;
+        info.store = m.store;
+        info.alsPlatform = m.als;
+        info.displayName = m.label;
+        info.linkingSupported = true;
+        info.linked = std::find(linkedSlugs.begin(), linkedSlugs.end(), m.store) != linkedSlugs.end();
+        out.push_back(std::move(info));
+    }
+    return out;
 }
 
 void syncUiAccountStatus() {
@@ -132,6 +188,10 @@ void syncUiAccountStatus() {
     st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
     st.gfnProviderName = snap.gfnProviderName;
     st.gfnLinkedStores = snap.gfnLinkedStores;
+    st.gfnLinkedStoreDetails = snap.gfnLinkedStoreDetails;
+    st.gfnSyncedGamesTotal = snap.gfnSyncedGamesTotal;
+    st.gfnLinkableStoreCount = snap.gfnLinkableStoreCount;
+    st.gfnStoreLink = snap.gfnStoreLink;
     st.psboxDisplayName = snap.psboxDisplayName;
     st.psboxUserId = snap.psboxUserId;
     g_ui->setAccountStatus(st);
@@ -152,9 +212,24 @@ void publishComposed(const app::Library* libPtr, const gfn::GfnCatalog* gfnPtr,
     g_ui->setFreeTierSession(composer.hasXbox() ? libPtr->freeTierSessionSeconds() : 0);
 }
 
-void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, bool needsReauth) {
+void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, bool needsReauth,
+                             const gfn::GfnCatalog* catalogOverride = nullptr) {
     const auto& p = gfnAm.profile();
     setLoftGfnAccount(connected && !needsReauth ? p.userId : std::string{}, p.accessToken);
+    int catalogOwnedTotal = 0;
+    std::map<std::string, int> catalogOwnedByStore;
+    if (connected) {
+        if (catalogOverride) {
+            computeGfnCatalogOwnedCounts(catalogOverride, catalogOwnedTotal, catalogOwnedByStore);
+        } else {
+            std::shared_ptr<gfn::GfnCatalog> cat;
+            {
+                std::lock_guard<std::mutex> lock(s_libraryMutex);
+                cat = s_gfnCatalog;
+            }
+            computeGfnCatalogOwnedCounts(cat.get(), catalogOwnedTotal, catalogOwnedByStore);
+        }
+    }
     updateAccountStatus([&](AccountStatusSnapshot& s) {
         s.gfnConnected = connected;
         s.gfnNeedsReauth = needsReauth;
@@ -165,6 +240,23 @@ void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, 
             s.gfnMaxSessionSeconds = p.maxSessionSeconds;
             s.gfnProviderName = p.providerName;
             s.gfnLinkedStores = p.linkedStores;
+            s.gfnLinkedStoreDetails = p.linkedStoreDetails.empty()
+                                          ? fallbackStoreDetailsFromSlugs(p.linkedStores)
+                                          : p.linkedStoreDetails;
+            int linkableCount = 0;
+            int apiSynced = 0;
+            for (auto& d : s.gfnLinkedStoreDetails) {
+                if (d.linkingSupported) ++linkableCount;
+                if (d.linked) {
+                    if (d.syncedGames <= 0) {
+                        auto it = catalogOwnedByStore.find(d.store);
+                        if (it != catalogOwnedByStore.end()) d.syncedGames = it->second;
+                    }
+                    if (d.syncedGames > 0) apiSynced += d.syncedGames;
+                }
+            }
+            s.gfnLinkableStoreCount = linkableCount > 0 ? linkableCount : 7;
+            s.gfnSyncedGamesTotal = std::max(apiSynced, catalogOwnedTotal);
         } else {
             s.gfnDisplayName.clear();
             s.gfnUserId.clear();
@@ -172,6 +264,12 @@ void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, 
             s.gfnMaxSessionSeconds = 3600;
             s.gfnProviderName.clear();
             s.gfnLinkedStores.clear();
+            s.gfnLinkedStoreDetails.clear();
+            s.gfnSyncedGamesTotal = 0;
+            s.gfnLinkableStoreCount = 7;
+            if (!needsReauth) {
+                s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+            }
         }
     });
     syncUiAccountStatus();
@@ -208,7 +306,7 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
         finish(ui::tr(ui::Str::GfnAuthExpired));
         return false;
     }
-    updateGfnStatusFromAuth(gfnAm, true, false);
+    updateGfnStatusFromAuth(gfnAm, true, false, next.get());
     next->setTier(gfnAm.profile().tier);
     std::string vpc = gfnAm.profile().vpcId;
     std::string gfnPriceMarket;
@@ -232,14 +330,16 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
             g_ui->setGfnRegions(regions);
             if (gfnAm.refreshMembership(vpc)) {
                 next->setTier(gfnAm.profile().tier);
-                updateGfnStatusFromAuth(gfnAm, true, false);
+                updateGfnStatusFromAuth(gfnAm, true, false, next.get());
             }
             std::vector<std::string> linkedStores;
+            std::vector<provider::GfnLinkedStoreInfo> linkedDetails;
             std::string storesErr;
             int syncedGames = 0;
-            if (client.fetchUserAccountStores(gfnAm.profile().streamingToken(), linkedStores, storesErr, &syncedGames)) {
-                gfnAm.setLinkedStores(linkedStores);
-                updateGfnStatusFromAuth(gfnAm, true, false);
+            if (client.fetchUserAccountStores(gfnAm.profile().alsToken(), linkedStores, storesErr,
+                                              &syncedGames, &linkedDetails)) {
+                gfnAm.setLinkedStoreDetails(linkedDetails);
+                updateGfnStatusFromAuth(gfnAm, true, false, next.get());
                 XC_LOGI("gfn account: provider=%s linkedStores=%zu syncedGames=%d",
                         gfnAm.profile().providerName.empty() ? "UNKNOWN" : gfnAm.profile().providerName.c_str(),
                         linkedStores.size(), syncedGames);
@@ -262,6 +362,7 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
         std::lock_guard<std::mutex> libraryLock(s_libraryMutex);
         s_gfnCatalog = next;
     }
+    updateGfnStatusFromAuth(gfnAm, true, false);
     finish();
     return next->loaded();
 }
@@ -1136,6 +1237,7 @@ void startWorker() {
 void requestQuit() {
     g_quit = true;
     g_cancel = true;  // what the worker is doing (a stream, a sign-in waiting) ends
+    g_gfnLinkCancel.store(true);
 }
 
 bool waitForWorker(uint32_t ms) {
@@ -1291,11 +1393,330 @@ void worker() {
                 break;
             case kReloadGfnLibrary:
                 if (gfnAm.signedIn() || gfnAm.hasStoredAccount()) {
+                    std::string err;
+                    if (gfnAm.ensureFresh(err) && !g_cancel && !g_quit && !gfnAm.profile().alsToken().empty()) {
+                        gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
+                        std::vector<std::string> linkedStores;
+                        std::vector<provider::GfnLinkedStoreInfo> linkedDetails;
+                        std::string storesErr;
+                        int syncedGames = 0;
+                        if (client.fetchUserAccountStores(gfnAm.profile().alsToken(), linkedStores, storesErr,
+                                                          &syncedGames, &linkedDetails)) {
+                            gfnAm.setLinkedStoreDetails(linkedDetails);
+                            updateGfnStatusFromAuth(gfnAm, true, false);
+                        }
+                        const auto storesToSync = gfnAm.profile().linkedStores;
+                        for (const auto& st : storesToSync) {
+                            if (g_cancel || g_quit) break;
+                            std::string syncErr;
+                            client.syncStoreLibrary(gfnAm.profile().alsToken(), st, syncErr, &g_cancel, 5000);
+                        }
+                    }
                     loadGfnCatalog(gfnAm, true, false);
                 } else {
                     g_ui->setLoading(false, 0, 0);
                 }
                 break;
+            case kLinkGfnStore: {
+                g_gfnLinkCancel.store(false);
+                std::string targetStore;
+                {
+                    std::lock_guard<std::mutex> lock(g_argMutex);
+                    targetStore = g_gfnStoreArg;
+                    g_gfnStoreArg.clear();
+                }
+                targetStore = normalizeGfnStore(targetStore);
+                if (targetStore.empty() || !gfn::isStoreLinkingSupported(targetStore)) {
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = "Store linking is not supported for this storefront";
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                if (!(gfnAm.signedIn() || gfnAm.hasStoredAccount())) {
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = ui::tr(ui::Str::GfnStoreSignInRequired);
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                std::string err;
+                const bool fresh = gfnAm.ensureFresh(err);
+                const std::string alsTok = gfnAm.profile().alsToken();
+                if (!fresh || alsTok.empty()) {
+                    if (gfnAm.lastAuthRejected()) {
+                        updateGfnStatusFromAuth(gfnAm, false, true);
+                    }
+                    const std::string msg = err.empty() ? ui::tr(ui::Str::GfnStoreSignInRequired) : err;
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = msg;
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+
+                const std::string plat = platform::platformName();
+                const bool isMobile = (plat == "Android" || plat == "iOS");
+                const bool allowLoopback = shell::caps().openUrl && !shell::caps().console && !isMobile;
+
+                updateAccountStatus([&](AccountStatusSnapshot& s) {
+                    s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                    s.gfnStoreLink.active = true;
+                    s.gfnStoreLink.busy = true;
+                    s.gfnStoreLink.store = targetStore;
+                    s.gfnStoreLink.mode = allowLoopback ? "loopback" : "device_code";
+                    s.gfnStoreLink.statusText = ui::tr(ui::Str::GfnStoreLinkingWait);
+                });
+                syncUiAccountStatus();
+
+                std::atomic<bool> combinedCancel{false};
+                std::atomic<bool> monitorDone{false};
+                platform::Thread cancelMonitor;
+                const bool monitorStarted = platform::startThread(cancelMonitor, [&] {
+                    while (!monitorDone.load(std::memory_order_acquire)) {
+                        if (g_gfnLinkCancel.load() || g_cancel.load() || g_quit.load()) {
+                            combinedCancel.store(true);
+                            break;
+                        }
+                        platform::sleepMs(50);
+                    }
+                }, 128u << 10);
+
+                auto onChallenge = [&](const gfn::GfnAlsChallenge& ch) {
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink.active = true;
+                        s.gfnStoreLink.busy = true;
+                        s.gfnStoreLink.cancelling = g_gfnLinkCancel.load();
+                        s.gfnStoreLink.store = ch.store.empty() ? targetStore : ch.store;
+                        s.gfnStoreLink.mode = ch.mode;
+                        s.gfnStoreLink.userCode = ch.userCode;
+                        s.gfnStoreLink.verificationUri = ch.verificationUri;
+                        s.gfnStoreLink.verificationUriComplete = !ch.verificationUriComplete.empty()
+                                                                     ? ch.verificationUriComplete
+                                                                     : ch.loginUrl;
+                        s.gfnStoreLink.statusText = (ch.mode == "loopback")
+                            ? ui::tr(ui::Str::GfnStoreLinkingWait)
+                            : ui::trf(ui::Str::GfnStoreLinkCodeHint,
+                                      ch.verificationUri.empty() ? std::string("geforcenow.com/connect") : ch.verificationUri);
+                        s.gfnStoreLink.error.clear();
+                    });
+                    syncUiAccountStatus();
+                };
+                auto openUrlCb = [](const std::string& url) { return shell::openUrl(url); };
+
+                gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
+                const std::atomic<bool>* cancelPtr = monitorStarted ? &combinedCancel : &g_gfnLinkCancel;
+                const bool ok = client.linkStore(alsTok, targetStore, allowLoopback, onChallenge, openUrlCb,
+                                                 err, cancelPtr);
+
+                monitorDone.store(true, std::memory_order_release);
+                if (monitorStarted) cancelMonitor.join();
+
+                const bool wasCancelled = g_gfnLinkCancel.load() || g_cancel.load() || g_quit.load();
+                g_gfnLinkCancel.store(false);
+
+                if (ok) {
+                    std::vector<std::string> linkedStores;
+                    std::vector<provider::GfnLinkedStoreInfo> linkedDetails;
+                    std::string storesErr;
+                    int syncedGames = 0;
+                    if (client.fetchUserAccountStores(alsTok, linkedStores, storesErr, &syncedGames, &linkedDetails)) {
+                        gfnAm.setLinkedStoreDetails(linkedDetails);
+                    }
+                    updateAccountStatus([](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                    });
+                    loadGfnCatalog(gfnAm, true, false);
+                    platform::notify(ui::tr(ui::Str::GfnStoreLinked));
+                    if (g_ui && !shell::caps().console) {
+                        g_ui->showToast(ui::tr(ui::Str::GfnStoreLinked));
+                    }
+                } else {
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        if (!wasCancelled && !err.empty()) {
+                            s.gfnStoreLink.error = err;
+                        }
+                    });
+                    syncUiAccountStatus();
+                    if (!wasCancelled && !err.empty()) {
+                        XC_LOGW("gfn store link failed (%s): %s", targetStore.c_str(), err.c_str());
+                        platform::notify(err);
+                    }
+                }
+                break;
+            }
+            case kSyncGfnStore: {
+                std::string targetStore;
+                {
+                    std::lock_guard<std::mutex> lock(g_argMutex);
+                    targetStore = g_gfnStoreArg;
+                    g_gfnStoreArg.clear();
+                }
+                targetStore = normalizeGfnStore(targetStore);
+                if (!(gfnAm.signedIn() || gfnAm.hasStoredAccount())) {
+                    updateAccountStatus([](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = ui::tr(ui::Str::GfnStoreSignInRequired);
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                std::string err;
+                const bool fresh = gfnAm.ensureFresh(err);
+                const std::string alsTok = gfnAm.profile().alsToken();
+                if (!fresh || alsTok.empty()) {
+                    if (gfnAm.lastAuthRejected()) updateGfnStatusFromAuth(gfnAm, false, true);
+                    const std::string msg = err.empty() ? ui::tr(ui::Str::GfnStoreSignInRequired) : err;
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = msg;
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                updateAccountStatus([&](AccountStatusSnapshot& s) {
+                    s.gfnStoreLink.busy = true;
+                    s.gfnStoreLink.store = targetStore;
+                    s.gfnStoreLink.error.clear();
+                });
+                syncUiAccountStatus();
+
+                gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
+                std::vector<std::string> storesToSync;
+                if (!targetStore.empty()) {
+                    storesToSync.push_back(targetStore);
+                } else {
+                    std::vector<std::string> fetchedStores;
+                    std::vector<provider::GfnLinkedStoreInfo> fetchedDetails;
+                    std::string storesErr;
+                    int syncedGames = 0;
+                    if (client.fetchUserAccountStores(alsTok, fetchedStores, storesErr, &syncedGames, &fetchedDetails)) {
+                        gfnAm.setLinkedStoreDetails(fetchedDetails);
+                    }
+                    storesToSync = gfnAm.profile().linkedStores;
+                }
+
+                std::string lastErr;
+                bool anyOk = storesToSync.empty();
+                for (const auto& st : storesToSync) {
+                    if (g_cancel || g_quit) break;
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        for (auto& d : s.gfnLinkedStoreDetails) {
+                            if (d.store == st) d.syncState = "SYNC_IN_PROGRESS";
+                        }
+                    });
+                    syncUiAccountStatus();
+                    std::string syncErr;
+                    if (client.syncStoreLibrary(alsTok, st, syncErr, &g_cancel)) {
+                        anyOk = true;
+                    } else if (!syncErr.empty()) {
+                        lastErr = syncErr;
+                    }
+                }
+
+                std::vector<std::string> linkedStores;
+                std::vector<provider::GfnLinkedStoreInfo> linkedDetails;
+                std::string storesErr;
+                int syncedGames = 0;
+                if (client.fetchUserAccountStores(alsTok, linkedStores, storesErr, &syncedGames, &linkedDetails)) {
+                    gfnAm.setLinkedStoreDetails(linkedDetails);
+                }
+                updateAccountStatus([&](AccountStatusSnapshot& s) {
+                    s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                    if (!anyOk && !g_cancel && !lastErr.empty()) {
+                        s.gfnStoreLink.error = lastErr;
+                    }
+                });
+                loadGfnCatalog(gfnAm, true, false);
+                if (!anyOk && !g_cancel && !lastErr.empty()) {
+                    XC_LOGW("gfn store sync failed: %s", lastErr.c_str());
+                    platform::notify(lastErr);
+                }
+                break;
+            }
+            case kUnlinkGfnStore: {
+                std::string targetStore;
+                {
+                    std::lock_guard<std::mutex> lock(g_argMutex);
+                    targetStore = g_gfnStoreArg;
+                    g_gfnStoreArg.clear();
+                }
+                targetStore = normalizeGfnStore(targetStore);
+                if (targetStore.empty() || !gfn::isStoreLinkingSupported(targetStore)) {
+                    updateAccountStatus([](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = "Store unlinking is not supported for this storefront";
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                if (!(gfnAm.signedIn() || gfnAm.hasStoredAccount())) {
+                    updateAccountStatus([](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = ui::tr(ui::Str::GfnStoreSignInRequired);
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                std::string err;
+                const bool fresh = gfnAm.ensureFresh(err);
+                const std::string alsTok = gfnAm.profile().alsToken();
+                if (!fresh || alsTok.empty()) {
+                    if (gfnAm.lastAuthRejected()) updateGfnStatusFromAuth(gfnAm, false, true);
+                    const std::string msg = err.empty() ? ui::tr(ui::Str::GfnStoreSignInRequired) : err;
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = msg;
+                    });
+                    syncUiAccountStatus();
+                    break;
+                }
+                updateAccountStatus([&](AccountStatusSnapshot& s) {
+                    s.gfnStoreLink.busy = true;
+                    s.gfnStoreLink.store = targetStore;
+                    s.gfnStoreLink.error.clear();
+                });
+                syncUiAccountStatus();
+
+                gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
+                std::string unlinkErr;
+                const bool ok = client.unlinkStore(alsTok, targetStore, unlinkErr);
+
+                std::vector<std::string> linkedStores;
+                std::vector<provider::GfnLinkedStoreInfo> linkedDetails;
+                std::string storesErr;
+                int syncedGames = 0;
+                if (client.fetchUserAccountStores(alsTok, linkedStores, storesErr, &syncedGames, &linkedDetails)) {
+                    gfnAm.setLinkedStoreDetails(linkedDetails);
+                } else if (ok) {
+                    auto details = gfnAm.profile().linkedStoreDetails;
+                    for (auto& d : details) {
+                        if (d.store == targetStore) {
+                            d.linked = false;
+                            d.syncedGames = 0;
+                            d.syncState.clear();
+                            d.userDisplayName.clear();
+                        }
+                    }
+                    gfnAm.setLinkedStoreDetails(details);
+                }
+                updateAccountStatus([&](AccountStatusSnapshot& s) {
+                    s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                    if (!ok && !unlinkErr.empty()) {
+                        s.gfnStoreLink.error = unlinkErr;
+                    }
+                });
+                loadGfnCatalog(gfnAm, true, false);
+                if (!ok && !unlinkErr.empty()) {
+                    XC_LOGW("gfn store unlink failed (%s): %s", targetStore.c_str(), unlinkErr.c_str());
+                    platform::notify(unlinkErr);
+                }
+                break;
+            }
             case kConsoles: loadConsoles(am, home); break;
             case kUpdate: runUpdate(); break;
             case kCheckSignIn: runSignInCheck(am, gssv, false); break;

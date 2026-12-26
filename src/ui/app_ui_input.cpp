@@ -647,6 +647,10 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             return ev;
         }
         if (screen_ == Screen::AccountCenter) {
+            if (gfnStoresModalOpen_) {
+                closeGfnStoresModalLocked(ev);
+                return ev;
+            }
             screen_ = accountCenterReturnScreen_;
             dirty_ = true;
             return ev;
@@ -816,22 +820,85 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
 
     if (screen_ == Screen::AccountCenter) {
         if (gfnStoresModalOpen_) {
+            auto hit = [&](const Rect& r) {
+                return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+            };
+            if (accountStatus_.gfnStoreLink.active) {
+                const auto& link = accountStatus_.gfnStoreLink;
+                const std::string qrTarget = !link.verificationUriComplete.empty()
+                                                 ? link.verificationUriComplete
+                                                 : link.verificationUri;
+                if ((caps_.openUrl || platform::hasTouchscreen()) && !qrTarget.empty() && hit(gfnStoresChallengeOpenRect_)) {
+                    gfnStoresChallengeFocus_ = 0;
+                    ev.action = Action::OpenUrl;
+                    ev.url = qrTarget;
+                    showToastLocked(tr(Str::BrowserOpenedHint));
+                    dirty_ = true;
+                    return ev;
+                }
+                if (hit(gfnStoresChallengeCancelRect_)) {
+                    gfnStoresChallengeFocus_ = 1;
+                    ev.action = Action::CancelGfnStoreLink;
+                    dirty_ = true;
+                    return ev;
+                }
+                if (gfnStoresModalBoxRect_.w > 0 && !hit(gfnStoresModalBoxRect_)) {
+                    closeGfnStoresModalLocked(ev);
+                    return ev;
+                }
+                return ev;
+            }
             for (const auto& [idx, r] : gfnStoresLinkRects_) {
-                if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                if (hit(r)) {
                     gfnStoresModalFocus_ = idx;
-                    if (caps_.openUrl) {
-                        ev.action = Action::OpenUrl;
-                        ev.url = "https://play.geforcenow.com/mall/#/layout/settings";
+                    gfnStoresModalCol_ = 1;
+                    gfnStoresUnlinkConfirmStore_.clear();
+                    ev.action = Action::LinkGfnStore;
+                    ev.gfnStoreTarget = gfnStoreTokenLower(kGfnStoreChoices[idx]);
+                    dirty_ = true;
+                    return ev;
+                }
+            }
+            for (const auto& [idx, r] : gfnStoresSyncRects_) {
+                if (hit(r)) {
+                    gfnStoresModalFocus_ = idx;
+                    gfnStoresModalCol_ = 1;
+                    gfnStoresUnlinkConfirmStore_.clear();
+                    ev.action = Action::SyncGfnStore;
+                    ev.gfnStoreTarget = gfnStoreTokenLower(kGfnStoreChoices[idx]);
+                    dirty_ = true;
+                    return ev;
+                }
+            }
+            for (const auto& [idx, r] : gfnStoresUnlinkRects_) {
+                if (hit(r)) {
+                    gfnStoresModalFocus_ = idx;
+                    gfnStoresModalCol_ = 2;
+                    const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[idx]);
+                    if (gfnStoresUnlinkConfirmStore_ == slug) {
+                        gfnStoresUnlinkConfirmStore_.clear();
+                        ev.action = Action::UnlinkGfnStore;
+                        ev.gfnStoreTarget = slug;
                     } else {
-                        showToastLocked(tr(Str::GfnStoreLinkAccount));
+                        gfnStoresUnlinkConfirmStore_ = slug;
                     }
                     dirty_ = true;
                     return ev;
                 }
             }
+            if (hit(gfnStoresRefreshAllRect_)) {
+                gfnStoresModalFocus_ = static_cast<int>(std::size(kGfnStoreChoices));
+                gfnStoresModalCol_ = 0;
+                gfnStoresUnlinkConfirmStore_.clear();
+                ev.action = Action::RefreshGfnLibrary;
+                dirty_ = true;
+                return ev;
+            }
             for (const auto& [idx, r] : gfnStoresModalRects_) {
-                if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                if (hit(r)) {
                     gfnStoresModalFocus_ = idx;
+                    gfnStoresModalCol_ = 0;
+                    gfnStoresUnlinkConfirmStore_.clear();
                     gfnPreferredStore_ = toggleGfnStoreInCsv(gfnPreferredStore_, kGfnStoreChoices[idx]);
                     ev.action = Action::SaveGfnSettings;
                     ev.gfnRegion = gfnRegion_;
@@ -841,8 +908,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     return ev;
                 }
             }
-            gfnStoresModalOpen_ = false;
-            dirty_ = true;
+            closeGfnStoresModalLocked(ev);
             return ev;
         }
         if (accountCenterBackBtn_.w > 0 &&
@@ -865,6 +931,9 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                 if (rowId == 4) {
                     gfnStoresModalOpen_ = true;
                     gfnStoresModalFocus_ = 0;
+                    gfnStoresModalCol_ = 0;
+                    gfnStoresChallengeFocus_ = 0;
+                    gfnStoresUnlinkConfirmStore_.clear();
                     dirty_ = true;
                     return ev;
                 }
@@ -2771,40 +2840,161 @@ void AppUi::handleOnboarding(const NavInput& in, UiEvent& ev) {
 
 void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     if (gfnStoresModalOpen_) {
-        constexpr int kStoreCount = static_cast<int>(std::size(kGfnStoreChoices));
-        gfnStoresModalFocus_ = std::clamp(gfnStoresModalFocus_, 0, kStoreCount - 1);
         if (in.back || in.options) {
-            gfnStoresModalOpen_ = false;
-            dirty_ = true;
+            closeGfnStoresModalLocked(ev);
             return;
         }
+        if (accountStatus_.gfnStoreLink.active) {
+            const auto& link = accountStatus_.gfnStoreLink;
+            const std::string qrTarget = !link.verificationUriComplete.empty()
+                                             ? link.verificationUriComplete
+                                             : link.verificationUri;
+            const bool canOpenBrowser = (caps_.openUrl || platform::hasTouchscreen()) && !qrTarget.empty();
+            if (!canOpenBrowser) {
+                gfnStoresChallengeFocus_ = 1;
+            } else if (in.left || in.right || in.up || in.down) {
+                gfnStoresChallengeFocus_ ^= 1;
+                dirty_ = true;
+            }
+            if (in.accept) {
+                if (canOpenBrowser && gfnStoresChallengeFocus_ == 0) {
+                    ev.action = Action::OpenUrl;
+                    ev.url = qrTarget;
+                    showToastLocked(tr(Str::BrowserOpenedHint));
+                } else {
+                    ev.action = Action::CancelGfnStoreLink;
+                }
+                dirty_ = true;
+            }
+            return;
+        }
+
+        constexpr int kStoreCount = static_cast<int>(std::size(kGfnStoreChoices));
+        constexpr int kTotalRows = kStoreCount + 1;
+        auto maxColForRow = [&](int row) -> int {
+            if (row < 0 || row >= kStoreCount) return 0;
+            const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[row]);
+            const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+            const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            if (!linkable) return 0;
+            const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
+            return linked ? 2 : 1;
+        };
+
+        gfnStoresModalFocus_ = std::clamp(gfnStoresModalFocus_, 0, kTotalRows - 1);
+        gfnStoresModalCol_ = std::clamp(gfnStoresModalCol_, 0, maxColForRow(gfnStoresModalFocus_));
+
         if (in.up) {
-            gfnStoresModalFocus_ = (gfnStoresModalFocus_ + kStoreCount - 1) % kStoreCount;
+            gfnStoresModalFocus_ = (gfnStoresModalFocus_ + kTotalRows - 1) % kTotalRows;
+            gfnStoresModalCol_ = std::clamp(gfnStoresModalCol_, 0, maxColForRow(gfnStoresModalFocus_));
+            gfnStoresUnlinkConfirmStore_.clear();
             dirty_ = true;
             return;
         }
         if (in.down) {
-            gfnStoresModalFocus_ = (gfnStoresModalFocus_ + 1) % kStoreCount;
+            gfnStoresModalFocus_ = (gfnStoresModalFocus_ + 1) % kTotalRows;
+            gfnStoresModalCol_ = std::clamp(gfnStoresModalCol_, 0, maxColForRow(gfnStoresModalFocus_));
+            gfnStoresUnlinkConfirmStore_.clear();
             dirty_ = true;
+            return;
+        }
+        if (in.left || in.right) {
+            const int maxCol = maxColForRow(gfnStoresModalFocus_);
+            if (maxCol > 0) {
+                gfnStoresModalCol_ = (gfnStoresModalCol_ + (in.right ? 1 : maxCol)) % (maxCol + 1);
+                if (gfnStoresModalCol_ != 2) gfnStoresUnlinkConfirmStore_.clear();
+                dirty_ = true;
+            }
             return;
         }
         if (in.accept) {
-            gfnPreferredStore_ = toggleGfnStoreInCsv(gfnPreferredStore_, kGfnStoreChoices[gfnStoresModalFocus_]);
-            ev.action = Action::SaveGfnSettings;
-            ev.gfnRegion = gfnRegion_;
-            ev.gfnPreferredStore = gfnPreferredStore_;
-            ev.gfnProvider = gfnProvider_;
+            if (gfnStoresModalFocus_ == kStoreCount) {
+                gfnStoresUnlinkConfirmStore_.clear();
+                ev.action = Action::RefreshGfnLibrary;
+                dirty_ = true;
+                return;
+            }
+            const char* tok = kGfnStoreChoices[gfnStoresModalFocus_];
+            const std::string slug = gfnStoreTokenLower(tok);
+            const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+            const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
+            if (gfnStoresModalCol_ == 0) {
+                gfnStoresUnlinkConfirmStore_.clear();
+                gfnPreferredStore_ = toggleGfnStoreInCsv(gfnPreferredStore_, tok);
+                ev.action = Action::SaveGfnSettings;
+                ev.gfnRegion = gfnRegion_;
+                ev.gfnPreferredStore = gfnPreferredStore_;
+                ev.gfnProvider = gfnProvider_;
+                dirty_ = true;
+                return;
+            }
+            if (linkable && !linked) {
+                gfnStoresUnlinkConfirmStore_.clear();
+                ev.action = Action::LinkGfnStore;
+                ev.gfnStoreTarget = slug;
+                dirty_ = true;
+                return;
+            }
+            if (linkable && linked && gfnStoresModalCol_ == 1) {
+                gfnStoresUnlinkConfirmStore_.clear();
+                ev.action = Action::SyncGfnStore;
+                ev.gfnStoreTarget = slug;
+                dirty_ = true;
+                return;
+            }
+            if (linkable && linked && gfnStoresModalCol_ == 2) {
+                if (gfnStoresUnlinkConfirmStore_ == slug) {
+                    gfnStoresUnlinkConfirmStore_.clear();
+                    ev.action = Action::UnlinkGfnStore;
+                    ev.gfnStoreTarget = slug;
+                } else {
+                    gfnStoresUnlinkConfirmStore_ = slug;
+                }
+                dirty_ = true;
+                return;
+            }
+            return;
+        }
+        if (in.triangle) {
+            gfnStoresUnlinkConfirmStore_.clear();
+            if (gfnStoresModalFocus_ == kStoreCount) {
+                ev.action = Action::RefreshGfnLibrary;
+                dirty_ = true;
+                return;
+            }
+            const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[gfnStoresModalFocus_]);
+            const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+            const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
+            if (!linkable) {
+                showToastLocked(tr(Str::GfnStoreCatalogOnly));
+            } else if (!linked) {
+                ev.action = Action::LinkGfnStore;
+                ev.gfnStoreTarget = slug;
+            } else {
+                ev.action = Action::SyncGfnStore;
+                ev.gfnStoreTarget = slug;
+            }
             dirty_ = true;
             return;
         }
-        if (in.triangle || in.square) {
-            if (caps_.openUrl) {
-                ev.action = Action::OpenUrl;
-                ev.url = "https://play.geforcenow.com/mall/#/layout/settings";
-            } else {
-                showToastLocked("play.geforcenow.com");
+        if (in.square && gfnStoresModalFocus_ < kStoreCount) {
+            const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[gfnStoresModalFocus_]);
+            const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+            const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
+            if (linkable && linked) {
+                if (gfnStoresUnlinkConfirmStore_ == slug) {
+                    gfnStoresUnlinkConfirmStore_.clear();
+                    ev.action = Action::UnlinkGfnStore;
+                    ev.gfnStoreTarget = slug;
+                } else {
+                    gfnStoresModalCol_ = 2;
+                    gfnStoresUnlinkConfirmStore_ = slug;
+                }
+                dirty_ = true;
             }
-            dirty_ = true;
             return;
         }
         return;
@@ -2986,6 +3176,9 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     if (rowId == 4) {
         gfnStoresModalOpen_ = true;
         gfnStoresModalFocus_ = 0;
+        gfnStoresModalCol_ = 0;
+        gfnStoresChallengeFocus_ = 0;
+        gfnStoresUnlinkConfirmStore_.clear();
         dirty_ = true;
         return;
     }

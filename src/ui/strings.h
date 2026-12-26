@@ -790,6 +790,19 @@ enum class Str {
     GfnUnmarkOwned,
     GfnProviderLabel,
     AcctDescGfnProvider,
+    GfnStoreResync,
+    GfnStoreUnlink,
+    GfnStoreUnlinkConfirm,
+    GfnStoreSyncing,
+    GfnStoreLinkingWait,
+    GfnStoreCatalogOnly,
+    GfnStoreSyncedCount,
+    GfnStoresConnectedSummary,
+    GfnStoreResyncAll,
+    GfnStoreLinkCodeHint,
+    GfnStoreSignInRequired,
+    GfnStoreCancelling,
+    GfnStoreToggleCatalog,
     Count
 };
 

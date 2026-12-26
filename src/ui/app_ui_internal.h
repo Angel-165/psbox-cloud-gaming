@@ -522,11 +522,11 @@ inline Rect oskActionRect(int col) {
 }
 
 inline constexpr const char* kGfnStores[] = {
-    "", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET"
+    "", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET", "GAIJIN"
 };
 
 inline constexpr const char* kGfnStoreChoices[] = {
-    "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET"
+    "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET", "GAIJIN"
 };
 
 struct GfnProviderChoice {
@@ -570,11 +570,14 @@ inline std::string gfnStoreTokenLower(std::string_view raw) {
         if (ch == ' ' || ch == '\t') continue;
         out.push_back(static_cast<char>(std::tolower(ch)));
     }
-    if (out == "uplay") return "ubisoft";
+    if (out == "uplay" || out == "ubisoft_connect") return "ubisoft";
     if (out == "egs") return "epic";
-    if (out == "battle.net" || out == "battle_net") return "battlenet";
+    if (out == "battle.net" || out == "battle_net" || out == "battlenet_app" || out == "blizzard") return "battlenet";
     if (out == "ms_store" || out == "microsoft" || out == "microsoft_store" || out == "game_pass") return "xbox";
-    if (out == "ea_app" || out == "origin") return "ea";
+    if (out == "ea_app" || out == "origin" || out == "electronic_arts") return "ea";
+    if (out == "gog_com") return "gog";
+    if (out == "gaijin_entertainment" || out == "gaijin_net" || out == "gaijin.net") return "gaijin";
+    if (out == "gfn" || out == "none") return "nvidia";
     return out;
 }
 
@@ -587,8 +590,23 @@ inline const char* gfnStoreDisplayName(std::string_view tok) {
     if (l == "ea") return "EA";
     if (l == "gog") return "GOG";
     if (l == "battlenet") return "Battle.net";
+    if (l == "gaijin") return "Gaijin";
     if (l == "f2p" || l == "nvidia" || l == "gfn") return "NVIDIA";
     return "PC";
+}
+
+inline bool gfnStoreDefaultLinkable(std::string_view tok) {
+    const std::string l = gfnStoreTokenLower(tok);
+    return l == "steam" || l == "epic" || l == "ubisoft" || l == "xbox" ||
+           l == "gog" || l == "battlenet" || l == "gaijin";
+}
+
+inline const provider::GfnLinkedStoreInfo* findGfnStoreDetail(const AccountUiStatus& st, std::string_view storeTok) {
+    const std::string target = gfnStoreTokenLower(storeTok);
+    for (const auto& info : st.gfnLinkedStoreDetails) {
+        if (gfnStoreTokenLower(info.store) == target) return &info;
+    }
+    return nullptr;
 }
 
 inline std::vector<std::string> parseGfnStoreCsv(std::string_view csv) {
@@ -643,6 +661,13 @@ inline bool isGfnStoreLinked(const std::vector<std::string>& linkedStores, std::
         if (gfnStoreTokenLower(s) == target) return true;
     }
     return false;
+}
+
+inline bool isGfnStoreLinkedStatus(const AccountUiStatus& st, std::string_view storeTok) {
+    if (const auto* info = findGfnStoreDetail(st, storeTok)) {
+        return info->linked;
+    }
+    return isGfnStoreLinked(st.gfnLinkedStores, storeTok);
 }
 
 }  // namespace xc::ui

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 RafaelNGP
 #include "test_harness.h"
 
+#include "app/app_state.h"
 #include "app/auto_deband.h"
 #include "app/catalog_composer.h"
 #include "app/crash_guard.h"
@@ -4639,6 +4640,67 @@ static void testMultiProviderAccountSwitchingFlows() {
         }
 
         ui::setLanguage(savedLang);
+    }
+
+    // M2: AccountStatusSnapshot GFN store details/link fields, Command enum, store normalization & AppUi link/cancel wiring
+    {
+        AccountStatusSnapshot snap;
+        CHECK(snap.gfnLinkedStoreDetails.empty());
+        CHECK(snap.gfnSyncedGamesTotal == 0);
+        CHECK(snap.gfnLinkableStoreCount == 7);
+        CHECK(!snap.gfnStoreLink.active);
+        CHECK(!snap.gfnStoreLink.cancelling);
+        CHECK(!snap.gfnStoreLink.busy);
+
+        CHECK(Command::kReloadGfnLibrary != Command::kLinkGfnStore);
+        CHECK(Command::kLinkGfnStore != Command::kSyncGfnStore);
+        CHECK(Command::kSyncGfnStore != Command::kUnlinkGfnStore);
+
+        CHECK(app::normalizeGfnStore("BATTLENET") == "battlenet");
+        CHECK(app::normalizeGfnStore("battle.net") == "battlenet");
+        CHECK(app::normalizeGfnStore("GAIJIN") == "gaijin");
+        CHECK(app::normalizeGfnStore("gaijin.net") == "gaijin");
+
+        snap.gfnConnected = true;
+        snap.gfnSyncedGamesTotal = 142;
+        snap.gfnLinkableStoreCount = 7;
+        provider::GfnLinkedStoreInfo stSteam;
+        stSteam.store = "steam";
+        stSteam.alsPlatform = "STEAM";
+        stSteam.displayName = "Steam";
+        stSteam.linked = true;
+        stSteam.linkingSupported = true;
+        stSteam.syncedGames = 100;
+        stSteam.syncState = "SYNC_SUCCESS";
+        provider::GfnLinkedStoreInfo stGaijin;
+        stGaijin.store = "gaijin";
+        stGaijin.alsPlatform = "GAIJIN";
+        stGaijin.displayName = "Gaijin";
+        stGaijin.linked = false;
+        stGaijin.linkingSupported = true;
+        snap.gfnLinkedStores = {"steam"};
+        snap.gfnLinkedStoreDetails = {stSteam, stGaijin};
+        snap.gfnStoreLink.active = true;
+        snap.gfnStoreLink.store = "gaijin";
+        snap.gfnStoreLink.mode = "device_code";
+        snap.gfnStoreLink.userCode = "ABCD-1234";
+        snap.gfnStoreLink.verificationUri = "https://geforcenow.com/connect";
+        snap.gfnStoreLink.verificationUriComplete = "https://geforcenow.com/connect?code=ABCD-1234";
+
+        ui::Fonts f;
+        CHECK(f.load(platform::assetDir() + "/fonts"));
+        ui::ImageCache ic([] {}, 1u << 20);
+        ui::AppUi app(f, ic);
+        ui::AccountUiStatus uiSt;
+        uiSt.gfnConnected = snap.gfnConnected;
+        uiSt.gfnLinkedStores = snap.gfnLinkedStores;
+        uiSt.gfnLinkedStoreDetails = snap.gfnLinkedStoreDetails;
+        uiSt.gfnSyncedGamesTotal = snap.gfnSyncedGamesTotal;
+        uiSt.gfnLinkableStoreCount = snap.gfnLinkableStoreCount;
+        uiSt.gfnStoreLink = snap.gfnStoreLink;
+        app.setAccountStatus(uiSt);
+        app.showAccountCenter();
+        CHECK(app.screen() == ui::Screen::AccountCenter);
     }
 }
 

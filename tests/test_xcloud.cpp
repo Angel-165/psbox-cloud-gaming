@@ -2476,6 +2476,14 @@ static void testGfnClientCatalogAndTile() {
                 r.body = R"({"data":{"panels":[]}})";
                 return r;
             }
+            if ((*body)["query"].str().find("AppFilterFields") != std::string::npos) {
+                const auto& vars = (*body)["variables"];
+                CHECK(vars["cursor"].isString());
+                CHECK(vars["filters"]["variants"]["gfn"]["library"]["status"]["notEquals"].str() == "NOT_OWNED");
+                r.status = 200;
+                r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[]}}})";
+                return r;
+            }
             const auto& vars = (*body)["variables"];
             seenVpc = vars["vpcId"].str();
             seenLang = vars["language"].str();
@@ -2858,33 +2866,58 @@ static void testGfnInLibraryGenresCrossOwnedAndPrices() {
         fs::removeFile(stalePath);
     }
 
-    // 4. parseUserAccountStores extracts linked stores and synced game count, skipping unlinked entries
+    // 4. parseUserAccountStores: null/{} accountLinkingData counts as linked unless expiresIn < -1
     {
         const std::string body = R"({
             "data": {
+                "appStoreDefinitions": [
+                    {"appStore":"STEAM","AccountLinkingSso":{"supported":true},"AccountGamesSyncing":{"supported":true},"accountLinkingMetadata":{"isSupported":false}},
+                    {"appStore":"EA_APP","AccountLinkingSso":{"supported":false},"AccountGamesSyncing":{"supported":false}},
+                    {"appStore":"GAIJIN","AccountLinkingSso":{"supported":false},"AccountGamesSyncing":{"supported":true}}
+                ],
                 "userAccount": {
                     "subscriptions": [],
                     "storesData": [
-                        {"store": "STEAM", "accountLinkingData": {"userDisplayName": "RafaelNGP", "userIdentifier": "7656", "accountSyncingData": {"totalNumberOfSyncedGfnGames": 41, "syncState": "SYNC_SUCCESS"}}},
+                        {"store": "STEAM", "accountLinkingData": {"userDisplayName": "RafaelNGP", "userIdentifier": "7656", "expiresIn": 0, "accountSyncingData": {"totalNumberOfSyncedGfnGames": 41, "syncState": "SYNC_SUCCESS"}}},
                         {"store": "EPIC", "accountLinkingData": null},
-                        {"store": "UPLAY", "accountLinkingData": {"userDisplayName": "UbiUser"}},
+                        {"store": "UPLAY", "accountLinkingData": {"userDisplayName": "UbiUser", "expiresIn": -1}},
                         {"store": "GOG", "accountLinkingData": {"userIdentifier": "g123", "accountSyncingData": {"totalNumberOfSyncedGfnGames": 5}}},
-                        {"store": "XBOX", "accountLinkingData": {}}
+                        {"store": "XBOX", "accountLinkingData": {}},
+                        {"store": "GAIJIN", "accountLinkingData": {"userDisplayName": "ExpiredGaijin", "expiresIn": -5, "accountSyncingData": {"totalNumberOfSyncedGfnGames": 9}}}
                     ]
                 }
             }
         })";
         std::vector<std::string> stores;
+        std::vector<provider::GfnLinkedStoreInfo> details;
         std::string err;
         int synced = 0;
-        CHECK(GfnClient::parseUserAccountStores(body, stores, err, &synced));
-        CHECK(stores.size() == 3);
+        CHECK(GfnClient::parseUserAccountStores(body, stores, err, &synced, &details));
+        CHECK(stores.size() == 5);
         CHECK(std::find(stores.begin(), stores.end(), "steam") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "epic") != stores.end());
         CHECK(std::find(stores.begin(), stores.end(), "ubisoft") != stores.end());
         CHECK(std::find(stores.begin(), stores.end(), "gog") != stores.end());
-        CHECK(std::find(stores.begin(), stores.end(), "epic") == stores.end());
-        CHECK(std::find(stores.begin(), stores.end(), "xbox") == stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "xbox") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "gaijin") == stores.end());
         CHECK(synced == 46);
+
+        // Verify STEAM linkingSupported is true even with accountLinkingMetadata.isSupported == false,
+        // and GAIJIN linkingSupported is true while EA_APP is false.
+        bool sawSteam = false, sawGaijin = false, sawBattlenet = false;
+        for (const auto& d : details) {
+            if (d.store == "steam") {
+                sawSteam = true;
+                CHECK(d.linked && d.linkingSupported && d.alsPlatform == "STEAM");
+            } else if (d.store == "gaijin") {
+                sawGaijin = true;
+                CHECK(!d.linked && d.linkingSupported && d.expiresIn == -5);
+            } else if (d.store == "battlenet") {
+                sawBattlenet = true;
+                CHECK(!d.linked && d.linkingSupported);
+            }
+        }
+        CHECK(sawSteam && sawGaijin && sawBattlenet);
     }
 
     // 5. parseLibraryPanelIds merges LIBRARY panel game/variant IDs
@@ -2909,17 +2942,32 @@ static void testGfnInLibraryGenresCrossOwnedAndPrices() {
         CHECK(varIds.count("100028911") == 1);
     }
 
-    // 6. v3 cache round-trip preserves variant storeUrl
+    // 6. v4 cache round-trip preserves variant storeUrl & selected, and invalidates stale v3 caches
     {
-        const std::string path = "/tmp/xcloud-gfn-v3-storeurl-" + std::to_string(platform::currentProcessId()) + ".json";
+        const std::string staleV3Path = "/tmp/xcloud-gfn-v3-stale-" + std::to_string(platform::currentProcessId()) + ".json";
+        CHECK(fs::writeFileAtomic(staleV3Path, R"({"version":3,"games":[{"cmsId":"1","title":"OldV3"}]})"));
+        GfnCatalog staleV3Cat;
+        staleV3Cat.setCachePath(staleV3Path);
+        CHECK(!staleV3Cat.loadCache());
+        fs::removeFile(staleV3Path);
+
+        const std::string path = "/tmp/xcloud-gfn-v4-storeurl-" + std::to_string(platform::currentProcessId()) + ".json";
         GfnGame g;
         g.cmsId = "forest-cms";
         g.title = "The Forest";
-        GfnVariant v;
-        v.appId = "100028911";
-        v.appStore = "STEAM";
-        v.storeUrl = "https://store.steampowered.com/app/242760/";
-        g.variants.push_back(v);
+        GfnVariant v1;
+        v1.appId = "100028910";
+        v1.appStore = "EPIC";
+        v1.owned = true;
+        v1.selected = false;
+        GfnVariant v2;
+        v2.appId = "100028911";
+        v2.appStore = "STEAM";
+        v2.owned = true;
+        v2.selected = true;
+        v2.storeUrl = "https://store.steampowered.com/app/242760/";
+        g.variants.push_back(v1);
+        g.variants.push_back(v2);
 
         GfnCatalog cat;
         cat.setCachePath(path);
@@ -2930,9 +2978,201 @@ static void testGfnInLibraryGenresCrossOwnedAndPrices() {
         loaded.setCachePath(path);
         CHECK(loaded.loadCache());
         CHECK(loaded.games().size() == 1);
-        CHECK(loaded.games()[0].variants.size() == 1);
-        CHECK(loaded.games()[0].variants[0].storeUrl == "https://store.steampowered.com/app/242760/");
+        CHECK(loaded.games()[0].variants.size() == 2);
+        CHECK(!loaded.games()[0].variants[0].selected);
+        CHECK(loaded.games()[0].variants[1].selected);
+        CHECK(loaded.games()[0].variants[1].storeUrl == "https://store.steampowered.com/app/242760/");
+        const ui::GameTile tile = toGameTile(loaded.games()[0], policyForTier(GfnTier::Free));
+        CHECK(tile.titleId == "100028911");
+        CHECK(tile.storePlatform == "STEAM");
         fs::removeFile(path);
+    }
+}
+
+static void testGfnM1LibraryAndStoreReconciliation() {
+    using namespace xc::gfn;
+    using namespace xc::app;
+    using namespace xc::provider;
+
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    // 1. PLATFORM_SYNC / MANUAL / NOT_OWNED status parsing & selected preference without false cross-store ownership
+    {
+        const std::string page = R"({
+            "data": {"apps": {
+                "pageInfo": {"hasNextPage": false, "endCursor": ""},
+                "items": [
+                    {"id":"501","title":"The Forest","variants":[
+                        {"id":"5001","appStore":"STEAM","gfn":{"library":{"status":"PLATFORM_SYNC","selected":true,"playStatus":"READY"}}},
+                        {"id":"5002","appStore":"EPIC","gfn":{"library":{"status":"NOT_OWNED","selected":false,"playStatus":"NOT_READY"}}}
+                    ]},
+                    {"id":"502","title":"DOOM Eternal","variants":[
+                        {"id":"5003","appStore":"STEAM","gfn":{"library":{"status":"NOT_OWNED","selected":true}}},
+                        {"id":"5004","appStore":"XBOX","gfn":{"library":{"status":"MANUAL","selected":false}}}
+                    ]},
+                    {"id":"503","title":"007 First Light","variants":[
+                        {"id":"5005","appStore":"STEAM","gfn":{"library":{"status":"NOT_OWNED","selected":false}}}
+                    ]}
+                ]
+            }}
+        })";
+        std::vector<GfnGame> games;
+        bool hasNext = false;
+        std::string cursor, err;
+        CHECK(GfnClient::parseCatalogPage(page, games, hasNext, cursor, err));
+        CHECK(games.size() == 3);
+        CHECK(games[0].owned && games[0].variants[0].owned && games[0].variants[0].selected);
+        CHECK(!games[0].variants[1].owned);
+        // Variant 5003 has NOT_OWNED + selected:true -> must remain unowned; variant 5004 has MANUAL -> owned.
+        CHECK(!games[1].variants[0].owned && games[1].variants[0].selected);
+        CHECK(games[1].variants[1].owned && games[1].owned);
+        const ui::GameTile doomXbox = toGameTile(games[1], policyForTier(GfnTier::Free));
+        CHECK(doomXbox.titleId == "5004" && doomXbox.storePlatform == "XBOX" && !doomXbox.purchasable);
+        const ui::GameTile doomSteam = toGameTile(games[1], policyForTier(GfnTier::Free), "steam");
+        CHECK(doomSteam.titleId == "5003" && doomSteam.storePlatform == "STEAM" && doomSteam.purchasable);
+        CHECK(!games[2].owned);
+    }
+
+    // 2. kGfnMyLibraryQuery ($filters: AppFilterFields!) pagination + per-variant ownership merge
+    {
+        auth::GfnEndpoints ep;
+        ep.catalogGraphql = "https://gfn.test/graphql";
+        ep.cloudMatchBase = "https://cloud.test";
+        GfnClient client(ep);
+
+        int myLibPages = 0;
+        bool sawNotEqualsNotOwned = false;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url == ep.cloudMatchBase + "/v2/serverInfo") {
+                r.body = R"({"requestStatus":{"serverId":"NP-ABY-01","statusCode":1}})";
+                return r;
+            }
+            if (req.url != ep.catalogGraphql) {
+                r.status = 404;
+                return r;
+            }
+            auto body = json::parse(req.body);
+            const std::string q = (*body)["query"].str();
+            const auto& vars = (*body)["variables"];
+            if (q.find("AppFilterFields!") != std::string::npos) {
+                sawNotEqualsNotOwned =
+                    vars["filters"]["variants"]["gfn"]["library"]["status"]["notEquals"].str() == "NOT_OWNED";
+                ++myLibPages;
+                if (myLibPages == 1) {
+                    CHECK(vars["cursor"].isString() && vars["cursor"].str().empty());
+                    r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":true,"endCursor":"mylib-p2"},"items":[
+                        {"id":"601","title":"MultiStore Game","variants":[
+                            {"id":"6001","appStore":"STEAM","gfn":{"library":{"status":"PLATFORM_SYNC","selected":true}}}
+                        ]}
+                    ]}}})";
+                } else {
+                    CHECK(vars["cursor"].str() == "mylib-p2");
+                    r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[
+                        {"id":"602","title":"Gaijin Title","variants":[
+                            {"id":"6003","appStore":"GAIJIN","gfn":{"library":{"status":"MANUAL","selected":true}}}
+                        ]}
+                    ]}}})";
+                }
+                return r;
+            }
+            if (q.find("panels(") != std::string::npos) {
+                r.body = R"({"data":{"panels":[{"name":"LIBRARY","sections":[{"items":[
+                    {"__typename":"GameItem","app":{"id":"601","title":"MultiStore Game","variants":[
+                        {"id":"6002","appStore":"EPIC","gfn":{"library":{"status":"NOT_OWNED","selected":false}}}
+                    ]}}
+                ]}]}]}})";
+                return r;
+            }
+            // Main catalog returns 601 with both STEAM & EPIC unowned initially.
+            r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[
+                {"id":"601","title":"MultiStore Game","variants":[
+                    {"id":"6001","appStore":"STEAM","gfn":{"library":{"status":"NOT_OWNED","selected":false}}},
+                    {"id":"6002","appStore":"EPIC","gfn":{"library":{"status":"NOT_OWNED","selected":false}}}
+                ]}
+            ]}}})";
+            return r;
+        });
+
+        std::vector<GfnGame> out;
+        std::string err;
+        CHECK(client.fetchCatalog("id-jwt", "NP-ABY-01", "en-US", out, err, nullptr, 50));
+        CHECK(sawNotEqualsNotOwned);
+        CHECK(myLibPages == 2);
+        CHECK(out.size() == 2);
+        // 601: STEAM is owned+selected, EPIC remains unowned (no false cross-store ownership).
+        CHECK(out[0].cmsId == "601" && out[0].owned);
+        CHECK(out[0].variants[0].appStore == "STEAM" && out[0].variants[0].owned && out[0].variants[0].selected);
+        CHECK(out[0].variants[1].appStore == "EPIC" && !out[0].variants[1].owned);
+        CHECK(toGameTile(out[0], policyForTier(GfnTier::Free), "epic").purchasable);
+        CHECK(!toGameTile(out[0], policyForTier(GfnTier::Free), "steam").purchasable);
+        // 602: added from kGfnMyLibraryQuery page 2.
+        CHECK(out[1].cmsId == "602" && out[1].owned && out[1].variants[0].appStore == "GAIJIN");
+    }
+
+    // 3. Store normalization aliases & ALS + GraphQL fetchUserAccountStores reconciliation
+    {
+        CHECK(normalizeGfnStore("gaijin_entertainment") == "gaijin");
+        CHECK(normalizeGfnStore("gaijin_net") == "gaijin");
+        CHECK(normalizeGfnStore("gaijin.net") == "gaijin");
+        CHECK(normalizeGfnStore("battle_net,blizzard,battlenet_app") == "battlenet");
+        CHECK(normalizeGfnStore("ubisoft_connect") == "ubisoft");
+        CHECK(normalizeGfnStore("gog_com") == "gog");
+        CHECK(storeToAlsPlatform("ubisoft") == "UPLAY");
+        CHECK(storeToAlsPlatform("gaijin") == "GAIJIN");
+        CHECK(storeToAlsPlatform("battlenet") == "BATTLENET");
+        CHECK(storeToAlsPlatform("ea").empty());
+        CHECK(isStoreLinkingSupported("steam") && isStoreLinkingSupported("gaijin") && isStoreLinkingSupported("battlenet"));
+        CHECK(!isStoreLinkingSupported("ea") && !isStoreLinkingSupported("nvidia"));
+
+        auth::GfnEndpoints ep;
+        ep.catalogGraphql = "https://gfn.test/graphql";
+        ep.alsBase = "https://als.test";
+        GfnClient client(ep);
+
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.url == ep.catalogGraphql) {
+                r.status = 200;
+                r.body = R"({"data":{"userAccount":{"subscriptions":[],"storesData":[
+                    {"store":"STEAM","accountLinkingData":{"userDisplayName":"SUser","expiresIn":0,"accountSyncingData":{"totalNumberOfSyncedGfnGames":100,"syncState":"SYNC_SUCCESS"}}},
+                    {"store":"EPIC","accountLinkingData":null}
+                ]}}})";
+            } else if (req.url == ep.alsBase + "/v1/linking") {
+                bool bearerOk = false;
+                for (const auto& h : req.headers) {
+                    if (h.first == "Authorization") bearerOk = (h.second == "Bearer id-tok-als");
+                }
+                if (!bearerOk) {
+                    r.status = 401;
+                    return r;
+                }
+                r.status = 200;
+                r.body = R"([
+                    {"platform":"GAIJIN","display_name":"Pilot","expires_in":-1,"synced_games":12,"sync_state":"SYNC_SUCCESS"},
+                    {"platform":"BATTLENET","display_name":"OldBnet","expires_in":-2,"synced_games":5}
+                ])";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        std::vector<std::string> stores;
+        std::vector<GfnLinkedStoreInfo> details;
+        int synced = 0;
+        std::string err;
+        CHECK(client.fetchUserAccountStores("id-tok-als", stores, err, &synced, &details));
+        CHECK(stores.size() == 3);  // steam, epic, gaijin (battlenet expires_in == -2 < -1 is unlinked)
+        CHECK(std::find(stores.begin(), stores.end(), "steam") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "epic") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "gaijin") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "battlenet") == stores.end());
+        CHECK(synced == 112);
+        CHECK(details.size() == 7);
     }
 }
 
@@ -2961,4 +3201,5 @@ void runXcloudTests() {
     testGfnCatalogAndCache();
     testCatalogComposer();
     testGfnInLibraryGenresCrossOwnedAndPrices();
+    testGfnM1LibraryAndStoreReconciliation();
 }

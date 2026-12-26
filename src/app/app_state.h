@@ -73,7 +73,10 @@ enum Command {
     kSignOutXbox,
     kSignInGfn,
     kSignOutGfn,
-    kReloadGfnLibrary
+    kReloadGfnLibrary,
+    kLinkGfnStore,
+    kSyncGfnStore,
+    kUnlinkGfnStore
 };
 
 struct AccountStatusSnapshot {
@@ -91,6 +94,10 @@ struct AccountStatusSnapshot {
     int gfnMaxSessionSeconds = 3600;
     std::string gfnProviderName;      // "ABYA", "NVIDIA", or ""
     std::vector<std::string> gfnLinkedStores;
+    std::vector<provider::GfnLinkedStoreInfo> gfnLinkedStoreDetails;
+    int gfnSyncedGamesTotal = 0;
+    int gfnLinkableStoreCount = 7;
+    provider::GfnStoreLinkStatus gfnStoreLink;
 
     std::string psboxDisplayName;
     std::string psboxUserId;
@@ -113,6 +120,8 @@ extern std::atomic<bool> g_playPending;
 extern std::atomic<bool> g_cancel;
 extern std::mutex g_argMutex;
 extern ui::GameTile g_playTile;  // what kPlay plays
+extern std::string g_gfnStoreArg;  // protected by g_argMutex (kLinkGfnStore / kSyncGfnStore / kUnlinkGfnStore)
+extern std::atomic<bool> g_gfnLinkCancel;
 void worker();
 // The worker thread started (detached), as coreStartup() does.
 void startWorker();

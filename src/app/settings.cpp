@@ -80,9 +80,14 @@ std::string normalizeGfnStore(const std::string& raw) {
             std::string tok = raw.substr(s, e - s);
             for (char& c : tok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (tok == "all") return {};
-            if (tok == "uplay") tok = "ubisoft";
+            if (tok == "uplay" || tok == "ubisoft_connect") tok = "ubisoft";
             else if (tok == "egs") tok = "epic";
-            else if (tok == "battle.net" || tok == "battle_net") tok = "battlenet";
+            else if (tok == "microsoft" || tok == "microsoft_store" || tok == "ms_store" || tok == "game_pass") tok = "xbox";
+            else if (tok == "battle.net" || tok == "battle_net" || tok == "battlenet_app" || tok == "blizzard") tok = "battlenet";
+            else if (tok == "gog_com") tok = "gog";
+            else if (tok == "gaijin_entertainment" || tok == "gaijin_net" || tok == "gaijin.net") tok = "gaijin";
+            else if (tok == "ea_app" || tok == "origin" || tok == "electronic_arts") tok = "ea";
+            else if (tok == "gfn" || tok == "none") tok = "nvidia";
             if (std::find(tokens.begin(), tokens.end(), tok) == tokens.end()) {
                 tokens.push_back(std::move(tok));
             }

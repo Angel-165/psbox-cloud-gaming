@@ -781,4 +781,17 @@ constexpr Column kGerman = {
     "In meinen Spielen ✓", // GfnUnmarkOwned
     "GFN-Anbieter", // GfnProviderLabel
     "Wählt den GeForce NOW-Anmeldeanbieter (Auto, NVIDIA direkt oder regionaler Partner wie ABYA). Zum Wechseln neu verbinden.", // AcctDescGfnProvider
+    "Synchronisieren", // GfnStoreResync
+    "Trennen", // GfnStoreUnlink
+    "Bestätigen?", // GfnStoreUnlinkConfirm
+    "Synchronisiere...", // GfnStoreSyncing
+    "Warte auf Store-Anmeldung...", // GfnStoreLinkingWait
+    "Nur Katalog", // GfnStoreCatalogOnly
+    "%s synchronisiert", // GfnStoreSyncedCount
+    "%s / %s verknüpft", // GfnStoresConnectedSummary
+    "Alle synchronisieren & aktualisieren", // GfnStoreResyncAll
+    "QR scannen oder %s öffnen und Code eingeben:", // GfnStoreLinkCodeHint
+    "Melde dich zuerst bei GeForce NOW an, um Stores zu verknüpfen.", // GfnStoreSignInRequired
+    "Abbruch...", // GfnStoreCancelling
+    "Katalog", // GfnStoreToggleCatalog
 };

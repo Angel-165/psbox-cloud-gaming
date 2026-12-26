@@ -294,6 +294,10 @@ enum class Action {
     SaveGfnSettings,
     SavePsboxDisplayName,
     RefreshGfnLibrary,
+    LinkGfnStore,
+    CancelGfnStoreLink,
+    SyncGfnStore,
+    UnlinkGfnStore,
     OpenAccountCenter,
     CancelSignIn
 };
@@ -326,6 +330,7 @@ struct UiEvent {
     std::string gfnRegion;          // SaveGfnSettings
     std::string gfnPreferredStore;  // SaveGfnSettings
     std::string gfnProvider;        // SaveGfnSettings
+    std::string gfnStoreTarget;     // LinkGfnStore / SyncGfnStore / UnlinkGfnStore (lowercase slug)
 };
 
 struct AccountUiStatus {
@@ -343,6 +348,10 @@ struct AccountUiStatus {
     int gfnMaxSessionSeconds = 3600;
     std::string gfnProviderName;
     std::vector<std::string> gfnLinkedStores;
+    std::vector<provider::GfnLinkedStoreInfo> gfnLinkedStoreDetails;
+    int gfnSyncedGamesTotal = 0;
+    int gfnLinkableStoreCount = 7;
+    provider::GfnStoreLinkStatus gfnStoreLink;
 
     std::string psboxDisplayName;
     std::string psboxUserId;
@@ -735,6 +744,7 @@ private:
     void drawHomeSupportCta(Canvas& c);
     int drawStoreBadge(Canvas& c, int rightOrLeftX, int y, int h, const std::string& storePlatform, bool alignLeft = false, int alpha = 255);
     void drawGfnStoresModal(Canvas& c, uint64_t nowMs);
+    void closeGfnStoresModalLocked(UiEvent& ev);
     void drawConsoles(Canvas& c, uint64_t nowMs);
     void drawLibrary(Canvas& c, uint64_t nowMs);
     void drawSearch(Canvas& c, uint64_t nowMs);
@@ -892,6 +902,9 @@ private:
     bool accountCenterEditing_ = false;
     bool gfnStoresModalOpen_ = false;
     int gfnStoresModalFocus_ = 0;
+    int gfnStoresModalCol_ = 0;
+    int gfnStoresChallengeFocus_ = 0;
+    std::string gfnStoresUnlinkConfirmStore_;
     uint64_t signInBrowserFeedbackUntilMs_ = 0;
     uint64_t gfnLastAutoRefreshMs_ = 0;
     Screen accountCenterReturnScreen_ = Screen::Home;
@@ -909,6 +922,13 @@ private:
     mutable std::vector<std::pair<int, Rect>> accountCenterRects_;
     mutable std::vector<std::pair<int, Rect>> gfnStoresModalRects_;
     mutable std::vector<std::pair<int, Rect>> gfnStoresLinkRects_;
+    mutable std::vector<std::pair<int, Rect>> gfnStoresToggleRects_;
+    mutable std::vector<std::pair<int, Rect>> gfnStoresSyncRects_;
+    mutable std::vector<std::pair<int, Rect>> gfnStoresUnlinkRects_;
+    mutable Rect gfnStoresModalBoxRect_{};
+    mutable Rect gfnStoresRefreshAllRect_{};
+    mutable Rect gfnStoresChallengeOpenRect_{};
+    mutable Rect gfnStoresChallengeCancelRect_{};
     mutable Rect signInBrowserBtn_{}, signInCodeRect_{}, emptyHomeCenterBtn_{}, emptyHomeLoftBtn_{}, accountCenterBackBtn_{};
     mutable Rect masterTabRects_[3]{}, subTabRects_[3]{}, masterConnectBtn_{};
     mutable Rect detailStoreRect_{}, detailFavRect_{}, detailSettingsRect_{};
@@ -957,7 +977,7 @@ private:
     int filterLanguage_ = 0;  // 0 any, 1 subtitles (or menus) in the app's language, 2 audio
     int filterPublisher_ = 0; // 0 all, 1 Xbox/Bethesda, 2 EA, 3 Ubisoft, etc.
     int filterProvider_ = 0;  // 0 all, 1 Xbox Cloud, 2 GeForce NOW
-    int filterGfnStore_ = 0;  // 0 all, 1 Steam, 2 Epic, 3 Ubisoft, 4 Xbox, 5 EA, 6 GOG
+    int filterGfnStore_ = 0;  // 0 all, 1 Steam, 2 Epic, 3 Ubisoft, 4 Xbox, 5 EA, 6 GOG, 7 Battle.net, 8 Gaijin
     // The filter whose drop-down is open (-1: none), its focus and first row.
     int filterList_ = -1, filterListIndex_ = 0, filterListTop_ = 0;
     bool ownedKnown_ = false;

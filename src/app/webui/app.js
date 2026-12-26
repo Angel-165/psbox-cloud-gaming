@@ -351,6 +351,9 @@ function switchTab(name) {
     else pollStats();
     if (typeof scheduleFpsChartResizeDraw === 'function') scheduleFpsChartResizeDraw();
   }
+  if (name === 'logs' && typeof refreshAccounts === 'function') {
+    refreshAccounts(true);
+  }
 }
 
 function switchRemapSub(mode) {
@@ -3184,6 +3187,170 @@ function updateDualScreenDashboard(data) {
   refreshAccounts();
 }
 
+let gfnStoreLinkActive = false;
+
+function renderGfnStoresSection(gfn) {
+  const sec = document.getElementById('acctGfnStoresSection');
+  if (!sec) return;
+  const connected = !!gfn.connected;
+  const link = (gfn.storeLink && typeof gfn.storeLink === 'object') ? gfn.storeLink : {};
+  gfnStoreLinkActive = !!(link.active || link.busy);
+
+  const rawDetails = Array.isArray(gfn.storeDetails) ? gfn.storeDetails : [];
+  const linkedList = Array.isArray(gfn.linkedStores) ? gfn.linkedStores : [];
+  const fallbackStores = [
+    { store: 'steam', displayName: 'Steam', linkingSupported: true },
+    { store: 'epic', displayName: 'Epic Games', linkingSupported: true },
+    { store: 'ubisoft', displayName: 'Ubisoft', linkingSupported: true },
+    { store: 'xbox', displayName: 'Xbox', linkingSupported: true },
+    { store: 'gog', displayName: 'GOG', linkingSupported: true },
+    { store: 'battlenet', displayName: 'Battle.net', linkingSupported: true },
+    { store: 'gaijin', displayName: 'Gaijin', linkingSupported: true }
+  ];
+  const details = rawDetails.length > 0 ? rawDetails : fallbackStores.map(f => ({
+    store: f.store,
+    displayName: f.displayName,
+    linked: linkedList.includes(f.store),
+    linkingSupported: f.linkingSupported,
+    syncState: '',
+    syncedGames: 0,
+    userDisplayName: ''
+  }));
+
+  let linkableTotal = Number(gfn.linkableStoreCount || 0);
+  if (linkableTotal <= 0) {
+    linkableTotal = details.filter(d => d.linkingSupported !== false).length || 7;
+  }
+  const linkedCount = details.filter(d => d.linkingSupported !== false && d.linked).length;
+  let syncedTotal = Number(gfn.syncedGamesTotal || 0);
+  if (syncedTotal <= 0) {
+    syncedTotal = details.reduce((acc, d) => acc + (d.linked ? Math.max(0, Number(d.syncedGames || 0)) : 0), 0);
+  }
+
+  const countEl = document.getElementById('acctGfnStoresCount');
+  if (countEl) countEl.textContent = linkedCount + ' / ' + linkableTotal;
+  const syncedEl = document.getElementById('acctGfnSyncedTotal');
+  if (syncedEl) syncedEl.textContent = syncedTotal + ' ' + sgTr(syncedTotal === 1 ? 'jogo' : 'jogos');
+
+  const syncAllBtn = document.getElementById('acctGfnSyncAllBtn');
+  if (syncAllBtn) syncAllBtn.disabled = !connected || gfnStoreLinkActive || linkedCount === 0;
+  const refreshBtn = document.getElementById('acctGfnRefreshBtn');
+  if (refreshBtn) refreshBtn.disabled = !connected || gfnStoreLinkActive;
+
+  const linkBox = document.getElementById('acctGfnLinkBox');
+  if (linkBox) {
+    if (link.active) {
+      linkBox.style.display = '';
+      const titleEl = document.getElementById('acctGfnLinkTitle');
+      if (titleEl) {
+        const stName = link.store ? String(link.store).toUpperCase() : 'GFN';
+        titleEl.textContent = link.cancelling
+          ? sgTr('Cancelando...')
+          : (sgTr('Vinculando') + ' ' + stName + (link.mode ? ' (' + link.mode + ')' : ''));
+      }
+      const statusEl = document.getElementById('acctGfnLinkStatus');
+      if (statusEl) statusEl.textContent = link.statusText || sgTr('Aguardando autorização...');
+      const codeRow = document.getElementById('acctGfnLinkCodeRow');
+      const codeEl = document.getElementById('acctGfnLinkCode');
+      const urlEl = document.getElementById('acctGfnLinkUrl');
+      const targetUrl = link.verificationUriComplete || link.verificationUri || '';
+      if (codeEl) {
+        codeEl.textContent = link.userCode || '';
+        codeEl.style.display = link.userCode ? '' : 'none';
+      }
+      if (urlEl) {
+        if (targetUrl) {
+          urlEl.href = targetUrl;
+          urlEl.style.display = '';
+        } else {
+          urlEl.removeAttribute('href');
+          urlEl.style.display = 'none';
+        }
+      }
+      if (codeRow) codeRow.style.display = (link.userCode || targetUrl) ? 'flex' : 'none';
+      const cancelBtn = document.getElementById('acctGfnLinkCancelBtn');
+      if (cancelBtn) cancelBtn.disabled = !!link.cancelling;
+    } else {
+      linkBox.style.display = 'none';
+    }
+  }
+
+  const errEl = document.getElementById('acctGfnLinkError');
+  if (errEl) {
+    if (!link.active && link.error) {
+      errEl.textContent = link.error;
+      errEl.style.display = '';
+    } else {
+      errEl.textContent = '';
+      errEl.style.display = 'none';
+    }
+  }
+
+  const listEl = document.getElementById('acctGfnStoresList');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  details.forEach(d => {
+    const row = document.createElement('div');
+    row.className = 'gfn-store-row' + (d.linked ? ' linked' : '');
+
+    const info = document.createElement('div');
+    info.className = 'gfn-store-info';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'gfn-store-name';
+    nameEl.textContent = d.displayName || d.store;
+    info.appendChild(nameEl);
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'gfn-store-meta';
+    if (d.linkingSupported === false) {
+      metaEl.textContent = sgTr('Apenas catálogo');
+    } else if (d.linked) {
+      const parts = [sgTr('Conectada')];
+      if (d.userDisplayName) parts.push(d.userDisplayName);
+      if (d.syncState === 'SYNC_IN_PROGRESS') parts.push(sgTr('Sincronizando...'));
+      else if (Number(d.syncedGames || 0) > 0) parts.push(String(d.syncedGames) + ' ' + sgTr('jogos'));
+      metaEl.textContent = parts.join(' · ');
+    } else {
+      metaEl.textContent = sgTr('Não conectada');
+    }
+    info.appendChild(metaEl);
+    row.appendChild(info);
+
+    const acts = document.createElement('div');
+    acts.className = 'gfn-store-actions';
+    if (d.linkingSupported !== false) {
+      if (!d.linked) {
+        const btnLink = document.createElement('button');
+        btnLink.type = 'button';
+        btnLink.className = 'btn btn-primary gfn-mini-btn';
+        btnLink.textContent = sgTr('Vincular');
+        btnLink.disabled = !connected || gfnStoreLinkActive;
+        btnLink.onclick = () => linkGfnStoreFromWeb(d.store);
+        acts.appendChild(btnLink);
+      } else {
+        const btnSync = document.createElement('button');
+        btnSync.type = 'button';
+        btnSync.className = 'btn gfn-mini-btn';
+        btnSync.textContent = sgTr('Sincronizar');
+        btnSync.disabled = !connected || gfnStoreLinkActive;
+        btnSync.onclick = () => syncGfnStoreFromWeb(d.store);
+        acts.appendChild(btnSync);
+
+        const btnUnlink = document.createElement('button');
+        btnUnlink.type = 'button';
+        btnUnlink.className = 'btn gfn-mini-btn gfn-unlink-btn';
+        btnUnlink.textContent = sgTr('Desvincular');
+        btnUnlink.disabled = !connected || gfnStoreLinkActive;
+        btnUnlink.onclick = () => unlinkGfnStoreFromWeb(d.store);
+        acts.appendChild(btnUnlink);
+      }
+    }
+    row.appendChild(acts);
+    listEl.appendChild(row);
+  });
+}
+
 function renderAccountsPanel(data) {
   if (!data || typeof data !== 'object') return;
   const xb = data.xbox || {};
@@ -3228,6 +3395,7 @@ function renderAccountsPanel(data) {
     const st = String(gfn.preferredStore || '').toUpperCase();
     gfnStoreSel.value = (st === 'ALL') ? '' : st;
   }
+  renderGfnStoresSection(gfn);
   const xboxSignin = document.getElementById('acctXboxSignin');
   if (xboxSignin) xboxSignin.style.display = xb.connected ? 'none' : '';
   const xboxSignout = document.getElementById('acctXboxSignout');
@@ -3247,7 +3415,8 @@ function renderAccountsPanel(data) {
 let _lastAcctPollMs = 0;
 function refreshAccounts(force) {
   const now = Date.now();
-  if (!force && now - _lastAcctPollMs < 2500) return;
+  const minInterval = gfnStoreLinkActive ? 900 : 2500;
+  if (!force && now - _lastAcctPollMs < minInterval) return;
   _lastAcctPollMs = now;
   fetch('/api/accounts').then(r => r.ok ? r.json() : null).then(d => {
     if (d) renderAccountsPanel(d);
@@ -3263,13 +3432,47 @@ function postAccountAction(endpoint, payload) {
     if (res && res.ok) {
       renderAccountsPanel(res);
       showToast('Alterações salvas com sucesso!');
+    } else if (res && res.error === 'busy') {
+      showToast('Servidor ocupado');
     } else {
-      showToast('Erro ao executar ação');
+      showToast((res && res.error) ? ('Erro: ' + res.error) : 'Erro ao executar ação');
     }
     return res;
   }).catch(() => {
     showToast('Erro ao executar ação');
     return null;
+  });
+}
+
+function linkGfnStoreFromWeb(store) {
+  postAccountAction('/api/accounts/gfn/stores/link', { store: store || '' }).then(res => {
+    if (res && res.ok) setTimeout(() => refreshAccounts(true), 400);
+  });
+}
+
+function syncGfnStoreFromWeb(store) {
+  const payload = store ? { store: store } : {};
+  postAccountAction('/api/accounts/gfn/stores/sync', payload).then(res => {
+    if (res && res.ok) setTimeout(() => refreshAccounts(true), 600);
+  });
+}
+
+function unlinkGfnStoreFromWeb(store) {
+  if (!store) return;
+  postAccountAction('/api/accounts/gfn/stores/unlink', { store: store }).then(res => {
+    if (res && res.ok) setTimeout(() => refreshAccounts(true), 500);
+  });
+}
+
+function cancelGfnStoreLinkFromWeb() {
+  postAccountAction('/api/accounts/gfn/stores/cancel', {}).then(() => {
+    setTimeout(() => refreshAccounts(true), 250);
+  });
+}
+
+function refreshGfnLibraryFromWeb() {
+  postAccountAction('/api/accounts/gfn/refresh', {}).then(res => {
+    if (res && res.ok) setTimeout(() => refreshAccounts(true), 600);
   });
 }
 
@@ -4232,6 +4435,11 @@ function pollStreamingState() {
     if (isDualScreen) {
       updateDualScreenDashboard(data);
       notifyDsUiReadyOnce();
+    } else {
+      const logsTab = document.getElementById('tab-logs');
+      if ((logsTab && logsTab.classList.contains('active')) || gfnStoreLinkActive) {
+        refreshAccounts(false);
+      }
     }
   }).catch(() => {
     if (isDualScreen) notifyDsUiReadyOnce();

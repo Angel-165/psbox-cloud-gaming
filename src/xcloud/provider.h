@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace xc::provider {
 
@@ -85,5 +87,41 @@ inline const char* providerDisplayName(ProviderKind kind) {
         default:                       return "Unknown";
     }
 }
+
+struct GfnLinkedStoreInfo {
+    std::string store;             // lowercase canonical PSBox slug ("steam", "ubisoft", "gaijin", ...)
+    std::string alsPlatform;       // uppercase ALS/GraphQL token ("STEAM", "UPLAY", "GAIJIN", ...)
+    std::string displayName;       // storefront display name if provided by API, else canonical label
+    bool linked = false;
+    bool linkingSupported = true;  // true for the 7 linkable stores / AccountLinkingSso||AccountGamesSyncing; false for EA/F2P
+    std::string userDisplayName;
+    std::string userIdentifier;
+    std::string syncState;         // e.g. "SYNC_SUCCESS", "SYNC_IN_PROGRESS", "SYNC_ERROR"
+    int syncedGames = 0;           // from accountSyncingData.totalNumberOfSyncedGfnGames
+    std::string syncDate;
+    int64_t expiresIn = 0;         // 0 or -1 = no expiry; < -1 = expired
+
+    bool operator==(const GfnLinkedStoreInfo& o) const {
+        return store == o.store && alsPlatform == o.alsPlatform && displayName == o.displayName &&
+               linked == o.linked && linkingSupported == o.linkingSupported &&
+               userDisplayName == o.userDisplayName && userIdentifier == o.userIdentifier &&
+               syncState == o.syncState && syncedGames == o.syncedGames &&
+               syncDate == o.syncDate && expiresIn == o.expiresIn;
+    }
+    bool operator!=(const GfnLinkedStoreInfo& o) const { return !(*this == o); }
+};
+
+struct GfnStoreLinkStatus {
+    bool active = false;
+    bool cancelling = false;
+    std::string store;             // lowercase canonical slug ("steam", "gaijin", ...)
+    std::string mode;              // "loopback" | "device_code"
+    std::string userCode;
+    std::string verificationUri;
+    std::string verificationUriComplete;
+    std::string statusText;
+    std::string error;
+    bool busy = false;
+};
 
 }  // namespace xc::provider

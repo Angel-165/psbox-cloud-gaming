@@ -94,6 +94,213 @@ void beginProviderSignIn(provider::ProviderKind provider) {
     g_command.store(provider == provider::ProviderKind::GeForceNow ? kSignInGfn : kSignInXbox);
 }
 
+void pushAccountStatusToUi() {
+    if (!g_ui) return;
+    const AccountStatusSnapshot snap = accountStatusSnapshot();
+    ui::AccountUiStatus st;
+    st.xboxConnected = snap.xboxConnected;
+    st.xboxNeedsReauth = snap.xboxNeedsReauth;
+    st.xboxGamertag = snap.xboxGamertag;
+    st.xboxXuid = snap.xboxXuid;
+    st.xboxSubscription = snap.xboxSubscription;
+    st.gfnConnected = snap.gfnConnected;
+    st.gfnNeedsReauth = snap.gfnNeedsReauth;
+    st.gfnDisplayName = snap.gfnDisplayName;
+    st.gfnUserId = snap.gfnUserId;
+    st.gfnTier = snap.gfnTier;
+    st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
+    st.gfnProviderName = snap.gfnProviderName;
+    st.gfnLinkedStores = snap.gfnLinkedStores;
+    st.gfnLinkedStoreDetails = snap.gfnLinkedStoreDetails;
+    st.gfnSyncedGamesTotal = snap.gfnSyncedGamesTotal;
+    st.gfnLinkableStoreCount = snap.gfnLinkableStoreCount;
+    st.gfnStoreLink = snap.gfnStoreLink;
+    st.psboxDisplayName = snap.psboxDisplayName;
+    st.psboxUserId = snap.psboxUserId;
+    g_ui->setAccountStatus(st);
+}
+
+bool handleAccountAction(const std::string& action, const json::Value& body, std::string& err) {
+    // Direct cancellation MUST bypass both the worker command queue and busy guards
+    // so an in-flight loopback or device-code poll unblocks immediately without deadlock.
+    if (action == "gfn_store_cancel") {
+        g_gfnLinkCancel.store(true);
+        updateAccountStatus([](AccountStatusSnapshot& s) {
+            if (s.gfnStoreLink.active) {
+                s.gfnStoreLink.cancelling = true;
+                s.gfnStoreLink.statusText = ui::tr(ui::Str::GfnStoreCancelling);
+            }
+        });
+        pushAccountStatusToUi();
+        return true;
+    }
+
+    // Remote account changes share the worker with streaming. Never
+    // let a browser click cancel a session or replace its launch.
+    if (action != "psbox_profile") {
+        const auto screen = g_ui ? g_ui->screen() : ui::Screen::Splash;
+        std::lock_guard<std::mutex> lock(g_playerMutex);
+        if (screen == ui::Screen::Launching || screen == ui::Screen::Streaming ||
+            screen == ui::Screen::Updating || screen == ui::Screen::Splash ||
+            screen == ui::Screen::SignIn || g_playPending.load() || (g_player && g_player->running())) {
+            err = "busy";
+            return false;
+        }
+    }
+
+    const bool isStoreOrAccountWorkerAction =
+        action == "gfn_store_link" || action == "gfn_store_sync" || action == "gfn_store_unlink" ||
+        action == "gfn_signin" || action == "gfn_signout" ||
+        action == "xbox_signin" || action == "xbox_signout" || action == "gfn_refresh";
+    if (isStoreOrAccountWorkerAction) {
+        const AccountStatusSnapshot snap = accountStatusSnapshot();
+        const int cmd = g_command.load();
+        if (snap.gfnStoreLink.active || snap.gfnStoreLink.busy ||
+            cmd == kLinkGfnStore || cmd == kSyncGfnStore || cmd == kUnlinkGfnStore ||
+            cmd == kReloadGfnLibrary || cmd == kSignInGfn || cmd == kSignOutGfn ||
+            cmd == kSignInXbox || cmd == kSignOutXbox) {
+            err = "busy";
+            return false;
+        }
+    }
+
+    if (action == "xbox_signin") {
+        beginProviderSignIn(provider::ProviderKind::XboxCloud);
+        return true;
+    }
+    if (action == "xbox_signout") {
+        g_command.store(kSignOutXbox);
+        return true;
+    }
+    if (action == "gfn_signin") {
+        beginProviderSignIn(provider::ProviderKind::GeForceNow);
+        return true;
+    }
+    if (action == "gfn_signout") {
+        g_command.store(kSignOutGfn);
+        return true;
+    }
+    if (action == "gfn_refresh") {
+        if (g_ui) g_ui->setLoading(true, 0, 0);
+        g_command.store(kReloadGfnLibrary);
+        return true;
+    }
+    if (action == "gfn_store_link") {
+        const std::string store = normalizeGfnStore(body["store"].str());
+        if (store.empty() || !gfn::isStoreLinkingSupported(store)) {
+            err = "invalid store";
+            return false;
+        }
+        g_gfnLinkCancel.store(false);
+        {
+            std::lock_guard<std::mutex> lock(g_argMutex);
+            g_gfnStoreArg = store;
+        }
+        updateAccountStatus([&](AccountStatusSnapshot& s) {
+            s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+            s.gfnStoreLink.active = true;
+            s.gfnStoreLink.busy = true;
+            s.gfnStoreLink.store = store;
+            s.gfnStoreLink.statusText = ui::tr(ui::Str::GfnStoreLinkingWait);
+        });
+        pushAccountStatusToUi();
+        g_command.store(kLinkGfnStore);
+        return true;
+    }
+    if (action == "gfn_store_sync") {
+        const std::string rawStore = body["store"].str();
+        const std::string store = normalizeGfnStore(rawStore);
+        if (!rawStore.empty() && (store.empty() || !gfn::isStoreLinkingSupported(store))) {
+            err = "invalid store";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_argMutex);
+            g_gfnStoreArg = store;
+        }
+        updateAccountStatus([&](AccountStatusSnapshot& s) {
+            s.gfnStoreLink.busy = true;
+            s.gfnStoreLink.store = store;
+            s.gfnStoreLink.error.clear();
+        });
+        pushAccountStatusToUi();
+        g_command.store(kSyncGfnStore);
+        return true;
+    }
+    if (action == "gfn_store_unlink") {
+        const std::string store = normalizeGfnStore(body["store"].str());
+        if (store.empty() || !gfn::isStoreLinkingSupported(store)) {
+            err = "invalid store";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_argMutex);
+            g_gfnStoreArg = store;
+        }
+        updateAccountStatus([&](AccountStatusSnapshot& s) {
+            s.gfnStoreLink.busy = true;
+            s.gfnStoreLink.store = store;
+            s.gfnStoreLink.error.clear();
+        });
+        pushAccountStatusToUi();
+        g_command.store(kUnlinkGfnStore);
+        return true;
+    }
+    if (action == "gfn_settings") {
+        std::string reg, store, prov;
+        bool storeChanged = false;
+        {
+            std::lock_guard<std::mutex> lock(g_settingsMutex);
+            if (body.has("region") && body["region"].isString()) g_settings.gfnRegion = body["region"].str();
+            if (body.has("provider") && body["provider"].isString()) {
+                g_settings.gfnProvider = normalizeGfnProvider(body["provider"].str());
+            }
+            if (body.has("preferredStore") && body["preferredStore"].isString()) {
+                const std::string norm = normalizeGfnStore(body["preferredStore"].str());
+                if (norm != g_settings.gfnPreferredStore) {
+                    g_settings.gfnPreferredStore = norm;
+                    storeChanged = true;
+                }
+            }
+            g_settings.save(settingsPath());
+            g_settingsVersion.fetch_add(1);
+            reg = g_settings.gfnRegion;
+            store = g_settings.gfnPreferredStore;
+            prov = g_settings.gfnProvider;
+        }
+        if (g_ui) g_ui->setGfnSettings(reg, store, prov);
+        if (storeChanged) updateGfnStoreFilter(store);
+        return true;
+    }
+    if (action == "psbox_profile") {
+        if (g_ui && !g_ui->gamertag().empty()) {
+            err = "Xbox gamertag is active";
+            return false;
+        }
+        std::string name = body["displayName"].str();
+        if (name.size() > 64 || name.find_first_of("\r\n") != std::string::npos) {
+            err = "invalid display name";
+            return false;
+        }
+        std::string uid;
+        {
+            std::lock_guard<std::mutex> lock(g_settingsMutex);
+            g_settings.psboxDisplayName = name;
+            g_settings.ensurePsboxUserId();
+            uid = g_settings.psboxUserId;
+            g_settings.save(settingsPath());
+        }
+        updateAccountStatus([&](AccountStatusSnapshot& s) {
+            s.psboxDisplayName = name;
+            s.psboxUserId = uid;
+        });
+        if (g_ui) g_ui->setPsboxDisplayName(name);
+        return true;
+    }
+    err = "unknown action";
+    return false;
+}
+
 std::unique_ptr<ui::ImageCache> g_images;
 crash::Previous g_lastCrash;
 bool automaticReportsEnabled() {
@@ -1319,6 +1526,44 @@ bool coreStartup() {
             gfn.set("maxSessionSeconds", snap.gfnMaxSessionSeconds);
             gfn.set("providerName", snap.gfnProviderName);
             {
+                json::Value linkedArr = json::Value::array();
+                for (const auto& s : snap.gfnLinkedStores) {
+                    linkedArr.push(json::Value(s));
+                }
+                gfn.set("linkedStores", std::move(linkedArr));
+
+                json::Value detailsArr = json::Value::array();
+                for (const auto& d : snap.gfnLinkedStoreDetails) {
+                    json::Value obj = json::Value::object();
+                    obj.set("store", d.store);
+                    obj.set("alsPlatform", d.alsPlatform);
+                    obj.set("displayName", d.displayName);
+                    obj.set("linked", d.linked);
+                    obj.set("linkingSupported", d.linkingSupported);
+                    obj.set("syncState", d.syncState);
+                    obj.set("syncedGames", d.syncedGames);
+                    obj.set("userDisplayName", d.userDisplayName);
+                    obj.set("expiresIn", d.expiresIn);
+                    detailsArr.push(std::move(obj));
+                }
+                gfn.set("storeDetails", std::move(detailsArr));
+                gfn.set("syncedGamesTotal", snap.gfnSyncedGamesTotal);
+                gfn.set("linkableStoreCount", snap.gfnLinkableStoreCount);
+
+                json::Value linkObj = json::Value::object();
+                linkObj.set("active", snap.gfnStoreLink.active);
+                linkObj.set("cancelling", snap.gfnStoreLink.cancelling);
+                linkObj.set("store", snap.gfnStoreLink.store);
+                linkObj.set("mode", snap.gfnStoreLink.mode);
+                linkObj.set("userCode", snap.gfnStoreLink.userCode);
+                linkObj.set("verificationUri", snap.gfnStoreLink.verificationUri);
+                linkObj.set("verificationUriComplete", snap.gfnStoreLink.verificationUriComplete);
+                linkObj.set("statusText", snap.gfnStoreLink.statusText);
+                linkObj.set("error", snap.gfnStoreLink.error);
+                linkObj.set("busy", snap.gfnStoreLink.busy);
+                gfn.set("storeLink", std::move(linkObj));
+            }
+            {
                 std::lock_guard<std::mutex> lock(g_settingsMutex);
                 gfn.set("region", g_settings.gfnRegion);
                 gfn.set("provider", g_settings.gfnProvider);
@@ -1344,87 +1589,7 @@ bool coreStartup() {
             out.set("psbox", std::move(psbox));
         },
         /*accountAction=*/[](const std::string& action, const json::Value& body, std::string& err) -> bool {
-            // Remote account changes share the worker with streaming. Never
-            // let a browser click cancel a session or replace its launch.
-            if (action != "psbox_profile") {
-                const auto screen = g_ui ? g_ui->screen() : ui::Screen::Splash;
-                std::lock_guard<std::mutex> lock(g_playerMutex);
-                if (screen == ui::Screen::Launching || screen == ui::Screen::Streaming ||
-                    screen == ui::Screen::Updating || screen == ui::Screen::Splash ||
-                    screen == ui::Screen::SignIn || g_playPending.load() || (g_player && g_player->running())) {
-                    err = "busy";
-                    return false;
-                }
-            }
-            if (action == "xbox_signin") {
-                beginProviderSignIn(provider::ProviderKind::XboxCloud);
-                return true;
-            }
-            if (action == "xbox_signout") {
-                g_command.store(kSignOutXbox);
-                return true;
-            }
-            if (action == "gfn_signin") {
-                beginProviderSignIn(provider::ProviderKind::GeForceNow);
-                return true;
-            }
-            if (action == "gfn_signout") {
-                g_command.store(kSignOutGfn);
-                return true;
-            }
-            if (action == "gfn_settings") {
-                std::string reg, store, prov;
-                bool storeChanged = false;
-                {
-                    std::lock_guard<std::mutex> lock(g_settingsMutex);
-                    if (body.has("region") && body["region"].isString()) g_settings.gfnRegion = body["region"].str();
-                    if (body.has("provider") && body["provider"].isString()) {
-                        g_settings.gfnProvider = normalizeGfnProvider(body["provider"].str());
-                    }
-                    if (body.has("preferredStore") && body["preferredStore"].isString()) {
-                        const std::string norm = normalizeGfnStore(body["preferredStore"].str());
-                        if (norm != g_settings.gfnPreferredStore) {
-                            g_settings.gfnPreferredStore = norm;
-                            storeChanged = true;
-                        }
-                    }
-                    g_settings.save(settingsPath());
-                    g_settingsVersion.fetch_add(1);
-                    reg = g_settings.gfnRegion;
-                    store = g_settings.gfnPreferredStore;
-                    prov = g_settings.gfnProvider;
-                }
-                if (g_ui) g_ui->setGfnSettings(reg, store, prov);
-                if (storeChanged) updateGfnStoreFilter(store);
-                return true;
-            }
-            if (action == "psbox_profile") {
-                if (g_ui && !g_ui->gamertag().empty()) {
-                    err = "Xbox gamertag is active";
-                    return false;
-                }
-                std::string name = body["displayName"].str();
-                if (name.size() > 64 || name.find_first_of("\r\n") != std::string::npos) {
-                    err = "invalid display name";
-                    return false;
-                }
-                std::string uid;
-                {
-                    std::lock_guard<std::mutex> lock(g_settingsMutex);
-                    g_settings.psboxDisplayName = name;
-                    g_settings.ensurePsboxUserId();
-                    uid = g_settings.psboxUserId;
-                    g_settings.save(settingsPath());
-                }
-                updateAccountStatus([&](AccountStatusSnapshot& s) {
-                    s.psboxDisplayName = name;
-                    s.psboxUserId = uid;
-                });
-                if (g_ui) g_ui->setPsboxDisplayName(name);
-                return true;
-            }
-            err = "unknown action";
-            return false;
+            return handleAccountAction(action, body, err);
         }
     });
     if (g_settings.webServerEnabled) {
@@ -1446,25 +1611,7 @@ bool coreStartup() {
                                                                                 : ui::LibrarySort::Recent,
                        g_settings.favorites, g_settings.wishlist, g_settings.gfnOwned);
         g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore, g_settings.gfnProvider);
-        {
-            const AccountStatusSnapshot snap = accountStatusSnapshot();
-            ui::AccountUiStatus st;
-            st.xboxConnected = snap.xboxConnected;
-            st.xboxNeedsReauth = snap.xboxNeedsReauth;
-            st.xboxGamertag = snap.xboxGamertag;
-            st.xboxXuid = snap.xboxXuid;
-            st.xboxSubscription = snap.xboxSubscription;
-            st.gfnConnected = snap.gfnConnected;
-            st.gfnNeedsReauth = snap.gfnNeedsReauth;
-            st.gfnDisplayName = snap.gfnDisplayName;
-            st.gfnUserId = snap.gfnUserId;
-            st.gfnTier = snap.gfnTier;
-            st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
-            st.gfnProviderName = snap.gfnProviderName;
-            st.psboxDisplayName = snap.psboxDisplayName;
-            st.psboxUserId = snap.psboxUserId;
-            g_ui->setAccountStatus(st);
-        }
+        pushAccountStatusToUi();
 
         // Offline Cache / Instant-Resume: immediately load cached libraries before network
         std::string cacheFile = libraryCachePath();
@@ -1621,6 +1768,10 @@ bool coreStartup() {
 void Core::dispatchUiAction(const ui::UiEvent& ev) {
     switch (ev.action) {
         case ui::Action::Play: {
+            if (accountStatusSnapshot().gfnStoreLink.active) {
+                std::string ignoredErr;
+                handleAccountAction("gfn_store_cancel", json::Value::object(), ignoredErr);
+            }
             {
                 std::lock_guard<std::mutex> lock(g_argMutex);
                 g_playTile = ev.game;
@@ -1640,6 +1791,7 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             break;
         }
         case ui::Action::SignOut:
+            g_gfnLinkCancel.store(true);
             g_cancel = true;
             g_command = kSignOut;
             break;
@@ -1867,6 +2019,7 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             break;
         }
         case ui::Action::SignOutGfn: {
+            g_gfnLinkCancel.store(true);
             g_command.store(kSignOutGfn);
             break;
         }
@@ -1905,8 +2058,40 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             break;
         }
         case ui::Action::RefreshGfnLibrary: {
-            if (g_ui) g_ui->setLoading(true, 0, 0);
-            g_command.store(kReloadGfnLibrary);
+            std::string err;
+            handleAccountAction("gfn_refresh", json::Value::object(), err);
+            break;
+        }
+        case ui::Action::LinkGfnStore: {
+            json::Value body = json::Value::object();
+            body.set("store", ev.gfnStoreTarget);
+            std::string err;
+            if (!handleAccountAction("gfn_store_link", body, err) && !err.empty() && g_ui && !shell::caps().console) {
+                g_ui->showToast(err == "busy" ? ui::tr(ui::Str::GfnStoreSyncing) : err);
+            }
+            break;
+        }
+        case ui::Action::CancelGfnStoreLink: {
+            std::string ignoredErr;
+            handleAccountAction("gfn_store_cancel", json::Value::object(), ignoredErr);
+            break;
+        }
+        case ui::Action::SyncGfnStore: {
+            json::Value body = json::Value::object();
+            if (!ev.gfnStoreTarget.empty()) body.set("store", ev.gfnStoreTarget);
+            std::string err;
+            if (!handleAccountAction("gfn_store_sync", body, err) && !err.empty() && g_ui && !shell::caps().console) {
+                g_ui->showToast(err == "busy" ? ui::tr(ui::Str::GfnStoreSyncing) : err);
+            }
+            break;
+        }
+        case ui::Action::UnlinkGfnStore: {
+            json::Value body = json::Value::object();
+            body.set("store", ev.gfnStoreTarget);
+            std::string err;
+            if (!handleAccountAction("gfn_store_unlink", body, err) && !err.empty() && g_ui && !shell::caps().console) {
+                g_ui->showToast(err == "busy" ? ui::tr(ui::Str::GfnStoreSyncing) : err);
+            }
             break;
         }
         case ui::Action::CancelSignIn: {
@@ -2869,6 +3054,7 @@ void onSystemPressure(bool terminating) {
     }
     if (terminating) {
         g_cancel = true;
+        g_gfnLinkCancel.store(true);
     } else if (g_images) {
         g_images->shrink();
     }

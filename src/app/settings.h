@@ -203,7 +203,7 @@ struct Settings {
     bool onboardingCompleted = false; // Auto-migrated true if account.json or gfn_account.json exists
     std::string gfnRegion;            // Partner's streaming region ("" = auto)
     std::string gfnProvider;          // "" = auto, "NVIDIA", "ABYA", or Alliance partner code
-    std::string gfnPreferredStore;    // "" / "all" / "steam" / "epic" / "ubisoft" / "xbox"
+    std::string gfnPreferredStore;    // "" / "all" / "steam" / "epic" / "ubisoft" / "xbox" / "ea" / "gog" / "battlenet" / "gaijin"
 
     bool ensurePsboxUserId();
     bool migrateOnboardingIfAccountExists(bool hasExistingAccount);

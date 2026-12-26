@@ -18,6 +18,7 @@
 #include "auth/account_seal.h"
 #include "auth/auth_manager.h"
 #include "auth/gfn_auth.h"
+#include "gfn/gfn_client.h"
 #include "auth/msa.h"
 #include "auth/xbox_live.h"
 #include "display/display.h"
@@ -1627,6 +1628,410 @@ static void testGfnSettingsAndIdentity() {
     }
 }
 
+static std::string makeTestJwt(int64_t exp, const std::string& idpName = "NVIDIA") {
+    auto b64u = [](const std::string& raw) {
+        std::string out(raw.size() * 4 / 3 + 8, '\0');
+        size_t outLen = 0;
+        if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(out.data()), out.size(), &outLen,
+                                  reinterpret_cast<const unsigned char*>(raw.data()), raw.size()) != 0) {
+            return std::string();
+        }
+        out.resize(outLen);
+        for (char& c : out) {
+            if (c == '+') c = '-';
+            else if (c == '/') c = '_';
+        }
+        while (!out.empty() && out.back() == '=') out.pop_back();
+        return out;
+    };
+    const std::string hdr = R"({"alg":"none"})";
+    const std::string pay = R"({"exp":)" + std::to_string(exp) + R"(,"idp_name":")" + idpName + R"("})";
+    return b64u(hdr) + "." + b64u(pay) + ".sig";
+}
+
+static void testGfnM1AuthAndAls() {
+    using namespace xc::auth;
+    using namespace xc::gfn;
+    using namespace xc::provider;
+
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    const std::string dir = "/tmp/xcloud-gfn-m1-test-" + std::to_string(platform::currentProcessId());
+    struct DirGuard {
+        std::string path;
+        ~DirGuard() { xc::fs::removeTree(path); }
+    } dirGuard{dir};
+    xc::fs::removeTree(dir);
+    xc::fs::makeDirs(dir);
+
+    // 1. Default GfnEndpoints values per SPEC §3.2
+    {
+        GfnEndpoints def;
+        CHECK(def.catalogGraphql == "https://apps.gxn.nvidia.com/graphql");
+        CHECK(def.catalogGraphqlFallback == "https://games.geforce.com/graphql");
+        CHECK(def.alsBase == "https://als.geforcenow.com");
+        CHECK(def.alsClientId == "gfn-pc");
+    }
+
+    // 2. Legacy gfn_account.json clientId persistence & fallback + unexpired idToken preservation
+    {
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        const std::string unexpiredIdJwt = makeTestJwt(now + 14400, "Abya");
+
+        // 2a. Legacy file WITH explicit clientId must send that clientId on refresh/acquireClientToken,
+        // even when GfnEndpoints has a different default clientId.
+        const std::string legacyWithCid = dir + "/legacy_with_cid.json";
+        json::Value doc = json::Value::object();
+        doc.set("version", 1);
+        doc.set("clientId", "legacy-abya-cid");
+        doc.set("userId", "sub-legacy-1");
+        doc.set("accessToken", "expired-at");
+        doc.set("refreshToken", "");
+        doc.set("idToken", unexpiredIdJwt);
+        doc.set("clientToken", "ct-legacy");
+        doc.set("deviceId", std::string(64, 'a'));
+        doc.set("expiresAt", now - 60);  // 1h accessToken expired, 4h idToken still valid
+        doc.set("streamingBaseUrl", "https://prod.aby.geforcenow.nvidiagrid.net");
+        CHECK(platform::writeFileAtomic(legacyWithCid, doc.dump()));
+
+        GfnEndpoints ep;
+        ep.clientId = "new-default-cid";
+        ep.tokenUrl = "https://gfn.test/token";
+        ep.clientTokenUrl = "https://gfn.test/client_token";
+
+        GfnAuthManager am(legacyWithCid, ep);
+        CHECK(am.profile().clientId == "legacy-abya-cid");
+        CHECK(am.profile().providerName == "ABYA");
+        CHECK(am.profile().alsToken() == unexpiredIdJwt);
+
+        std::string seenTokenClientId;
+        std::string seenCtHeaderClientId;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.url == ep.tokenUrl) {
+                seenTokenClientId = gfnQueryParam("?" + req.body, "client_id");
+                r.status = 200;
+                r.body = R"({"access_token":"renewed-at","expires_in":3600})";
+            } else if (req.url == ep.clientTokenUrl) {
+                for (const auto& h : req.headers) {
+                    if (h.first == "nv-client-id") seenCtHeaderClientId = h.second;
+                }
+                r.status = 200;
+                r.body = R"({"client_token":"ct-legacy-2"})";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        std::string err;
+        CHECK(am.ensureFresh(err));
+        CHECK(seenTokenClientId == "legacy-abya-cid");
+        CHECK(seenCtHeaderClientId == "legacy-abya-cid");
+        CHECK(am.profile().idToken == unexpiredIdJwt);
+        CHECK(am.profile().clientToken == "ct-legacy-2");
+
+        // Reload sealed file and verify clientId + linkedStoreDetails persist
+        std::vector<GfnLinkedStoreInfo> details(1);
+        details[0].store = "steam";
+        details[0].alsPlatform = "STEAM";
+        details[0].displayName = "Steam";
+        details[0].linked = true;
+        details[0].syncedGames = 304;
+        am.setLinkedStoreDetails(details);
+
+        GfnAuthManager reloaded(legacyWithCid, ep);
+        CHECK(reloaded.profile().clientId == "legacy-abya-cid");
+        CHECK(reloaded.profile().linkedStores == (std::vector<std::string>{"steam"}));
+        CHECK(reloaded.profile().linkedStoreDetails.size() == 1);
+        CHECK(reloaded.profile().linkedStoreDetails[0].syncedGames == 304);
+
+        // 2b. Legacy file WITHOUT clientId falls back to endpoints_.clientId,
+        // and when refreshToken & clientToken are empty, unexpired idToken is NEVER wiped.
+        const std::string legacyNoCid = dir + "/legacy_no_cid.json";
+        json::Value doc2 = json::Value::object();
+        doc2.set("version", 1);
+        doc2.set("userId", "sub-legacy-2");
+        doc2.set("accessToken", "expired-at");
+        doc2.set("refreshToken", "");
+        doc2.set("idToken", unexpiredIdJwt);
+        doc2.set("expiresAt", now - 10);
+        CHECK(platform::writeFileAtomic(legacyNoCid, doc2.dump()));
+
+        GfnAuthManager noCidMgr(legacyNoCid, ep);
+        CHECK(noCidMgr.ensureFresh(err));
+        CHECK(noCidMgr.signedIn());
+        CHECK(!noCidMgr.lastAuthRejected());
+        CHECK(noCidMgr.profile().idToken == unexpiredIdJwt);
+
+        // Even with forceRefresh=true when refreshToken is empty, unexpired idToken is preserved and not rejected.
+        CHECK(!noCidMgr.ensureFresh(err, /*forceRefresh=*/true));
+        CHECK(!noCidMgr.lastAuthRejected());
+        CHECK(noCidMgr.profile().idToken == unexpiredIdJwt);
+    }
+
+    // 3. Guarded catalogGraphqlFallback: only fires when catalogGraphql is default or fallback is overridden
+    {
+        // 3a. Mock only overrides catalogGraphql -> must NOT fall back to live games.geforce.com
+        GfnEndpoints onlyPrimary;
+        onlyPrimary.catalogGraphql = "https://mock-primary.test/graphql";
+        onlyPrimary.cloudMatchBase = "https://mock-cloud.test";
+        GfnClient c1(onlyPrimary);
+
+        std::vector<std::string> hitUrls;
+        net::setTestTransport([&](const net::Request& req) {
+            hitUrls.push_back(req.url);
+            net::Response r;
+            if (req.url == onlyPrimary.cloudMatchBase + "/v2/serverInfo") {
+                r.status = 200;
+                r.body = R"({"requestStatus":{"serverId":"NP-TEST","statusCode":1}})";
+            } else {
+                r.status = 500;
+            }
+            return r;
+        });
+
+        std::vector<GfnGame> games;
+        std::string err;
+        CHECK(!c1.fetchCatalog("tok", "NP-TEST", "en-US", games, err));
+        CHECK(std::find(hitUrls.begin(), hitUrls.end(), onlyPrimary.catalogGraphqlFallback) == hitUrls.end());
+
+        // 3b. Override both -> primary failure falls back to catalogGraphqlFallback
+        GfnEndpoints withFallback;
+        withFallback.catalogGraphql = "https://mock-primary.test/graphql";
+        withFallback.catalogGraphqlFallback = "https://mock-fallback.test/graphql";
+        withFallback.cloudMatchBase = "https://mock-cloud.test";
+        GfnClient c2(withFallback);
+
+        bool hitFallback = false;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.url == withFallback.catalogGraphql) {
+                r.status = 502;
+            } else if (req.url == withFallback.catalogGraphqlFallback) {
+                hitFallback = true;
+                r.status = 200;
+                auto b = json::parse(req.body);
+                if (b && (*b)["query"].str().find("panels(") != std::string::npos) {
+                    r.body = R"({"data":{"panels":[]}})";
+                } else if (b && (*b)["query"].str().find("AppFilterFields!") != std::string::npos) {
+                    r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[]}}})";
+                } else {
+                    r.body = R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[{"id":"77","title":"Fallback Game","variants":[{"id":"7701","appStore":"STEAM"}]}]}}})";
+                }
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        CHECK(c2.fetchCatalog("tok", "NP-TEST", "en-US", games, err));
+        CHECK(hitFallback && games.size() == 1 && games[0].cmsId == "77");
+    }
+
+    // 4. ALS Bearer enforcement + desktop loopback whitelist + /favicon.ico + ?platform callback + sync/unlink
+    {
+        GfnEndpoints ep;
+        ep.alsBase = "https://als.test";
+        ep.alsClientId = "gfn-pc";
+        GfnClient client(ep);
+
+        bool sawWhitelistedPort = false;
+        bool sawSyncPost = false;
+        bool sawDeleteUnlink = false;
+        int syncChecks = 0;
+
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            // Enforce Authorization: Bearer <idToken> (reject GFNJWT or wrong token)
+            std::string authHdr;
+            for (const auto& h : req.headers) {
+                if (h.first == "Authorization") authHdr = h.second;
+            }
+            if (authHdr != "Bearer id-tok-als") {
+                r.status = 401;
+                r.body = R"({"error":"unauthorized"})";
+                return r;
+            }
+
+            if (req.method == "GET" && req.url.find(ep.alsBase + "/v1/login_url?") == 0) {
+                const std::string redir = gfnQueryParam(req.url, "redirect_uri");
+                for (uint16_t p : {2259, 6460, 7119, 8870, 9096}) {
+                    if (redir == "http://localhost:" + std::to_string(p) + "/") sawWhitelistedPort = true;
+                }
+                CHECK(gfnQueryParam(req.url, "platform") == "STEAM");
+                CHECK(gfnQueryParam(req.url, "client_id") == "gfn-pc");
+                r.status = 200;
+                r.body = R"({"login_url":"https://store.auth.test/steam"})";
+            } else if (req.method == "GET" && req.url == ep.alsBase + "/v1/linking/STEAM") {
+                r.status = 200;
+                const char* syncSt = (++syncChecks == 1) ? "SYNC_SUCCESS" : "SYNC_SUCCESS";
+                r.body = std::string(R"({"platform":"STEAM","display_name":"SteamPlayer","expires_in":0,"sync_state":")") +
+                         syncSt + R"(","synced_games":42})";
+            } else if (req.method == "POST" && req.url == ep.alsBase + "/v1/sync/STEAM") {
+                sawSyncPost = true;
+                r.status = 202;
+                r.body = R"({})";
+            } else if (req.method == "DELETE" && req.url == ep.alsBase + "/v1/linking/STEAM") {
+                sawDeleteUnlink = true;
+                r.status = 204;
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        net::socketsInit();
+        std::thread browserThread;
+        GfnAlsChallenge seenCh;
+        std::string err;
+
+        bool ok = client.linkStore(
+            "id-tok-als", "steam", /*allowLoopback=*/true,
+            [&](const GfnAlsChallenge& ch) { seenCh = ch; },
+            [&](const std::string& url) {
+                CHECK(url == "https://store.auth.test/steam");
+                browserThread = std::thread([port = seenCh.loopbackPort] {
+                    std::string cerr;
+                    // 1. /favicon.ico must receive 404 while listener continues waiting
+                    {
+                        net::Socket s = net::connectTcpSocket("127.0.0.1", port, 3000, cerr);
+                        if (s.valid()) {
+                            const char favReq[] = "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                            net::sendNoSignal(s, favReq, sizeof(favReq) - 1);
+                            char buf[512];
+                            net::recvSocket(s, buf, sizeof(buf));
+                            net::closeSocket(s);
+                        }
+                    }
+                    // 2. ALS callback with ?platform=...&display_name=...&expires_in=... (no code param)
+                    {
+                        net::Socket s = net::connectTcpSocket("127.0.0.1", port, 3000, cerr);
+                        if (s.valid()) {
+                            const char cbReq[] =
+                                "GET /?platform=STEAM&display_name=SteamPlayer&expires_in=0 HTTP/1.1\r\n"
+                                "Host: localhost\r\nConnection: close\r\n\r\n";
+                            net::sendNoSignal(s, cbReq, sizeof(cbReq) - 1);
+                            char buf[1024];
+                            net::recvSocket(s, buf, sizeof(buf));
+                            net::closeSocket(s);
+                        }
+                    }
+                });
+                return true;
+            },
+            err, nullptr, 5000);
+        if (browserThread.joinable()) browserThread.join();
+
+        CHECK(ok);
+        CHECK(seenCh.mode == "loopback");
+        CHECK(seenCh.store == "steam" && seenCh.alsPlatform == "STEAM");
+        CHECK(sawWhitelistedPort);
+        CHECK(sawSyncPost);
+        CHECK(client.unlinkStore("id-tok-als", "steam", err));
+        CHECK(sawDeleteUnlink);
+
+        // Wrong token / auth scheme rejected cleanly
+        std::vector<GfnLinkedStoreInfo> alsOut;
+        CHECK(!client.fetchAlsLinkedStores("wrong-tok", alsOut, err));
+
+        // Loopback ?error=... callback fails cleanly
+        std::thread errThread;
+        uint16_t errPort = 0;
+        bool errOk = client.linkStore(
+            "id-tok-als", "steam", /*allowLoopback=*/true,
+            [&](const GfnAlsChallenge& ch) { errPort = ch.loopbackPort; },
+            [&](const std::string&) {
+                errThread = std::thread([errPort] {
+                    std::string cerr;
+                    net::Socket s = net::connectTcpSocket("127.0.0.1", errPort, 3000, cerr);
+                    if (s.valid()) {
+                        const char cbReq[] =
+                            "GET /?error=access_denied&error_description=Cancelled%20by%20user HTTP/1.1\r\n"
+                            "Host: localhost\r\nConnection: close\r\n\r\n";
+                        net::sendNoSignal(s, cbReq, sizeof(cbReq) - 1);
+                        char buf[1024];
+                        net::recvSocket(s, buf, sizeof(buf));
+                        net::closeSocket(s);
+                    }
+                });
+                return true;
+            },
+            err, nullptr, 5000);
+        if (errThread.joinable()) errThread.join();
+        CHECK(!errOk);
+        CHECK(err.find("access_denied") != std::string::npos);
+    }
+
+    // 5. ALS device-code flow (fallback when openUrl fails + console mode) + slow_down + sync polling
+    {
+        GfnEndpoints ep;
+        ep.alsBase = "https://als.test";
+        ep.alsClientId = "gfn-pc";
+        GfnClient client(ep);
+
+        int tokenPolls = 0;
+        int syncStatusChecks = 0;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            if (req.method == "GET" && req.url.find(ep.alsBase + "/v1/login_url?") == 0) {
+                r.status = 200;
+                r.body = R"({"login_url":"https://store.auth.test/gaijin"})";
+            } else if (req.method == "POST" && req.url == ep.alsBase + "/v1/login_url") {
+                auto b = json::parse(req.body);
+                CHECK(b && (*b)["platform"].str() == "GAIJIN" && (*b)["client_id"].str() == "gfn-pc");
+                r.status = 200;
+                r.body = R"({"device_code":"dc-gj-1","user_code":"GJ-4242","verification_uri":"https://geforcenow.com/connect","verification_uri_complete":"https://geforcenow.com/connect?code=GJ-4242","expires_in":30,"interval":1})";
+            } else if (req.method == "POST" && req.url == ep.alsBase + "/v1/token") {
+                ++tokenPolls;
+                if (tokenPolls == 1) {
+                    r.status = 400;
+                    r.body = R"({"error":"authorization_pending"})";
+                } else if (tokenPolls == 2) {
+                    r.status = 400;
+                    r.body = R"({"error":"slow_down"})";
+                } else {
+                    r.status = 200;
+                    r.body = R"({"status":"linked"})";
+                }
+            } else if (req.method == "GET" && req.url == ep.alsBase + "/v1/linking/GAIJIN") {
+                r.status = 200;
+                ++syncStatusChecks;
+                const char* st = (syncStatusChecks == 2) ? "SYNC_IN_PROGRESS" : "SYNC_SUCCESS";
+                r.body = std::string(R"({"platform":"GAIJIN","display_name":"Pilot","expires_in":-1,"sync_state":")") +
+                         st + R"(","synced_games":18})";
+            } else if (req.method == "POST" && req.url == ep.alsBase + "/v1/sync/GAIJIN") {
+                r.status = 202;
+                r.body = R"({})";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        std::vector<std::string> modes;
+        GfnAlsChallenge dcCh;
+        std::string err;
+        // Loopback enabled but openUrl returns false -> falls back cleanly to device_code
+        bool ok = client.linkStore(
+            "id-tok-als", "gaijin", /*allowLoopback=*/true,
+            [&](const GfnAlsChallenge& ch) {
+                modes.push_back(ch.mode);
+                if (ch.mode == "device_code") dcCh = ch;
+            },
+            [](const std::string&) { return false; },
+            err, nullptr, 5000);
+        CHECK(ok);
+        CHECK(modes.size() == 2 && modes[0] == "loopback" && modes[1] == "device_code");
+        CHECK(dcCh.userCode == "GJ-4242");
+        CHECK(dcCh.verificationUri == "https://geforcenow.com/connect");
+        CHECK(tokenPolls == 3);
+        CHECK(syncStatusChecks >= 3);
+    }
+}
+
 void runAuthTests() {
     testLoginCountry();
     testPlaytimeLimit();
@@ -1641,4 +2046,5 @@ void runAuthTests() {
     testProviderPolicy();
     testGfnAuthManager();
     testGfnSettingsAndIdentity();
+    testGfnM1AuthAndAls();
 }

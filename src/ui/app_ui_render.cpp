@@ -34,6 +34,8 @@ extern const unsigned char xc_icon_store_gog_png[];
 extern const std::size_t xc_icon_store_gog_png_size;
 extern const unsigned char xc_icon_store_battlenet_png[];
 extern const std::size_t xc_icon_store_battlenet_png_size;
+extern const unsigned char xc_icon_store_gaijin_png[];
+extern const std::size_t xc_icon_store_gaijin_png_size;
 
 namespace xc::ui {
 
@@ -48,6 +50,7 @@ bool embeddedStoreIconBytes(const std::string& tok, const unsigned char*& outDat
     if (tok == "ea") { outData = ::xc_icon_store_ea_png; outSize = ::xc_icon_store_ea_png_size; return true; }
     if (tok == "gog") { outData = ::xc_icon_store_gog_png; outSize = ::xc_icon_store_gog_png_size; return true; }
     if (tok == "battlenet") { outData = ::xc_icon_store_battlenet_png; outSize = ::xc_icon_store_battlenet_png_size; return true; }
+    if (tok == "gaijin") { outData = ::xc_icon_store_gaijin_png; outSize = ::xc_icon_store_gaijin_png_size; return true; }
     return false;
 }
 
@@ -166,8 +169,21 @@ bool AppUi::needsRedraw(uint64_t nowMs) const {
     // A desktop's toast came or went (the PS5 sends system notifications).
     if (platform::toastsEnabled() && platform::toasts().version(nowMs) != toastsDrawn_) return true;
     // Spinners keep moving (about 30 fps is enough).
+    bool gfnStoreBusy = false;
+    if (screen_ == Screen::AccountCenter && gfnStoresModalOpen_) {
+        if (accountStatus_.gfnStoreLink.active) {
+            gfnStoreBusy = true;
+        } else {
+            for (const auto& st : accountStatus_.gfnLinkedStoreDetails) {
+                if (st.syncState == "SYNC_IN_PROGRESS") {
+                    gfnStoreBusy = true;
+                    break;
+                }
+            }
+        }
+    }
     bool spinner = screen_ == Screen::Splash || screen_ == Screen::SignIn || screen_ == Screen::Launching ||
-                   screen_ == Screen::Updating ||
+                   screen_ == Screen::Updating || gfnStoreBusy ||
                    (screen_ == Screen::Settings && ((tester_ == Tester::SignInCheck && signInCheck_.running) ||
                                                     (tester_ == Tester::NetworkTest && networkTest_.running)));
 #if defined(XC_TARGET_WEBOS)
@@ -317,6 +333,7 @@ int AppUi::drawStoreBadge(Canvas& c, int rightOrLeftX, int y, int h, const std::
     else if (tok == "ea") monogram = "EA";
     else if (tok == "gog") monogram = "G";
     else if (tok == "battlenet") monogram = "B";
+    else if (tok == "gaijin") monogram = "GJ";
     const float r = iconSz * 0.45f;
     c.fillCircle(bx + iconSz * 0.5f, y + iconSz * 0.5f, r, rgba(28, 36, 48, (230 * alpha) / 255));
     c.strokeCircle(bx + iconSz * 0.5f, y + iconSz * 0.5f, r, 1.5f, rgba(226, 232, 240, (180 * alpha) / 255));
@@ -3955,65 +3972,305 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
 }
 
 void AppUi::drawGfnStoresModal(Canvas& c, uint64_t nowMs) {
-    (void)nowMs;
     gfnStoresModalRects_.clear();
+    gfnStoresToggleRects_.clear();
     gfnStoresLinkRects_.clear();
+    gfnStoresSyncRects_.clear();
+    gfnStoresUnlinkRects_.clear();
+    gfnStoresRefreshAllRect_ = {};
+    gfnStoresChallengeOpenRect_ = {};
+    gfnStoresChallengeCancelRect_ = {};
 
     c.fillRect({0, 0, kW, kH}, rgba(0, 0, 0, 175));
     constexpr int kCount = static_cast<int>(std::size(kGfnStoreChoices));
-    const int mw = compact43_ ? 920 : 860;
-    const int rowH = 58;
-    const int rowGap = 10;
-    const int mh = 128 + kCount * rowH + (kCount - 1) * rowGap + 74;
+    const int mw = compact43_ ? 1080 : 1060;
+    const int rowH = 54;
+    const int rowGap = 7;
+    const int mh = 108 + kCount * rowH + (kCount - 1) * rowGap + 74;
     const int mx = (kW - mw) / 2;
     const int my = (kH - mh) / 2 - 20;
-    c.fillRect({mx, my, mw, mh}, rgba(24, 28, 34, 252), 20);
-    c.strokeRect({mx, my, mw, mh}, rgba(118, 185, 0, 145), 2, 20);
+    gfnStoresModalBoxRect_ = {mx, my, mw, mh};
+    c.fillRect(gfnStoresModalBoxRect_, rgba(24, 28, 34, 252), 20);
+    c.strokeRect(gfnStoresModalBoxRect_, rgba(118, 185, 0, 145), 2, 20);
 
-    fonts_.bold.draw(c, tr(Str::GfnStoresTitle), mx + 36, my + 30, 32, kWhite);
-    fonts_.regular.drawTruncated(c, tr(Str::AcctDescGfnStores), mx + 36, my + 72, 18, mw - 72, kGray);
+    // Header
+    fonts_.bold.draw(c, tr(Str::GfnStoresTitle), mx + 36, my + 24, 30, kWhite);
 
-    int ry = my + 114;
+    int linkableTotal = accountStatus_.gfnLinkableStoreCount > 0 ? accountStatus_.gfnLinkableStoreCount : 0;
+    int linkedCount = 0;
+    int syncedTotal = accountStatus_.gfnSyncedGamesTotal;
+    int summedSynced = 0;
+    int computedLinkable = 0;
+    for (int i = 0; i < kCount; ++i) {
+        const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[i]);
+        const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+        const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+        if (linkable) ++computedLinkable;
+        if (linkable && isGfnStoreLinkedStatus(accountStatus_, slug)) ++linkedCount;
+        if (detail && detail->syncedGames > 0) summedSynced += detail->syncedGames;
+    }
+    if (linkableTotal <= 0) linkableTotal = computedLinkable > 0 ? computedLinkable : 7;
+    if (syncedTotal <= 0 && summedSynced > 0) syncedTotal = summedSynced;
+
+    std::string summaryTxt = trf(Str::GfnStoresConnectedSummary, std::to_string(linkedCount), std::to_string(linkableTotal));
+    if (syncedTotal > 0) {
+        summaryTxt += "  •  " + trf(Str::GfnStoreSyncedCount, std::to_string(syncedTotal));
+    }
+    {
+        const int sw = fonts_.semibold.measure(summaryTxt, 16) + 28;
+        Rect pill{mx + mw - 36 - sw, my + 26, sw, 32};
+        c.fillRect(pill, linkedCount > 0 ? rgba(118, 185, 0, 42) : rgba(255, 255, 255, 18), 16);
+        c.strokeRect(pill, linkedCount > 0 ? rgba(163, 230, 53, 145) : rgba(255, 255, 255, 55), 1, 16);
+        fonts_.semibold.draw(c, summaryTxt, pill.x + 14, fonts_.semibold.centeredY(pill.y, pill.h, 16), 16,
+                             linkedCount > 0 ? rgba(217, 249, 157) : kGray);
+    }
+
+    const auto& link = accountStatus_.gfnStoreLink;
+    if (link.active) {
+        const std::string storeLabel = gfnStoreDisplayName(link.store);
+        const int topY = my + 96;
+        c.fillRect({mx + 32, topY - 12, mw - 64, 1}, rgba(255, 255, 255, 28));
+
+        // Store badge + heading
+        const int bsz = drawStoreBadge(c, mx + 44, topY + 8, 36, link.store, true, 255);
+        fonts_.bold.draw(c, storeLabel + " — " + tr(Str::GfnStoreLinkAccount),
+                         mx + 44 + bsz + 14, fonts_.bold.centeredY(topY + 8, 36, 24), 24, kWhite);
+
+        const bool isLoopback = (link.mode == "loopback");
+        const std::string qrTarget = !link.verificationUriComplete.empty() ? link.verificationUriComplete : link.verificationUri;
+        const bool showDevice = !isLoopback && (!link.userCode.empty() || !qrTarget.empty());
+        const bool canOpenBrowser = (caps_.openUrl || platform::hasTouchscreen()) && !qrTarget.empty();
+
+        if (showDevice) {
+            const int leftX = mx + 48;
+            const int leftW = mw - 420;
+            const std::string uriShown = link.verificationUri.empty() ? std::string("geforcenow.com/connect") : link.verificationUri;
+            const std::string hint = trf(Str::GfnStoreLinkCodeHint, uriShown);
+            fonts_.regular.drawTruncated(c, hint, leftX, topY + 72, 20, leftW, kGray);
+
+            if (!link.userCode.empty()) {
+                Rect codeBox{leftX, topY + 114, std::min(leftW, 420), 84};
+                c.fillRect(codeBox, rgba(16, 24, 16, 225), 14);
+                c.strokeRect(codeBox, rgba(118, 185, 0, 180), 2, 14);
+                const int cw = fonts_.bold.measure(link.userCode, 40);
+                fonts_.bold.draw(c, link.userCode, codeBox.x + (codeBox.w - cw) / 2,
+                                 fonts_.bold.centeredY(codeBox.y, codeBox.h, 40), 40, rgba(217, 249, 157));
+            }
+
+            // Spinner + status text
+            drawSpinner(c, static_cast<float>(leftX + 18), static_cast<float>(topY + 236), 14.0f, nowMs);
+            const std::string stMsg = link.cancelling
+                                          ? std::string(tr(Str::GfnStoreCancelling))
+                                          : (!link.statusText.empty() ? link.statusText : std::string(tr(Str::GfnStoreLinkingWait)));
+            fonts_.regular.drawTruncated(c, stMsg, leftX + 44, topY + 224, 19, leftW - 44, kWhite);
+
+            // Buttons row
+            const int btnY = topY + 292;
+            int bx = leftX;
+            if (canOpenBrowser) {
+                const std::string openLbl = tr(Str::OpenInBrowser);
+                const int bw = std::max(220, fonts_.semibold.measure(openLbl, 18) + 40);
+                gfnStoresChallengeOpenRect_ = {bx, btnY, bw, 48};
+                const bool f0 = (gfnStoresChallengeFocus_ == 0);
+                c.fillRect(gfnStoresChallengeOpenRect_, f0 ? rgba(118, 185, 0, 210) : rgba(118, 185, 0, 56), 10);
+                c.strokeRect(gfnStoresChallengeOpenRect_, f0 ? kWhite : rgba(163, 230, 53, 180), f0 ? 2 : 1, 10);
+                const int lw = fonts_.semibold.measure(openLbl, 18);
+                fonts_.semibold.draw(c, openLbl, bx + (bw - lw) / 2,
+                                     fonts_.semibold.centeredY(btnY, 48, 18), 18, f0 ? rgba(12, 20, 8) : kWhite);
+                bx += bw + 16;
+            }
+            {
+                const std::string cancelLbl = link.cancelling ? std::string(tr(Str::GfnStoreCancelling)) : std::string(tr(Str::Cancel));
+                const int cw = std::max(150, fonts_.semibold.measure(cancelLbl, 18) + 40);
+                gfnStoresChallengeCancelRect_ = {bx, btnY, cw, 48};
+                const bool f1 = !canOpenBrowser || (gfnStoresChallengeFocus_ == 1);
+                c.fillRect(gfnStoresChallengeCancelRect_, f1 ? rgba(220, 38, 38, 195) : rgba(255, 255, 255, 24), 10);
+                c.strokeRect(gfnStoresChallengeCancelRect_, f1 ? kWhite : rgba(255, 255, 255, 80), f1 ? 2 : 1, 10);
+                const int lw = fonts_.semibold.measure(cancelLbl, 18);
+                fonts_.semibold.draw(c, cancelLbl, bx + (cw - lw) / 2,
+                                     fonts_.semibold.centeredY(btnY, 48, 18), 18, kWhite);
+            }
+
+            if (!qrTarget.empty()) {
+                drawQr(c, qrTarget, mx + mw - 48, topY + 64, 290);
+            }
+        } else {
+            // Desktop loopback (or generic wait) state
+            drawSpinner(c, static_cast<float>(mx + mw / 2), static_cast<float>(topY + 150), 34.0f, nowMs);
+            const std::string waitTxt = link.cancelling ? std::string(tr(Str::GfnStoreCancelling))
+                                                        : std::string(tr(Str::GfnStoreLinkingWait));
+            const int ww = fonts_.semibold.measure(waitTxt, 24);
+            fonts_.semibold.draw(c, waitTxt, mx + (mw - ww) / 2, topY + 216, 24, kWhite);
+            if (!link.statusText.empty()) {
+                const std::string fit = fonts_.regular.fit(link.statusText, 18, mw - 120);
+                const int fw = fonts_.regular.measure(fit, 18);
+                fonts_.regular.draw(c, fit, mx + (mw - fw) / 2, topY + 256, 18, kGray);
+            }
+            const int btnY = topY + 320;
+            const std::string cancelLbl = link.cancelling ? std::string(tr(Str::GfnStoreCancelling)) : std::string(tr(Str::Cancel));
+            const int cw = std::max(180, fonts_.semibold.measure(cancelLbl, 19) + 48);
+            const int openW = canOpenBrowser ? std::max(240, fonts_.semibold.measure(tr(Str::OpenInBrowser), 19) + 40) : 0;
+            const int totalBtnsW = canOpenBrowser ? (openW + 16 + cw) : cw;
+            int bx = mx + (mw - totalBtnsW) / 2;
+            if (canOpenBrowser) {
+                const std::string openLbl = tr(Str::OpenInBrowser);
+                gfnStoresChallengeOpenRect_ = {bx, btnY, openW, 50};
+                const bool f0 = (gfnStoresChallengeFocus_ == 0);
+                c.fillRect(gfnStoresChallengeOpenRect_, f0 ? rgba(118, 185, 0, 210) : rgba(118, 185, 0, 56), 10);
+                c.strokeRect(gfnStoresChallengeOpenRect_, f0 ? kWhite : rgba(163, 230, 53, 180), f0 ? 2 : 1, 10);
+                const int lw = fonts_.semibold.measure(openLbl, 19);
+                fonts_.semibold.draw(c, openLbl, bx + (openW - lw) / 2,
+                                     fonts_.semibold.centeredY(btnY, 50, 19), 19, f0 ? rgba(12, 20, 8) : kWhite);
+                bx += openW + 16;
+            }
+            gfnStoresChallengeCancelRect_ = {bx, btnY, cw, 50};
+            const bool f1 = !canOpenBrowser || (gfnStoresChallengeFocus_ == 1);
+            c.fillRect(gfnStoresChallengeCancelRect_, f1 ? rgba(220, 38, 38, 195) : rgba(255, 255, 255, 24), 10);
+            c.strokeRect(gfnStoresChallengeCancelRect_, f1 ? kWhite : rgba(255, 255, 255, 80), f1 ? 2 : 1, 10);
+            const int lw = fonts_.semibold.measure(cancelLbl, 19);
+            fonts_.semibold.draw(c, cancelLbl, bx + (cw - lw) / 2,
+                                 fonts_.semibold.centeredY(btnY, 50, 19), 19, kWhite);
+        }
+
+        drawHints(c, {{kIconCross, tr(Str::Select)}, {kIconCircle, tr(Str::Cancel)}});
+        return;
+    }
+
+    // Subtitle / error / sign-in banner
+    if (!link.error.empty()) {
+        fonts_.regular.drawTruncated(c, link.error, mx + 36, my + 66, 17, mw - 72, rgba(252, 165, 165));
+    } else if (accountStatusInitialized_ && !accountStatus_.gfnConnected) {
+        fonts_.regular.drawTruncated(c, tr(Str::GfnStoreSignInRequired), mx + 36, my + 66, 17, mw - 72, rgba(253, 224, 71));
+    } else {
+        fonts_.regular.drawTruncated(c, tr(Str::AcctDescGfnStores), mx + 36, my + 66, 17, mw - 72, kGray);
+    }
+
+    int ry = my + 104;
     for (int i = 0; i < kCount; ++i) {
         const char* tok = kGfnStoreChoices[i];
+        const std::string slug = gfnStoreTokenLower(tok);
+        const auto* detail = findGfnStoreDetail(accountStatus_, slug);
         const bool enabled = isGfnStoreEnabledInCsv(gfnPreferredStore_, tok);
-        const bool linked = isGfnStoreLinked(accountStatus_.gfnLinkedStores, tok);
-        const bool focused = (i == gfnStoresModalFocus_);
+        const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
+        const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+        const bool syncing = detail && detail->syncState == "SYNC_IN_PROGRESS";
+        const int syncedGames = detail ? detail->syncedGames : 0;
+        const std::string userDisplay = detail ? detail->userDisplayName : std::string();
+        const std::string storeName = (detail && !detail->displayName.empty()) ? detail->displayName : std::string(gfnStoreDisplayName(tok));
+        const bool rowFocused = (i == gfnStoresModalFocus_);
+
         Rect rr{mx + 32, ry, mw - 64, rowH};
         gfnStoresModalRects_.push_back({i, rr});
 
-        c.fillRect(rr, focused ? rgba(255, 255, 255, 34) : rgba(255, 255, 255, 14), 12);
-        if (focused) c.strokeRect({rr.x - 3, rr.y - 3, rr.w + 6, rr.h + 6}, kWhite, 2, 15);
+        c.fillRect(rr, rowFocused ? rgba(255, 255, 255, 30) : rgba(255, 255, 255, 12), 12);
+        if (rowFocused) c.strokeRect({rr.x - 2, rr.y - 2, rr.w + 4, rr.h + 4}, rgba(255, 255, 255, 160), 2, 14);
 
-        // Toggle box
-        Rect cb{rr.x + 18, rr.y + (rr.h - 26) / 2, 26, 26};
+        // Catalog filter toggle box (col 0)
+        Rect cb{rr.x + 14, rr.y + (rr.h - 26) / 2, 26, 26};
+        gfnStoresToggleRects_.push_back({i, cb});
         c.fillRect(cb, enabled ? rgba(118, 185, 0, 235) : rgba(255, 255, 255, 18), 6);
-        c.strokeRect(cb, enabled ? rgba(163, 230, 53) : rgba(255, 255, 255, 70), 2, 6);
+        c.strokeRect(cb, (rowFocused && gfnStoresModalCol_ == 0) ? kWhite
+                                                                 : (enabled ? rgba(163, 230, 53) : rgba(255, 255, 255, 70)),
+                     (rowFocused && gfnStoresModalCol_ == 0) ? 2 : 1, 6);
         if (enabled) {
             fonts_.bold.draw(c, "✓", cb.x + 6, fonts_.bold.centeredY(cb.y, cb.h, 17), 17, rgba(16, 28, 8));
         }
 
-        // Store badge + link status
-        const int badgeW = drawStoreBadge(c, rr.x + 60, rr.y + (rr.h - 28) / 2, 28, tok, true, 255);
-        const char* linkTxt = linked ? tr(Str::GfnStoreLinked) : tr(Str::GfnStoreNotLinked);
-        const Color linkCol = linked ? rgba(134, 239, 172) : kDim;
-        fonts_.semibold.draw(c, linkTxt, rr.x + 60 + badgeW + 18, fonts_.semibold.centeredY(rr.y, rr.h, 18), 18, linkCol);
+        // Store icon + name
+        const int badgeW = drawStoreBadge(c, rr.x + 54, rr.y + (rr.h - 28) / 2, 28, tok, true, 255);
+        const int nameX = rr.x + 54 + badgeW + 12;
+        fonts_.semibold.drawTruncated(c, storeName, nameX, fonts_.semibold.centeredY(rr.y, rr.h, 18), 18, 136, kWhite);
 
-        // Right-side "Link account" pill for unlinked stores
-        if (!linked) {
-            const std::string btnLbl = tr(Str::GfnStoreLinkAccount);
-            const int bw = fonts_.semibold.measure(btnLbl, 16) + 28;
-            Rect linkBtn{rr.x + rr.w - 16 - bw, rr.y + (rr.h - 34) / 2, bw, 34};
-            gfnStoresLinkRects_.push_back({i, linkBtn});
-            c.fillRect(linkBtn, rgba(118, 185, 0, 48), 10);
-            c.strokeRect(linkBtn, rgba(163, 230, 53, 175), 1, 10);
-            fonts_.semibold.draw(c, btnLbl, linkBtn.x + 14, fonts_.semibold.centeredY(linkBtn.y, linkBtn.h, 16), 16,
-                                 rgba(217, 249, 157));
+        // Right-side action buttons
+        int rightCursor = rr.x + rr.w - 14;
+        if (linkable) {
+            if (!linked) {
+                const std::string btnLbl = tr(Str::GfnStoreLinkAccount);
+                const int bw = fonts_.semibold.measure(btnLbl, 15) + 24;
+                Rect linkBtn{rightCursor - bw, rr.y + (rr.h - 32) / 2, bw, 32};
+                gfnStoresLinkRects_.push_back({i, linkBtn});
+                const bool colFocus = rowFocused && gfnStoresModalCol_ >= 1;
+                c.fillRect(linkBtn, colFocus ? rgba(118, 185, 0, 200) : rgba(118, 185, 0, 48), 9);
+                c.strokeRect(linkBtn, colFocus ? kWhite : rgba(163, 230, 53, 175), colFocus ? 2 : 1, 9);
+                fonts_.semibold.draw(c, btnLbl, linkBtn.x + 12, fonts_.semibold.centeredY(linkBtn.y, linkBtn.h, 15), 15,
+                                     colFocus ? rgba(12, 20, 8) : rgba(217, 249, 157));
+                rightCursor = linkBtn.x - 10;
+            } else {
+                const bool confirmingUnlink = (gfnStoresUnlinkConfirmStore_ == slug);
+                const std::string unlinkLbl = confirmingUnlink ? std::string(tr(Str::GfnStoreUnlinkConfirm))
+                                                               : std::string(tr(Str::GfnStoreUnlink));
+                const int uw = fonts_.semibold.measure(unlinkLbl, 15) + 22;
+                Rect unlinkBtn{rightCursor - uw, rr.y + (rr.h - 32) / 2, uw, 32};
+                gfnStoresUnlinkRects_.push_back({i, unlinkBtn});
+                const bool uFocus = rowFocused && gfnStoresModalCol_ == 2;
+                c.fillRect(unlinkBtn,
+                           confirmingUnlink ? rgba(220, 38, 38, 220)
+                                            : (uFocus ? rgba(220, 38, 38, 150) : rgba(255, 255, 255, 16)),
+                           9);
+                c.strokeRect(unlinkBtn,
+                             uFocus ? kWhite
+                                    : (confirmingUnlink ? rgba(252, 165, 165) : rgba(255, 255, 255, 65)),
+                             uFocus ? 2 : 1, 9);
+                fonts_.semibold.draw(c, unlinkLbl, unlinkBtn.x + 11, fonts_.semibold.centeredY(unlinkBtn.y, unlinkBtn.h, 15), 15,
+                                     (confirmingUnlink || uFocus) ? kWhite : kGray);
+                rightCursor = unlinkBtn.x - 8;
+
+                const std::string syncLbl = syncing ? std::string(tr(Str::GfnStoreSyncing)) : std::string(tr(Str::GfnStoreResync));
+                const int sw = fonts_.semibold.measure(syncLbl, 15) + 22;
+                Rect syncBtn{rightCursor - sw, rr.y + (rr.h - 32) / 2, sw, 32};
+                gfnStoresSyncRects_.push_back({i, syncBtn});
+                const bool sFocus = rowFocused && gfnStoresModalCol_ == 1;
+                c.fillRect(syncBtn, sFocus ? rgba(118, 185, 0, 200) : rgba(118, 185, 0, 36), 9);
+                c.strokeRect(syncBtn, sFocus ? kWhite : rgba(163, 230, 53, 140), sFocus ? 2 : 1, 9);
+                fonts_.semibold.draw(c, syncLbl, syncBtn.x + 11, fonts_.semibold.centeredY(syncBtn.y, syncBtn.h, 15), 15,
+                                     sFocus ? rgba(12, 20, 8) : rgba(217, 249, 157));
+                rightCursor = syncBtn.x - 12;
+            }
         }
+
+        // Status column between store name and action buttons
+        const int statusX = rr.x + 236;
+        const int maxStatusW = std::max(60, rightCursor - statusX - 8);
+        if (!linkable) {
+            fonts_.semibold.drawTruncated(c, tr(Str::GfnStoreCatalogOnly), statusX,
+                                          fonts_.semibold.centeredY(rr.y, rr.h, 16), 16, maxStatusW, kDim);
+        } else if (syncing) {
+            drawSpinner(c, static_cast<float>(statusX + 10), static_cast<float>(rr.y + rr.h / 2), 9.0f, nowMs);
+            fonts_.semibold.drawTruncated(c, tr(Str::GfnStoreSyncing), statusX + 26,
+                                          fonts_.semibold.centeredY(rr.y, rr.h, 16), 16, std::max(40, maxStatusW - 26),
+                                          rgba(253, 224, 71));
+        } else if (linked) {
+            std::string stTxt = tr(Str::GfnStoreLinked);
+            if (!userDisplay.empty()) stTxt += " • " + userDisplay;
+            if (syncedGames > 0) stTxt += " • " + trf(Str::GfnStoreSyncedCount, std::to_string(syncedGames));
+            fonts_.semibold.drawTruncated(c, stTxt, statusX, fonts_.semibold.centeredY(rr.y, rr.h, 16),
+                                          16, maxStatusW, rgba(134, 239, 172));
+        } else {
+            fonts_.semibold.drawTruncated(c, tr(Str::GfnStoreNotLinked), statusX,
+                                          fonts_.semibold.centeredY(rr.y, rr.h, 16), 16, maxStatusW, kDim);
+        }
+
         ry += rowH + rowGap;
     }
 
-    drawHints(c, {{kIconCross, tr(Str::Select)}, {kIconTriangle, tr(Str::GfnStoreLinkAccount)}, {kIconCircle, tr(Str::Back)}});
+    // Global "Resync all & refresh library" button
+    ry += 5;
+    gfnStoresRefreshAllRect_ = {mx + 32, ry, mw - 64, 48};
+    const bool refreshFocused = (gfnStoresModalFocus_ == kCount);
+    c.fillRect(gfnStoresRefreshAllRect_, refreshFocused ? rgba(118, 185, 0, 210) : rgba(118, 185, 0, 40), 12);
+    c.strokeRect(gfnStoresRefreshAllRect_, refreshFocused ? kWhite : rgba(163, 230, 53, 160), refreshFocused ? 2 : 1, 12);
+    {
+        const std::string refLbl = tr(Str::GfnStoreResyncAll);
+        const int rw = fonts_.semibold.measure(refLbl, 18);
+        fonts_.semibold.draw(c, refLbl, gfnStoresRefreshAllRect_.x + (gfnStoresRefreshAllRect_.w - rw) / 2,
+                             fonts_.semibold.centeredY(gfnStoresRefreshAllRect_.y, gfnStoresRefreshAllRect_.h, 18),
+                             18, refreshFocused ? rgba(12, 20, 8) : rgba(217, 249, 157));
+    }
+
+    drawHints(c, {{kIconCross, tr(Str::Select)},
+                  {kIconDpadLR, tr(Str::Adjust)},
+                  {kIconTriangle, tr(Str::GfnStoreLinkAccount)},
+                  {kIconCircle, tr(Str::Back)}});
 }
 
 void AppUi::drawOskModal(Canvas& c, uint64_t nowMs) {

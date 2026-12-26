@@ -781,4 +781,17 @@ constexpr Column kKorean = {
     "내 게임에 포함됨 ✓", // GfnUnmarkOwned
     "GFN 제공업체", // GfnProviderLabel
     "GeForce NOW 로그인 제공업체(자동, NVIDIA 직접 또는 ABYA·GFN Korea 등 지역 파트너)를 선택합니다. 변경하려면 다시 연결하세요.", // AcctDescGfnProvider
+    "다시 동기화", // GfnStoreResync
+    "연결 해제", // GfnStoreUnlink
+    "해제 확인?", // GfnStoreUnlinkConfirm
+    "동기화 중...", // GfnStoreSyncing
+    "매장 로그인 대기 중...", // GfnStoreLinkingWait
+    "카탈로그 전용", // GfnStoreCatalogOnly
+    "%s개 동기화됨", // GfnStoreSyncedCount
+    "%s / %s 연결됨", // GfnStoresConnectedSummary
+    "모두 다시 동기화 및 새로고침", // GfnStoreResyncAll
+    "QR을 스캔하거나 %s에서 코드를 입력하세요:", // GfnStoreLinkCodeHint
+    "매장을 연결하려면 먼저 GeForce NOW에 로그인하세요.", // GfnStoreSignInRequired
+    "취소 중...", // GfnStoreCancelling
+    "카탈로그", // GfnStoreToggleCatalog
 };

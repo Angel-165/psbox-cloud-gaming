@@ -252,6 +252,7 @@ bool GfnAuthManager::load() {
     loaded.idToken = (*j)["idToken"].str();
     loaded.clientToken = (*j)["clientToken"].str();
     loaded.deviceId = (*j)["deviceId"].str();
+    loaded.clientId = (*j)["clientId"].str();
     if (loaded.deviceId.empty()) platform::readFile(filePath_ + ".device", loaded.deviceId);
     if (loaded.deviceId.size() != 64 || loaded.deviceId.find_first_not_of("0123456789abcdef") != std::string::npos)
         loaded.deviceId.clear();
@@ -279,6 +280,22 @@ bool GfnAuthManager::load() {
     for (const auto& item : (*j)["linkedStores"].items()) {
         if (!item.str().empty()) loaded.linkedStores.push_back(item.str());
     }
+    for (const auto& item : (*j)["linkedStoreDetails"].items()) {
+        if (!item.isObject()) continue;
+        provider::GfnLinkedStoreInfo info;
+        info.store = item["store"].str();
+        info.alsPlatform = item["alsPlatform"].str();
+        info.displayName = item["displayName"].str();
+        info.linked = item["linked"].asBool(false);
+        info.linkingSupported = item["linkingSupported"].asBool(true);
+        info.userDisplayName = item["userDisplayName"].str();
+        info.userIdentifier = item["userIdentifier"].str();
+        info.syncState = item["syncState"].str();
+        info.syncedGames = static_cast<int>(std::max<int64_t>(0, item["syncedGames"].asInt(0)));
+        info.syncDate = item["syncDate"].str();
+        info.expiresIn = item["expiresIn"].asInt(0);
+        if (!info.store.empty()) loaded.linkedStoreDetails.push_back(std::move(info));
+    }
 
     profile_ = std::move(loaded);
     if (!sealed && hasStoredAccount() && save()) {
@@ -290,7 +307,7 @@ bool GfnAuthManager::load() {
 bool GfnAuthManager::save() const {
     json::Value v = json::Value::object();
     v.set("version", 1);
-    v.set("clientId", endpoints_.clientId);
+    v.set("clientId", effectiveClientId());
     v.set("userId", profile_.userId);
     v.set("displayName", profile_.displayName);
     v.set("accessToken", profile_.accessToken);
@@ -308,6 +325,23 @@ bool GfnAuthManager::save() const {
     json::Value stores = json::Value::array();
     for (const auto& s : profile_.linkedStores) stores.push(s);
     v.set("linkedStores", stores);
+    json::Value storeDetails = json::Value::array();
+    for (const auto& d : profile_.linkedStoreDetails) {
+        json::Value obj = json::Value::object();
+        obj.set("store", d.store);
+        obj.set("alsPlatform", d.alsPlatform);
+        obj.set("displayName", d.displayName);
+        obj.set("linked", d.linked);
+        obj.set("linkingSupported", d.linkingSupported);
+        obj.set("userDisplayName", d.userDisplayName);
+        obj.set("userIdentifier", d.userIdentifier);
+        obj.set("syncState", d.syncState);
+        obj.set("syncedGames", d.syncedGames);
+        obj.set("syncDate", d.syncDate);
+        obj.set("expiresIn", d.expiresIn);
+        storeDetails.push(std::move(obj));
+    }
+    v.set("linkedStoreDetails", std::move(storeDetails));
 
     const char* plainWanted = std::getenv("XC_ACCOUNT_PLAIN");
     std::string stored = (plainWanted && *plainWanted == '1') ? std::string() : sealAccount(v.dump());
@@ -324,7 +358,17 @@ bool GfnAuthManager::save() const {
 }
 
 bool GfnAuthManager::hasStoredAccount() const {
-    return !profile_.refreshToken.empty() || !profile_.accessToken.empty();
+    return !profile_.refreshToken.empty() || !profile_.accessToken.empty() || !profile_.idToken.empty();
+}
+
+std::string GfnAuthManager::effectiveClientId() const {
+    return !profile_.clientId.empty() ? profile_.clientId : endpoints_.clientId;
+}
+
+bool GfnAuthManager::hasValidIdToken(int64_t now) const {
+    if (profile_.idToken.empty()) return false;
+    const int64_t exp = tryDecodeJwtExp(profile_.idToken);
+    return exp > 0 && now < exp;
 }
 
 bool GfnAuthManager::signedIn() const {
@@ -506,6 +550,7 @@ bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, c
         }
         profile_.streamingBaseUrl = base;
         profile_.deviceId = device;
+        profile_.clientId = endpoints_.clientId;
         if (profile_.providerName.empty() && !resolvedProviderName.empty()) {
             profile_.providerName = resolvedProviderName;
         }
@@ -694,6 +739,15 @@ bool GfnAuthManager::exchangeTokenForm(const std::vector<std::pair<std::string, 
     lastStatus_ = 0;
     lastAuthRejected_ = false;
 
+    std::vector<std::pair<std::string, std::string>> reqFields = fields;
+    const bool hasClientId = std::any_of(reqFields.begin(), reqFields.end(), [](const auto& kv) {
+        return kv.first == "client_id";
+    });
+    const std::string preservedClientId = effectiveClientId();
+    if (!hasClientId && !preservedClientId.empty()) {
+        reqFields.emplace_back("client_id", preservedClientId);
+    }
+
     net::Request req;
     req.method = "POST";
     req.url = endpoints_.tokenUrl;
@@ -703,7 +757,7 @@ bool GfnAuthManager::exchangeTokenForm(const std::vector<std::pair<std::string, 
     };
     req.headers.emplace_back("Origin", "https://play.geforcenow.com");
     req.headers.emplace_back("Referer", "https://play.geforcenow.com/");
-    req.body = net::formEncode(fields);
+    req.body = net::formEncode(reqFields);
     req.reuseConnection = false;
 
     const net::Response r = net::perform(req);
@@ -732,7 +786,12 @@ bool GfnAuthManager::exchangeTokenForm(const std::vector<std::pair<std::string, 
     const std::string idToken = (*j)["id_token"].str();
     const int64_t expiresIn = (*j)["expires_in"].asInt(3600);
 
-    if (!preserveRefreshIfOmitted) profile_ = GfnProfile{};
+    if (!preserveRefreshIfOmitted) {
+        profile_ = GfnProfile{};
+        profile_.clientId = endpoints_.clientId;
+    } else if (profile_.clientId.empty()) {
+        profile_.clientId = preservedClientId;
+    }
     profile_.accessToken = accessToken;
     if (!refreshToken.empty()) profile_.refreshToken = refreshToken;
     if (!idToken.empty() || !preserveRefreshIfOmitted) {
@@ -820,6 +879,7 @@ bool GfnAuthManager::signInWithTokens(const std::string& accessToken, const std:
 
     profile_.accessToken = accessToken;
     if (!refreshToken.empty()) profile_.refreshToken = refreshToken;
+    if (profile_.clientId.empty()) profile_.clientId = endpoints_.clientId;
     profile_.expiresAt = resolvedExp;
     if (profile_.streamingBaseUrl.empty()) profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
 
@@ -853,6 +913,8 @@ bool GfnAuthManager::acquireClientToken() {
     req.timeoutMs = 5000;
     req.headers = {{"Authorization", "Bearer " + profile_.accessToken}, {"Accept", "application/json"},
                    {"Origin", "https://play.geforcenow.com"}, {"Referer", "https://play.geforcenow.com/"}};
+    const std::string cid = effectiveClientId();
+    if (!cid.empty()) req.headers.emplace_back("nv-client-id", cid);
     auto response = net::perform(req);
     if (!response.ok()) return false;
     auto data = json::parse(response.body);
@@ -872,6 +934,7 @@ bool GfnAuthManager::ensureFresh(std::string& err, bool forceRefresh) {
     }
 
     const int64_t now = gfnUnixNow();
+    const std::string clientId = effectiveClientId();
     const bool due = forceRefresh || profile_.accessToken.empty() ||
                      (profile_.expiresAt > 0 && profile_.expiresAt - now <= kGfnRefreshMarginSec);
     if (profile_.clientToken.empty() && profile_.refreshToken.empty() && hasValidToken(now) && acquireClientToken())
@@ -883,7 +946,7 @@ bool GfnAuthManager::ensureFresh(std::string& err, bool forceRefresh) {
 
     if (!profile_.clientToken.empty() && !profile_.userId.empty()) {
         if (exchangeTokenForm({{"grant_type", "urn:ietf:params:oauth:grant-type:client_token"},
-                               {"client_token", profile_.clientToken}, {"client_id", endpoints_.clientId},
+                               {"client_token", profile_.clientToken}, {"client_id", clientId},
                                {"sub", profile_.userId}}, err, true)) {
             acquireClientToken();
             signedIn_ = true;
@@ -891,19 +954,26 @@ bool GfnAuthManager::ensureFresh(std::string& err, bool forceRefresh) {
             return true;
         }
         if (profile_.refreshToken.empty()) {
-            if (!forceRefresh && !lastAuthRejected_ && hasValidToken(now)) {
+            if (!forceRefresh && !lastAuthRejected_ && (hasValidToken(now) || hasValidIdToken(now))) {
                 signedIn_ = true;
                 err.clear();
                 return true;
             }
-            if (lastAuthRejected_) signedIn_ = false;
+            if (lastAuthRejected_ && !hasValidIdToken(now)) signedIn_ = false;
             return false;
         }
     }
     if (profile_.refreshToken.empty()) {
-        if (!forceRefresh && hasValidToken(now)) {
+        if (!forceRefresh && (hasValidToken(now) || hasValidIdToken(now))) {
             signedIn_ = true;
+            err.clear();
             return true;
+        }
+        if (hasValidIdToken(now)) {
+            // Unexpired idToken remains valid for streaming/ALS even when forceRefresh cannot renew without refreshToken.
+            signedIn_ = true;
+            err = "GeForce NOW refresh token unavailable";
+            return false;
         }
         lastAuthRejected_ = true;
         signedIn_ = false;
@@ -913,7 +983,7 @@ bool GfnAuthManager::ensureFresh(std::string& err, bool forceRefresh) {
 
     std::vector<std::pair<std::string, std::string>> fields = {
         {"grant_type", "refresh_token"},
-        {"client_id", endpoints_.clientId},
+        {"client_id", clientId},
         {"refresh_token", profile_.refreshToken},
         {"scope", endpoints_.scopes},
     };
@@ -961,6 +1031,20 @@ bool GfnAuthManager::refreshMembership(const std::string& vpcId) {
 void GfnAuthManager::setLinkedStores(std::vector<std::string> stores) {
     if (profile_.linkedStores == stores) return;
     profile_.linkedStores = std::move(stores);
+    save();
+}
+
+void GfnAuthManager::setLinkedStoreDetails(std::vector<provider::GfnLinkedStoreInfo> details) {
+    std::vector<std::string> linked;
+    for (const auto& d : details) {
+        if (d.linked && !d.store.empty() &&
+            std::find(linked.begin(), linked.end(), d.store) == linked.end()) {
+            linked.push_back(d.store);
+        }
+    }
+    if (profile_.linkedStoreDetails == details && profile_.linkedStores == linked) return;
+    profile_.linkedStoreDetails = std::move(details);
+    profile_.linkedStores = std::move(linked);
     save();
 }
 

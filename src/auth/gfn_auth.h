@@ -21,9 +21,12 @@ struct GfnEndpoints {
     std::string tokenUrl           = "https://login.nvidia.com/token";
     std::string clientTokenUrl     = "https://login.nvidia.com/client_token";
     std::string userInfoUrl        = "https://login.nvidia.com/userinfo";
-    std::string subscriptionUrl    = "https://mes.geforcenow.com/v4/subscriptions";
-    std::string catalogGraphql     = "https://games.geforce.com/graphql";
-    std::string cloudMatchBase     = "https://prod.cloudmatchbeta.nvidiagrid.net";
+    std::string subscriptionUrl        = "https://mes.geforcenow.com/v4/subscriptions";
+    std::string catalogGraphql         = "https://apps.gxn.nvidia.com/graphql";
+    std::string catalogGraphqlFallback = "https://games.geforce.com/graphql";
+    std::string alsBase                = "https://als.geforcenow.com";
+    std::string alsClientId            = "gfn-pc";
+    std::string cloudMatchBase         = "https://prod.cloudmatchbeta.nvidiagrid.net";
     std::string clientId           = "q61ddeJrVt7O90Nl-P-N7I36yctih4Ml6FyXLrb6j-U";  // overridable via env XC_GFN_CLIENT_ID / config / tests
     std::string scopes             = "openid consent email tk_client age";
     std::string consoleRedirectUri = "https://play.geforce.com/mall/redirect";
@@ -38,7 +41,9 @@ struct GfnProfile {
     std::string idToken;
     std::string clientToken;
     std::string deviceId;
+    std::string clientId;
     const std::string& streamingToken() const { return idToken.empty() ? accessToken : idToken; }
+    std::string alsToken() const { return idToken.empty() ? accessToken : idToken; }
     int64_t expiresAt = 0;
     provider::GfnTier tier = provider::GfnTier::Free;
     std::string subscriptionName = "Free";
@@ -47,6 +52,7 @@ struct GfnProfile {
     int maxSessionSeconds = 3600;
     std::string providerName;  // e.g. "ABYA", "NVIDIA" (from id_token idp_name claim)
     std::vector<std::string> linkedStores;
+    std::vector<provider::GfnLinkedStoreInfo> linkedStoreDetails;
 };
 
 class GfnAuthManager {
@@ -73,6 +79,7 @@ public:
     bool fetchEntitlements(std::string& err);
     bool refreshMembership(const std::string& vpcId);
     void setLinkedStores(std::vector<std::string> stores);
+    void setLinkedStoreDetails(std::vector<provider::GfnLinkedStoreInfo> details);
     int lastStatus() const { return lastStatus_; }
     bool lastAuthRejected() const { return lastAuthRejected_; }  // true on 400 invalid_grant / 401
     void signOut();
@@ -83,6 +90,8 @@ public:
     void clearPendingSubmission();
 
 private:
+    std::string effectiveClientId() const;
+    bool hasValidIdToken(int64_t now) const;
     bool acquireClientToken();
     bool signInDevice(const std::function<void(const std::string&, const std::string&)>& onCode,
                       std::string& err, const std::atomic<bool>* cancel,

@@ -125,10 +125,12 @@ void AppUi::runSearch(bool keepPosition, const std::string* focusedPidOverride,
         const bool isGfnSearch = (accountStatusInitialized_ && masterTab_ == MasterTab::GeForceNow && filterProvider_ == 0) ||
                                  (filterProvider_ == 2);
         if (isGfnSearch) {
-            static const char* kGfnStoreCodes[] = {"", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG"};
+            static const char* kGfnStoreCodes[] = {"", "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET", "GAIJIN"};
             if (filterGfnStore_ > 0 && filterGfnStore_ < static_cast<int>(std::size(kGfnStoreCodes))) {
                 const std::string want = kGfnStoreCodes[filterGfnStore_];
+                const std::string wantLower = gfnStoreTokenLower(want);
                 auto storeMatch = [&](const std::string& s) {
+                    if (gfnStoreTokenLower(s) == wantLower) return true;
                     std::string up = s;
                     for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
                     return up.find(want) != std::string::npos;
@@ -409,7 +411,7 @@ std::vector<std::string> AppUi::filterOptions(Filter f) const {
     case Filter::Plan: return {tr(Str::PlanMine), "Ultimate", "Premium", "Essential", tr(Str::PlanAll)};
     case Filter::Console: return {tr(Str::FilterAllConsoles), "SERIES X|S", "XBOX ONE", "XBOX 360"};
     case Filter::Provider: return {tr(Str::ProviderFilterAll), tr(Str::XboxCloudName), tr(Str::GeForceNowName)};
-    case Filter::GfnStore: return {tr(Str::GfnStoreAll), "Steam", "Epic Games", "Ubisoft", "Xbox", "EA", "GOG"};
+    case Filter::GfnStore: return {tr(Str::GfnStoreAll), "Steam", "Epic Games", "Ubisoft", "Xbox", "EA", "GOG", "Battle.net", "Gaijin"};
     case Filter::Mode:
         return {tr(Str::ModeAll), tr(Str::ModeSingle), tr(Str::ModeOnlineMulti), tr(Str::ModeOnlineCoop),
                 tr(Str::ModeLocal), tr(Str::ModeLoftCompatible)};
@@ -470,7 +472,7 @@ void AppUi::applyFilterLocked(Filter f, int index) {
     if (f == Filter::Plan) filterPlan_ = index;
     if (f == Filter::Console) filterConsole_ = index;
     if (f == Filter::Provider) filterProvider_ = (index >= 0 && index <= 2) ? index : 0;
-    if (f == Filter::GfnStore) filterGfnStore_ = (index >= 0 && index <= 6) ? index : 0;
+    if (f == Filter::GfnStore) filterGfnStore_ = (index >= 0 && index <= 8) ? index : 0;
     if (f == Filter::GfnOwned) filterGfnOwned_ = index != 0;
     if (f == Filter::Mode) filterMode_ = index >= 0 && index <= kLoftCompatibleMode ? index : 0;
     if (f == Filter::Publisher) filterPublisher_ = index;

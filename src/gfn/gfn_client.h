@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -25,6 +26,7 @@ struct GfnVariant {
     bool owned = false;
     bool freeToPlay = false;
     std::string storeUrl;
+    bool selected = false;
 };
 
 struct GfnGame {
@@ -66,6 +68,24 @@ struct GfnPriceResult {
     std::string storeUrl;
 };
 
+struct GfnAlsChallenge {
+    std::string alsPlatform;              // "STEAM", "EPIC", "UPLAY", "XBOX", "GOG", "BATTLENET", "GAIJIN"
+    std::string store;                    // lowercase canonical slug ("steam", "ubisoft", "gaijin", ...)
+    std::string mode;                     // "loopback" | "device_code"
+    std::string loginUrl;
+    std::string deviceCode;
+    std::string userCode;
+    std::string verificationUri;
+    std::string verificationUriComplete;
+    int expiresIn = 0;
+    int interval = 5;
+    uint16_t loopbackPort = 0;
+};
+
+std::string storeToAlsPlatform(const std::string& store);
+std::string alsPlatformToStore(const std::string& alsPlatform);
+bool isStoreLinkingSupported(const std::string& storeOrPlatform);
+
 // Queries public regional PC storefront APIs (Steam / GOG) with strict title matching
 // to resolve live prices and direct store links for purchasable GFN titles.
 // Returns true if the request completed without transport/network error; sets `found`
@@ -106,11 +126,40 @@ public:
     bool fetchUserAccountStores(const std::string& accessToken,
                                 std::vector<std::string>& outStores,
                                 std::string& err,
-                                int* outSyncedGames = nullptr) const;
+                                int* outSyncedGames = nullptr,
+                                std::vector<provider::GfnLinkedStoreInfo>* outDetails = nullptr) const;
     static bool parseUserAccountStores(const std::string& responseBody,
                                        std::vector<std::string>& outStores,
                                        std::string& err,
-                                       int* outSyncedGames = nullptr);
+                                       int* outSyncedGames = nullptr,
+                                       std::vector<provider::GfnLinkedStoreInfo>* outDetails = nullptr);
+    static bool parseAlsLinkedStores(const std::string& responseBody,
+                                     std::vector<provider::GfnLinkedStoreInfo>& outDetails,
+                                     std::string& err);
+    bool fetchAlsLinkedStores(const std::string& alsToken,
+                              std::vector<provider::GfnLinkedStoreInfo>& outDetails,
+                              std::string& err) const;
+    bool fetchAlsLinkedStore(const std::string& alsToken,
+                             const std::string& storeOrPlatform,
+                             provider::GfnLinkedStoreInfo& outInfo,
+                             bool& outLinked,
+                             std::string& err) const;
+    bool linkStore(const std::string& alsToken,
+                   const std::string& storeOrPlatform,
+                   bool allowLoopback,
+                   const std::function<void(const GfnAlsChallenge&)>& onChallenge,
+                   const std::function<bool(const std::string& url)>& openUrl,
+                   std::string& err,
+                   const std::atomic<bool>* cancel = nullptr,
+                   uint64_t loopbackTimeoutMs = 180000) const;
+    bool syncStoreLibrary(const std::string& alsToken,
+                          const std::string& storeOrPlatform,
+                          std::string& err,
+                          const std::atomic<bool>* cancel = nullptr,
+                          uint64_t pollTimeoutMs = 15000) const;
+    bool unlinkStore(const std::string& alsToken,
+                     const std::string& storeOrPlatform,
+                     std::string& err) const;
     static bool parseLibraryPanelIds(const std::string& responseBody,
                                      std::set<std::string>& outCmsIds,
                                      std::set<std::string>& outVariantIds);
@@ -121,7 +170,9 @@ public:
                                  std::string& err);
 
 private:
+    bool shouldUseCatalogFallback() const;
     auth::GfnEndpoints endpoints_;
+    std::string deviceId_;
 };
 
 class GfnCatalog {

@@ -201,7 +201,7 @@ foreach(icon guitar)
         COMMENT "Embedding assets/icons/${icon}.svg")
     list(APPEND XC_BUILTIN_ICONS "${out}")
 endforeach()
-foreach(icon IN ITEMS kbm pad star gear store_steam store_epic store_ubisoft store_xbox store_ea store_gog store_battlenet)
+foreach(icon IN ITEMS kbm pad star gear store_steam store_epic store_ubisoft store_xbox store_ea store_gog store_battlenet store_gaijin)
     set(png_icon_out "${CMAKE_CURRENT_BINARY_DIR}/generated/icon_${icon}_png.cpp")
     add_custom_command(
         OUTPUT "${png_icon_out}"
