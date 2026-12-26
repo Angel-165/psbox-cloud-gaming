@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
 
+#include "loft/loft_text.h"
 #include "loft/minigames/tcg/tcg_text.h"
 #include "ui/input_mode.h"
 #include "ui/pad_glyphs.h"
@@ -12085,7 +12086,8 @@ void TcgUi::renderSupportOverlays(ui::Canvas& canvas, const ui::Fonts& fonts) co
 void TcgUi::renderUnavailableModal(ui::Canvas& canvas, const ui::Fonts& fonts) const {
     LobbyLayout LL{duelExpansion_, offloadHandToSecondScreen_};
     const bool isOnline = (unavailableModalKind_ == 2);
-    const ui::Color accent = isOnline ? ui::rgba(168, 85, 247) : ui::rgba(148, 163, 184);
+    const bool isNoLoftPlayers = (unavailableModalKind_ == 3);
+    const ui::Color accent = isNoLoftPlayers ? kGold : (isOnline ? ui::rgba(168, 85, 247) : ui::rgba(148, 163, 184));
 
     canvas.fillRect({0, 0, kW, kH}, ui::rgba(4, 8, 18, 185));
     const ui::Rect box{kW / 2 - 390, 310, 780, 420};
@@ -12093,18 +12095,21 @@ void TcgUi::renderUnavailableModal(ui::Canvas& canvas, const ui::Fonts& fonts) c
     canvas.fillRect(box, kPanel, 22);
     canvas.strokeRect(box, accent, 3, 22);
 
-    const char* badge = tcgText("MODO INDISPONÍVEL");
+    const char* badge = isNoLoftPlayers ? loftText("SALA VAZIA") : tcgText("MODO INDISPONÍVEL");
     const int bw = fonts.bold.measure(badge, 14) + 28;
     const ui::Rect bp{kW / 2 - bw / 2, box.y + 28, bw, 30};
     canvas.fillRect(bp, ui::withAlpha(accent, 48), 15);
     canvas.strokeRect(bp, accent, 1, 15);
     fonts.bold.draw(canvas, badge, bp.x + 14, fonts.bold.centeredY(bp.y, bp.h, 14), 14, accent);
 
-    const char* title = isOnline ? tcgText("Duelo Online (P2P)") : tcgText("Duelo Local (2 Jogadores)");
+    const char* title = isNoLoftPlayers ? loftText("Nenhum outro jogador no Loft")
+                                        : (isOnline ? tcgText("Duelo Online (P2P)") : tcgText("Duelo Local (2 Jogadores)"));
     fonts.bold.draw(canvas, title, box.x + (box.w - fonts.bold.measure(title, 30)) / 2, box.y + 78, 30, kTextPrimary);
 
     std::string msg;
-    if (isOnline) {
+    if (isNoLoftPlayers) {
+        msg = loftText("Não há nenhum outro jogador no seu Loft no momento. Crie uma sala multiplayer no menu do Loft e convide seus amigos para jogar Versus Local!");
+    } else if (isOnline) {
         msg = !p2pRoomCode_.empty()
                   ? (tcgText("Sala P2P do Loft detectada (") + p2pRoomCode_ + tcgText("), porém o transporte de duelo online em rede para o PSBox TCG ainda está indisponível nesta versão."))
                   : tcgText("O transporte de duelo online em rede para o PSBox TCG ainda está indisponível nesta versão. Use Duelo contra IA para jogar e ganhar Gold!");

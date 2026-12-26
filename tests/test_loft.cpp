@@ -12836,6 +12836,162 @@ static void testTcgLoftRoomVersusAndSpectators() {
     }
 }
 
+static void testKartVersusEmptyModalAndOnlineLobbyRedesign() {
+    const auto prevLang = ui::language();
+    ui::setLanguage(ui::Language::PortugueseBR);
+    const auto prevKb = ui::g_keyboardHints.load();
+    ui::g_keyboardHints.store(true);
+
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    const std::string profPath = "/tmp/psbox_test_loft_kart_lobby_profile.json";
+    std::remove(profPath.c_str());
+
+    loft::LoftScreen loft(fonts);
+    loft.open(profPath, "RafaelNGP", false);
+    loft.map().wallet().visitedLoft = true;
+    loft.setMode(loft::LoftScreen::Mode::KartGame);
+    CHECK(loft.kartUi().screen() == loft::kart::KartScreen::MainMenu);
+    CHECK(!loft.kartUi().isLocalVersusEmptyModalOpen());
+
+    // 1. Kart Versus Local when ALONE in Loft -> opens modal, NEVER silently fails/resets
+    {
+        ui::NavInput down{}; down.down = true;
+        ui::NavInput acc{}; acc.accept = true;
+        ui::NavInput back{}; back.back = true;
+        loft.kartUi().handleInput(down); // Row 1 = Versus Local
+        loft.kartUi().handleInput(acc);
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::MainMenu);
+        CHECK(loft.kartUi().isLocalVersusEmptyModalOpen());
+
+        // Render & optionally dump empty-Loft modal screenshot
+        ui::Canvas c(1920, 1080, ui::rgba(10, 15, 25));
+        loft.render(c, 1000);
+        CHECK(canvasVaried(c));
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_versus_empty_modal.ppm");
+        }
+
+        // Underlying input is blocked while modal is open (Up/Down does not leave modal)
+        loft.kartUi().handleInput(down);
+        CHECK(loft.kartUi().isLocalVersusEmptyModalOpen());
+
+        // Dismiss with Back
+        loft.kartUi().handleInput(back);
+        CHECK(!loft.kartUi().isLocalVersusEmptyModalOpen());
+
+        // Re-open via callback and dismiss with OK pointer click
+        loft.kartUi().showLocalVersusEmptyModal();
+        CHECK(loft.kartUi().isLocalVersusEmptyModalOpen());
+        CHECK(loft.kartUi().handlePointer(960, 650, true));
+        CHECK(!loft.kartUi().isLocalVersusEmptyModalOpen());
+    }
+
+    // 2. TCG Versus Local when ALONE in Loft -> opens modal kind 3
+    {
+        loft.setMode(loft::LoftScreen::Mode::TcgGame);
+        CHECK(loft.tcgUi().onRoomStartLocalVersus != nullptr);
+        loft.tcgUi().onRoomStartLocalVersus();
+        CHECK(loft.tcgUi().unavailableModalKind() == 3);
+        ui::Canvas c(1920, 1080, ui::rgba(10, 15, 25));
+        loft.render(c, 1500);
+        CHECK(canvasVaried(c));
+        ui::NavInput esc{}; esc.esc = true;
+        loft.tcgUi().handleInput(esc);
+        CHECK(loft.tcgUi().unavailableModalKind() == 0);
+    }
+
+    // 3. When a peer IS present in the Loft, Kart Versus Local opens RoomLobby cleanly (no setMode wipe!)
+    {
+        loft::LoftPeerAvatar peer;
+        peer.name = "AmigoTest";
+        peer.x = 5.0f;
+        peer.y = 5.0f;
+        loft.setLoftPeerAvatar(peer, 1);
+
+        loft.setMode(loft::LoftScreen::Mode::KartGame);
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::MainMenu);
+        loft.kartUi().onEnterRoomLobby();
+        CHECK(!loft.kartUi().isLocalVersusEmptyModalOpen());
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::RoomLobby);
+
+        ui::Canvas c(1920, 1080, ui::rgba(10, 15, 25));
+        loft.render(c, 2000);
+        CHECK(canvasVaried(c));
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_room_lobby.ppm");
+        }
+
+        // Test RoomLobby pointer click on class row (cycles difficulty)
+        const auto prevDiff = loft.kartUi().roomLobbyInfo().difficulty;
+        CHECK(loft.kartUi().handlePointer(400, 540, true));
+        CHECK(loft.kartUi().roomLobbyInfo().difficulty != prevDiff);
+    }
+
+    // 4. OnlineLobby redesigned arcade views + pointer clicks
+    {
+        loft.setMode(loft::LoftScreen::Mode::KartGame);
+        loft.kartUi().setOnlineKartEnabled(true);
+        loft.kartUi().openOnlineLobby();
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::OnlineLobby);
+
+        ui::Canvas c(1920, 1080, ui::rgba(10, 15, 25));
+        loft.render(c, 3000);
+        CHECK(canvasVaried(c));
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_idle.ppm");
+        }
+
+        // Cilindrada pointer click (150CC = 3rd slot around x=360, y=858)
+        CHECK(loft.kartUi().handlePointer(390, 858, true));
+        CHECK(loft.kartUi().difficulty() == loft::kart::KartDifficulty::Cc150);
+
+        // Searching state
+        loft.kartUi().setOnlineSearchingForTest(true);
+        loft.render(c, 3500);
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_searching.ppm");
+        }
+        loft.kartUi().setOnlineSearchingForTest(false);
+
+        // Sala Privada PIN modal via pointer click on row 1 (y=482..558)
+        CHECK(loft.kartUi().handlePointer(250, 515, true));
+        CHECK(loft.kartUi().isOnlinePinModalOpen());
+        loft.kartUi().setOnlinePinModalForTest(true, "4829", 3, 2);
+        loft.render(c, 4000);
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_pin_modal.ppm");
+        }
+        // Outside click closes PIN modal
+        CHECK(loft.kartUi().handlePointer(40, 40, true));
+        CHECK(!loft.kartUi().isOnlinePinModalOpen());
+
+        // Filling state (30s countdown + humans + bots)
+        loft.kartUi().setOnlineRacersForTest({{"h1", "RafaelNGP"}, {"h2", "LunaDrift"}, {"h3", "KiroKart"}}, "h1");
+        loft.kartUi().setOnlineFillStateForTest(true, 24.0f, 3, true);
+        loft.render(c, 4500);
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_filling.ppm");
+        }
+        // Clicking cancel returns to MainMenu
+        CHECK(loft.kartUi().handlePointer(960, 775, true));
+        CHECK(!loft.kartUi().isOnlineFilling());
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::MainMenu);
+    }
+
+    // 5. TCG Versus Local when peer IS present opens LocalRoomLobby cleanly
+    {
+        loft.setMode(loft::LoftScreen::Mode::TcgGame);
+        loft.tcgUi().onRoomStartLocalVersus();
+        CHECK(loft.tcgUi().unavailableModalKind() == 0);
+        CHECK(loft.tcgUi().screen() == loft::tcg::TcgScreen::LocalRoomLobby);
+    }
+
+    std::remove(profPath.c_str());
+    ui::g_keyboardHints.store(prevKb);
+    ui::setLanguage(prevLang);
+}
+
 void runLoftTests() {
     testCardGameLocalization();
     testPokerEconomyStakesAndDualScreen();
@@ -12921,4 +13077,5 @@ void runLoftTests() {
     testLoftAndroidTouchScroll();
     testKartLoftRoomEightPlayersAndSpectators();
     testTcgLoftRoomVersusAndSpectators();
+    testKartVersusEmptyModalAndOnlineLobbyRedesign();
 }

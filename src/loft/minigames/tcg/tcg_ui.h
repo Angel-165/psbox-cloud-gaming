@@ -288,6 +288,7 @@ public:
     int lobbyCarouselSlide() const { return lobbyCarouselIdx_; }
     bool isLobbyCarouselFocused() const { return menuCarouselFocused_; }
     int unavailableModalKind() const { return unavailableModalKind_; }
+    void showNoLoftPlayersModal() { unavailableModalKind_ = 3; }
     const std::string& p2pRoomCode() const { return p2pRoomCode_; }
     bool isBoosterAnimating() const {
         return boosterPhase_ == BoosterPhase::PackShake ||
@@ -622,7 +623,7 @@ private:
     int carouselDirection_ = 1;
     float carouselSlideRemaining_ = 0.0f;
     float lobbyCarouselTimer_ = 0.0f;
-    int unavailableModalKind_ = 0; // 0=None, 1=Local, 2=Online
+    int unavailableModalKind_ = 0; // 0=None, 1=Local, 2=Online, 3=NoLoftPlayers
     TcgAiTier selectedAiTier_ = TcgAiTier::Apprentice;
     TcgScreen practiceReturnScreen_ = TcgScreen::MainMenu;
     int aiTierHoverAction_ = -1;   // -1=None, 0..3=TierCard, 4=PracticeBtn, 5=BackBtn

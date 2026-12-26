@@ -122,6 +122,7 @@ bool LoftScreen::joinKartRoom(const std::string& key, int role, bool preferSpect
     }
     table.revision = ++kartRevision_;
     if (role == 0) {
+        if (mode_ != Mode::KartGame) setMode(Mode::KartGame);
         kartFocus_ = &table;
         kartUi_.setRoomLobbyInfo(buildKartLobbyInfo(table));
         if (table.raceActive) {
@@ -129,7 +130,6 @@ bool LoftScreen::joinKartRoom(const std::string& key, int role, bool preferSpect
         } else {
             kartUi_.openRoomLobby();
         }
-        setMode(Mode::KartGame);
     }
     return true;
 }

@@ -68,10 +68,10 @@ bool LoftScreen::joinTcgRoom(const std::string& key, int role, int reqMode, cons
         table.view[role] = -1;
         table.revision = ++tcgRevision_;
         if (role == 0) {
+            if (mode_ != Mode::TcgGame) setMode(Mode::TcgGame);
             tcgFocus_ = &table;
             tcgUi_.setLocalRoomLobbyInfo(buildTcgLobbyInfo(table));
             tcgUi_.applyProjectedRoomDuel(tcg::TcgRoom::project(table.game, table.revision, -1), -1);
-            setMode(Mode::TcgGame);
         }
         return true;
     }
@@ -94,10 +94,10 @@ bool LoftScreen::joinTcgRoom(const std::string& key, int role, int reqMode, cons
             table.view[role] = -1;
             table.revision = ++tcgRevision_;
             if (role == 0) {
+                if (mode_ != Mode::TcgGame) setMode(Mode::TcgGame);
                 tcgFocus_ = &table;
                 tcgUi_.setLocalRoomLobbyInfo(buildTcgLobbyInfo(table));
                 tcgUi_.applyProjectedRoomDuel(tcg::TcgRoom::project(table.game, table.revision, -1), -1);
-                setMode(Mode::TcgGame);
             }
             return true;
         }
@@ -116,10 +116,10 @@ bool LoftScreen::joinTcgRoom(const std::string& key, int role, int reqMode, cons
     }
     table.revision = ++tcgRevision_;
     if (role == 0) {
+        if (mode_ != Mode::TcgGame) setMode(Mode::TcgGame);
         tcgFocus_ = &table;
         tcgUi_.setLocalRoomLobbyInfo(buildTcgLobbyInfo(table));
         if (!duelRunning) tcgUi_.openLocalRoomLobby();
-        setMode(Mode::TcgGame);
     }
     return true;
 }

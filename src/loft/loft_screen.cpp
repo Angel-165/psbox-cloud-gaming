@@ -2974,6 +2974,7 @@ void LoftScreen::setMode(Mode m) {
         const uint32_t seed = static_cast<uint32_t>(lastUpdateMs_ ^ (lastUpdateMs_ >> 32)) ^
                               static_cast<uint32_t>(map_.wallet().totalPlaySeconds * 2654435761u) ^
                               0x4B415254u;
+        bindOnlineTcgCallbacks();
         kartUi_.openMainMenu(map_.avatarConfig(), pName, seed, map_.kartStyle());
         kartUi_.setSavedCup(loadSavedKartCup());
     } else if (m == Mode::TcgGame) {
@@ -3066,7 +3067,7 @@ struct LoftScreen::SupportRefreshSubmission {
 };
 
 void LoftScreen::bindOnlineTcgCallbacks() {
-    if (!onlineAccount_) return;
+    if (onlineAccount_) {
     tcgUi_.onlineSale = [this](const tcg::TcgCardVariantKey& card) {
         return sellOnlineItem("card", card.cardId + (card.fullArt ? "@fullart" : card.foil ? "@foil" : ""));
     };
@@ -3247,7 +3248,14 @@ void LoftScreen::bindOnlineTcgCallbacks() {
         pendingTcgOnline_.push_back(std::move(sub));
         pollTcgOnlineSubmissions();
     };
+    } else {
+        tcgUi_.setOnlinePvpEnabled(false);
+    }
     tcgUi_.onRoomStartLocalVersus = [this]() {
+        if (visiblePeers().empty()) {
+            tcgUi_.showNoLoftPlayersModal();
+            return;
+        }
         const std::string key = roomPlay_.localGame.empty() ? "game_tcg/default" : roomPlay_.localGame;
         const auto& prof = tcgUi_.profile();
         const tcg::TcgDeck* deckPtr = nullptr;
@@ -3351,6 +3359,10 @@ void LoftScreen::bindOnlineTcgCallbacks() {
         pollTcgOnlineSubmissions();
     };
     kartUi_.onEnterRoomLobby = [this]() {
+        if (visiblePeers().empty()) {
+            kartUi_.showLocalVersusEmptyModal();
+            return;
+        }
         const std::string key = kartPendingKey_.empty() ? "arcade_kart/default" : kartPendingKey_;
         if (loftGuestMap_) {
             requestKartAction("join", key);
@@ -13248,6 +13260,8 @@ const char* LoftScreen::debugModeName() const {
         case Mode::KartGame:
             switch (kartUi_.screen()) {
                 case kart::KartScreen::MainMenu: return kartUi_.isGarageOpen() ? "Kart:Garage" : "Kart:Menu";
+                case kart::KartScreen::RoomLobby: return "Kart:RoomLobby";
+                case kart::KartScreen::OnlineLobby: return "Kart:OnlineLobby";
                 case kart::KartScreen::Racing: return "Kart:Racing";
                 case kart::KartScreen::RaceStandings: return "Kart:Standings";
                 case kart::KartScreen::Podium: return "Kart:Podium";
@@ -13276,7 +13290,9 @@ uint32_t LoftScreen::recommendedFrameIntervalMs() const {
         return 16;
     }
     if (mode_ == Mode::KartGame) {
-        return (kartUi_.screen() == kart::KartScreen::MainMenu && !kartUi_.isGarageOpen()) ? 33 : 16;
+        const auto ks = kartUi_.screen();
+        return ((ks == kart::KartScreen::MainMenu || ks == kart::KartScreen::RoomLobby ||
+                 ks == kart::KartScreen::OnlineLobby) && !kartUi_.isGarageOpen()) ? 33 : 16;
     }
     if (mode_ == Mode::ArcadeGame || gifts_.isAnimating()) return 16; // 60 FPS for arcade & gift unboxing
     if (mode_ == Mode::DailyWheel &&

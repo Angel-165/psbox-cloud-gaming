@@ -20,7 +20,6 @@
 #include "input/controller.h"
 #include "loft/loft_renderer.h"
 #include "loft/minigames/kart/kart_room.h"
-#include "loft/online_lobby_kit.h"
 #include "platform/platform.h"
 #include "ui/input_mode.h"
 #include "ui/pad_glyphs.h"
@@ -151,6 +150,266 @@ void drawKartMenuIcon(ui::Canvas& canvas, const KartMenuMode& mode, int x, int y
     }
 }
 
+using PixelIcon12 = const char* const[12];
+
+constexpr const char* kIconFlag[12] = {
+    ".##.........",
+    ".##.####.###",
+    ".##.##..#...",
+    ".##.####.###",
+    ".##.##..#...",
+    ".##.####.###",
+    ".##.........",
+    ".##.........",
+    ".##.........",
+    ".##.........",
+    ".##.........",
+    "####........"};
+
+constexpr const char* kIconKey[12] = {
+    "...#####....",
+    "..##...##...",
+    ".##..#..##..",
+    ".##.....##..",
+    "..##...##...",
+    "...#####....",
+    ".....##.....",
+    ".....####...",
+    ".....##.....",
+    ".....#####..",
+    ".....##.....",
+    ".....##....."};
+
+constexpr const char* kIconStop[12] = {
+    "...######...",
+    ".##......##.",
+    ".#.#....#.#.",
+    "#...#..#...#",
+    "#....##....#",
+    "#....##....#",
+    "#...#..#...#",
+    ".#.#....#.#.",
+    ".##......##.",
+    "...######...",
+    "............",
+    "............"};
+
+constexpr const char* kIconEye[12] = {
+    "............",
+    "............",
+    "...######...",
+    ".##......##.",
+    "#...####...#",
+    "#..######..#",
+    "#...####...#",
+    ".##......##.",
+    "...######...",
+    "............",
+    "............",
+    "............"};
+
+constexpr const char* kIconTrack[12] = {
+    "............",
+    "..########..",
+    ".##......##.",
+    "#..######..#",
+    "#.##....##.#",
+    "#.##....##.#",
+    "#..######..#",
+    ".##......##.",
+    "..########..",
+    "............",
+    "####....####",
+    "............"};
+
+constexpr const char* kIconGauge[12] = {
+    "...######...",
+    ".##......##.",
+    "#..#....#..#",
+    "#.....##...#",
+    "#....##....#",
+    "#...##.....#",
+    "#..####....#",
+    ".#..##....#.",
+    "..##....##..",
+    "............",
+    ".##########.",
+    "............"};
+
+constexpr const char* kIconCheck[12] = {
+    "............",
+    "..........##",
+    ".........###",
+    "........###.",
+    ".......###..",
+    "##....###...",
+    "###..###....",
+    ".######.....",
+    "..####......",
+    "...##.......",
+    "............",
+    "............"};
+
+void drawKartPixelIcon(ui::Canvas& canvas, const char* const icon[12], int x, int y, ui::Color color, int pixel = 3) {
+    for (int row = 0; row < 12; ++row) {
+        const char* line = icon[row];
+        for (int col = 0; col < 12; ++col) {
+            if (line[col] == '#') {
+                canvas.fillRect({x + col * pixel, y + row * pixel, pixel, pixel}, color);
+            }
+        }
+    }
+}
+
+bool isPureAscii(std::string_view text) {
+    for (unsigned char ch : text) {
+        if (ch >= 0x80u) return false;
+    }
+    return true;
+}
+
+const ui::Font& kartArcadeFont(const ui::Font& pixel, const ui::Font& fallback, std::string_view text) {
+    return isPureAscii(text) ? pixel : fallback;
+}
+
+struct KartSplitMetrics {
+    int pixelSize = 8;
+    int stepHeight = 64;
+    int topEdge = 824;
+    int edgeAtY(int localY) const {
+        return topEdge - (std::max(0, localY) / stepHeight) * pixelSize;
+    }
+};
+
+constexpr ui::Color kArcadeInk = ui::rgba(13, 29, 55);
+constexpr ui::Color kArcadeDeep = ui::rgba(7, 15, 29);
+constexpr ui::Color kArcadeYellow = ui::rgba(255, 213, 42);
+constexpr ui::Color kArcadePanel = ui::rgba(18, 34, 62, 240);
+constexpr ui::Color kArcadeTrim = ui::rgba(56, 98, 158);
+constexpr ui::Color kArcadeLight = ui::rgba(141, 220, 255);
+
+KartSplitMetrics drawKartSplitBackdrop(ui::Canvas& canvas, ui::Rect box, int edgePct, ui::Color ink, ui::Color red) {
+    KartSplitMetrics m;
+    m.pixelSize = 2 * kScale;
+    m.stepHeight = 8 * m.pixelSize;
+    m.topEdge = (box.w * edgePct / 100 / m.pixelSize) * m.pixelSize;
+    for (int y = 0; y < box.h; y += m.stepHeight) {
+        const int edge = m.topEdge - (y / m.stepHeight) * m.pixelSize;
+        const int height = std::min(m.stepHeight, box.h - y);
+        canvas.fillRect({box.x, box.y + y, edge, height}, ink);
+        canvas.fillRect({box.x + edge, box.y + y, 2 * m.pixelSize, height}, red);
+    }
+    return m;
+}
+
+void drawKartCheckeredBadge(ui::Canvas& canvas, int x, int y, int cols, int rows, int cell,
+                            ui::Color colA, ui::Color colB = ui::rgba(0, 0, 0, 0)) {
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const bool even = ((r + c) & 1) == 0;
+            if (even) {
+                canvas.fillRect({x + c * cell, y + r * cell, cell, cell}, colA);
+            } else if (ui::alphaOf(colB) > 0) {
+                canvas.fillRect({x + c * cell, y + r * cell, cell, cell}, colB);
+            }
+        }
+    }
+}
+
+void drawKartSlantedBar(ui::Canvas& canvas, ui::Rect row, int clipRightX, ui::Color fillCol, ui::Color accentCol) {
+    for (int y = 0; y < row.h; y += 2) {
+        const int x = row.x + (row.h - y) / 5;
+        const int drawW = std::min(row.w, std::max(0, clipRightX - x));
+        if (drawW > 0) {
+            canvas.fillRect({x, row.y + y, drawW, 2}, fillCol);
+            canvas.fillRect({x, row.y + y, std::min(8, drawW), 2}, accentCol);
+        }
+    }
+}
+
+void drawKartAngledRect(ui::Canvas& canvas, ui::Rect rect, int cut, ui::Color color) {
+    const int c = std::clamp(cut, 0, std::min(rect.w, rect.h) / 2);
+    if (rect.h > 2 * c) {
+        canvas.fillRect({rect.x, rect.y + c, rect.w, rect.h - 2 * c}, color);
+    }
+    for (int row = 0; row < c; ++row) {
+        const int inset = c - row;
+        if (rect.w > 2 * inset) {
+            canvas.fillRect({rect.x + inset, rect.y + row, rect.w - 2 * inset, 1}, color);
+            canvas.fillRect({rect.x + inset, rect.y + rect.h - 1 - row, rect.w - 2 * inset, 1}, color);
+        }
+    }
+}
+
+void drawKartAngledFrame(ui::Canvas& canvas, ui::Rect rect, int cut,
+                         ui::Color trimCol, ui::Color lightCol, ui::Color panelCol) {
+    drawKartAngledRect(canvas, {rect.x + 4, rect.y + 6, rect.w, rect.h}, cut, ui::rgba(4, 10, 22, 150));
+    drawKartAngledRect(canvas, rect, cut, kArcadeDeep);
+    const int a = 3, b = 6;
+    drawKartAngledRect(canvas, {rect.x + a, rect.y + a, rect.w - 2 * a, rect.h - 2 * a}, std::max(0, cut - a), trimCol);
+    drawKartAngledRect(canvas, {rect.x + b, rect.y + b, rect.w - 2 * b, rect.h - 2 * b}, std::max(0, cut - b), panelCol);
+    if (rect.w > 32) {
+        canvas.fillRect({rect.x + 16, rect.y + 7, rect.w - 32, 3}, lightCol);
+    }
+}
+
+int drawKartKeyCap(ui::Canvas& canvas, const ui::Fonts& fonts, const char* keyLabel, int x, int cy) {
+    const int kw = fonts.bold.measure(keyLabel, 16) + 20;
+    const int kh = 30;
+    const ui::Rect r{x, cy - kh / 2, kw, kh};
+    canvas.fillRect(r, ui::rgba(255, 255, 255, 34), 6);
+    canvas.strokeRect(r, ui::rgba(255, 255, 255, 110), 1, 6);
+    fonts.bold.draw(canvas, keyLabel, r.x + 10, fonts.bold.centeredY(r.y, r.h, 16), 16, kArcadeYellow);
+    return kw;
+}
+
+struct KartFooterHint {
+    const char* keyText;
+    ui::PadButton padBtn;
+    bool useArrows;
+    std::string label;
+};
+
+void drawKartFooterBar(ui::Canvas& canvas, const ui::Fonts& fonts, const ui::Font& pixel,
+                       ui::Rect box, int leftX, const std::vector<KartFooterHint>& hints,
+                       int rightBtnX = -1, const char* rightText = nullptr,
+                       const char* rightKey = nullptr, ui::PadButton rightPad = ui::PadButton::Triangle) {
+    const ui::Rect footer{box.x, box.y + box.h - 108, box.w, 108};
+    canvas.fillRect(footer, kArcadeInk);
+    const bool kb = ui::g_keyboardHints.load();
+    const ui::GlyphStyle style = ui::g_glyphStyle.load();
+    const int footerCy = footer.y + footer.h / 2;
+    const int textPx = 22;
+    int hintX = leftX;
+    for (const auto& h : hints) {
+        if (kb || h.useArrows) {
+            hintX += drawKartKeyCap(canvas, fonts, h.keyText, hintX, footerCy) + 12;
+        } else {
+            ui::drawFaceButton(canvas, fonts.bold, style, h.padBtn,
+                               static_cast<float>(hintX + 15), static_cast<float>(footerCy), 15.0f);
+            hintX += 42;
+        }
+        const auto& lblFont = kartArcadeFont(pixel, fonts.bold, h.label);
+        const int drawPx = (&lblFont == &pixel) ? textPx : 19;
+        hintX = lblFont.draw(canvas, h.label, hintX, lblFont.centeredY(footer.y, footer.h, drawPx),
+                             drawPx, kTextSecondary) + 38;
+    }
+    if (rightText && rightBtnX > 0) {
+        const auto& rFont = kartArcadeFont(pixel, fonts.bold, rightText);
+        const int rPx = (&rFont == &pixel) ? 21 : 18;
+        const int rW = rFont.measure(rightText, rPx);
+        const int rTextX = rightBtnX - rW;
+        if (kb && rightKey) {
+            const int capW = fonts.bold.measure(rightKey, 16) + 20;
+            drawKartKeyCap(canvas, fonts, rightKey, rTextX - capW - 12, footerCy);
+        } else {
+            ui::drawFaceButton(canvas, fonts.bold, style, rightPad,
+                               static_cast<float>(rTextX - 27), static_cast<float>(footerCy), 15.0f);
+        }
+        rFont.draw(canvas, rightText, rTextX, rFont.centeredY(footer.y, footer.h, rPx), rPx, kTextPrimary);
+    }
+}
+
 struct KartSwatch {
     const char* name;
     ui::Color color;
@@ -261,6 +520,88 @@ ui::Rect garageModalRect(ui::Rect box) {
     const int mh = std::min(560, box.h - 40);
     return {box.x + (box.w - mw) / 2, box.y + (box.h - mh) / 2, mw, mh};
 }
+
+ui::Rect emptyLoftModalRect(ui::Rect box) {
+    const int mw = std::min(780, box.w - 80);
+    const int mh = 410;
+    return {box.x + (box.w - mw) / 2, box.y + (box.h - mh) / 2, mw, mh};
+}
+
+ui::Rect emptyLoftOkRect(ui::Rect modal) {
+    const int bw = 280;
+    const int bh = 62;
+    return {modal.x + (modal.w - bw) / 2, modal.y + modal.h - 122, bw, bh};
+}
+
+struct KartOnlineLayout {
+    ui::Rect box;
+    bool compact = false;
+
+    int leftX() const { return box.x + (compact ? 56 : 104); }
+    int rowW() const { return compact ? 420 : 520; }
+    ui::Rect modeRow(int idx) const {
+        return {leftX(), box.y + 390 + idx * 92, rowW(), 76};
+    }
+    ui::Rect difficulty(int idx) const {
+        const int dw = compact ? 108 : 116;
+        const int gap = compact ? 8 : 10;
+        return {leftX() + idx * (dw + gap), box.y + 834, dw, 48};
+    }
+    ui::Rect rightCard() const {
+        if (compact) return {box.x + 662, box.y + 128, box.w - 712, 780};
+        return {box.x + 886, box.y + 128, box.w - 956, 780};
+    }
+    ui::Rect pinModal() const {
+        const int mw = std::min(820, box.w - 80);
+        const int mh = 480;
+        return {box.x + (box.w - mw) / 2, box.y + (box.h - mh) / 2 - 20, mw, mh};
+    }
+    ui::Rect pinBtn(int idx) const {
+        const ui::Rect m = pinModal();
+        const int gap = 18;
+        const int bw = (m.w - 72 - gap * 2) / 3;
+        return {m.x + 36 + idx * (bw + gap), m.y + 272, bw, 84};
+    }
+    ui::Rect readyModal() const {
+        const int mw = std::min(760, box.w - 80);
+        const int mh = 420;
+        return {box.x + (box.w - mw) / 2, box.y + (box.h - mh) / 2 - 20, mw, mh};
+    }
+    ui::Rect readyBtn(int idx) const {
+        const ui::Rect m = readyModal();
+        const int gap = 24;
+        const int bw = (m.w - 96 - gap) / 2;
+        return {m.x + 48 + idx * (bw + gap), m.y + 292, bw, 68};
+    }
+    ui::Rect fillingCard() const {
+        const int mw = std::min(1080, box.w - 80);
+        const int mh = 650;
+        return {box.x + (box.w - mw) / 2, box.y + (box.h - mh) / 2 - 26, mw, mh};
+    }
+    ui::Rect fillingCancelBtn() const {
+        const ui::Rect c = fillingCard();
+        const int bw = 340;
+        return {c.x + (c.w - bw) / 2, c.y + c.h - 92, bw, 60};
+    }
+};
+
+struct KartRoomLayout {
+    ui::Rect box;
+    bool compact = false;
+
+    int leftX() const { return box.x + (compact ? 56 : 104); }
+    int rowW() const { return compact ? 420 : 520; }
+    ui::Rect actionRow(int idx) const {
+        return {leftX(), box.y + 332 + idx * 88, rowW(), 74};
+    }
+    ui::Rect roleToggle() const {
+        return {leftX(), box.y + 728, rowW(), 64};
+    }
+    ui::Rect rightCard() const {
+        if (compact) return {box.x + 662, box.y + 128, box.w - 712, 780};
+        return {box.x + 886, box.y + 128, box.w - 956, 780};
+    }
+};
 
 inline uint32_t lerpColor(uint32_t a, uint32_t b, int t256) {
     const int inv = 256 - t256;
@@ -708,6 +1049,7 @@ void KartUi::openMainMenu(const AvatarConfig& playerAvatar,
     startMenuRace();
     paused_ = false;
     garageOpen_ = false;
+    localVersusEmptyModalOpen_ = false;
     exitRequested_ = false;
     menuFocusIdx_ = 0;
     menuNotice_.clear();
@@ -727,9 +1069,7 @@ void KartUi::openMainMenu(const AvatarConfig& playerAvatar,
 }
 
 // Start in mid-race. Advance the same simulation a spectator will keep watching.
-void KartUi::startMenuRace() {
-    screen_ = KartScreen::MainMenu;
-    menuFocusIdx_ = 0;
+void KartUi::resetBackdropRaceIfFinished() {
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     KartRaceConfig config;
     config.seed = baseSeed_ ^ static_cast<uint32_t>(ticks) ^ (++menuRaceSerial_ * 0x9e3779b9u);
@@ -742,6 +1082,12 @@ void KartUi::startMenuRace() {
     const int warmupFrames = 90 + static_cast<int>(config.seed % 90u);
     for (int i = 0; i < warmupFrames; ++i) engine_.step(1.0f / 60.0f, KartInput{});
     rebuildAllKartCaches();
+}
+
+void KartUi::startMenuRace() {
+    screen_ = KartScreen::MainMenu;
+    menuFocusIdx_ = 0;
+    resetBackdropRaceIfFinished();
 }
 
 void KartUi::startNewRace(const AvatarConfig& playerAvatar,
@@ -775,6 +1121,7 @@ void KartUi::startNewRace(const AvatarConfig& playerAvatar,
     screen_ = KartScreen::Racing;
     paused_ = false;
     garageOpen_ = false;
+    localVersusEmptyModalOpen_ = false;
     exitRequested_ = false;
     pauseFocusBtn_ = 0;
     standingsFocusBtn_ = 0;
@@ -981,6 +1328,7 @@ bool KartUi::resumeSavedCup() {
     screen_ = KartScreen::Racing;
     paused_ = false;
     garageOpen_ = false;
+    localVersusEmptyModalOpen_ = false;
     exitRequested_ = false;
     pauseFocusBtn_ = 0;
     standingsFocusBtn_ = 0;
@@ -1034,12 +1382,19 @@ void KartUi::activateMainMenuRow(int rowIdx) {
     }
 }
 
+void KartUi::showLocalVersusEmptyModal() {
+    localVersusEmptyModalOpen_ = true;
+    pendingInput_ = KartInput{};
+}
+
 void KartUi::openRoomLobby() {
     started_ = true;
     paused_ = false;
     garageOpen_ = false;
+    localVersusEmptyModalOpen_ = false;
     roomLobbyFocus_ = 0;
     screen_ = KartScreen::RoomLobby;
+    rebuildMenuGaragePreview();
     if (!roomLobby_.inLoftRoom) {
         roomLobby_.isHost = true;
         roomLobby_.localRole = 0;
@@ -1102,11 +1457,13 @@ void KartUi::openOnlineLobby() {
     started_ = true;
     paused_ = false;
     garageOpen_ = false;
+    localVersusEmptyModalOpen_ = false;
     onlinePinModalOpen_ = false;
     onlineFilling_ = false;
     onlineFillRemSec_ = 0.0f;
     onlineRacers_.clear();
     onlineFocusBtn_ = 0;
+    rebuildMenuGaragePreview();
     onlineStatusMsg_ = onlineKartEnabled_
         ? loftText("Casual Ativo (30s p/ preencher com até 8 pilotos + bots) · Rankeada em breve.")
         : loftText("Conecte-se à sua conta online para disputar corridas no matchmaking.");
@@ -1171,164 +1528,594 @@ void KartUi::applyProjectedRoomRace(const json::Value& snap, int viewerSeat) {
     }
 }
 
+void KartUi::renderLocalVersusEmptyModal(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float /*nowSeconds*/) const {
+    const ui::Font& pixel = kartPixelFont(fonts.bold);
+    const ui::Color red = engine_.track().theme.curbA;
+    canvas.fillRect(box, ui::rgba(4, 9, 18, 196));
+
+    const ui::Rect modal = emptyLoftModalRect(box);
+    drawKartAngledFrame(canvas, modal, 14, red, kArcadeYellow, kArcadeInk);
+
+    // Top checkered racing accent strip
+    drawKartCheckeredBadge(canvas, modal.x + 28, modal.y + 26, 4, 2, 8, kArcadeYellow, red);
+    drawKartPixelIcon(canvas, kMenuModes[1].icon, modal.x + 74, modal.y + 22, kArcadeYellow, 2);
+    const char* eyebrow = loftText("VERSUS LOCAL");
+    const auto& eyeFont = kartArcadeFont(pixel, fonts.bold, eyebrow);
+    const int eyePx = (&eyeFont == &pixel) ? 20 : 18;
+    eyeFont.draw(canvas, eyebrow, modal.x + 110, eyeFont.centeredY(modal.y + 18, 34, eyePx), eyePx, kArcadeYellow);
+    canvas.fillRect({modal.x + 28, modal.y + 68, modal.w - 56, 3}, red);
+
+    const std::string title = loftText("Nenhum outro jogador no Loft");
+    const int titleW = fonts.bold.measure(title, 30);
+    fonts.bold.draw(canvas, title, modal.x + (modal.w - titleW) / 2, modal.y + 98, 30, kTextPrimary);
+
+    const std::string msg = loftText("Não há nenhum outro jogador no seu Loft no momento. Crie uma sala multiplayer no menu do Loft e convide seus amigos para correr em Versus Local!");
+    const auto lines = fonts.regular.wrap(msg, 20, modal.w - 104, 4);
+    int ly = modal.y + 158;
+    for (const auto& line : lines) {
+        const int lw = fonts.regular.measure(line, 20);
+        fonts.regular.draw(canvas, line, modal.x + (modal.w - lw) / 2, ly, 20, kTextSecondary);
+        ly += 30;
+    }
+
+    const ui::Rect okBtn = emptyLoftOkRect(modal);
+    drawKartSlantedBar(canvas, okBtn, okBtn.x + okBtn.w, red, kArcadeYellow);
+    const std::string okTxt = loftText("ENTENDI");
+    const auto& okFont = kartArcadeFont(pixel, fonts.bold, okTxt);
+    const int okPx = (&okFont == &pixel) ? 26 : 22;
+    const int okW = okFont.measure(okTxt, okPx);
+    okFont.draw(canvas, okTxt, okBtn.x + (okBtn.w - okW) / 2,
+                okFont.centeredY(okBtn.y, okBtn.h, okPx), okPx, kTextPrimary);
+
+    const bool kb = ui::g_keyboardHints.load();
+    const std::string hint = kb ? loftText("Enter / Esc  •  Fechar")
+                                : ui::formatPromptText(loftText("[X] / [O]  •  Fechar"));
+    const int hw = fonts.semibold.measure(hint, 16);
+    fonts.semibold.draw(canvas, hint, modal.x + (modal.w - hw) / 2, modal.y + modal.h - 42, 16, kTextDim);
+}
+
 void KartUi::renderRoomLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const {
-    const float flyT = std::fmod(nowSeconds * 0.025f, 1.0f);
-    float cx = 0.0f, cy = 0.0f, ch = 0.0f;
-    engine_.track().worldPosAt(flyT, 0.0f, cx, cy, ch);
-    renderMode7Background(canvas, box, cx, cy, ch, kCamHeight + 16.0f, kFocalLen, nowSeconds);
-    canvas.fillRect(box, ui::rgba(8, 13, 25, 212));
+    renderMenuRace(canvas, fonts, box, nowSeconds);
+    const ui::Font& pixel = kartPixelFont(fonts.bold);
+    const ui::Color red = engine_.track().theme.curbA;
+    const KartRoomLayout layout{box, compact43_};
+    const KartSplitMetrics split = drawKartSplitBackdrop(canvas, box, 43, kArcadeInk, red);
+    const int left = layout.leftX();
 
-    const int pw = std::min(1260, box.w - 80);
-    const int px = box.x + (box.w - pw) / 2;
-    const int py = box.y + 64;
-    ui::Rect panel{px, py, pw, box.h - 128};
-    canvas.fillRect(panel, ui::rgba(13, 21, 36, 238), 20);
-    canvas.strokeRect(panel, kCyanNeon, 2, 20);
+    // Left header: PSBox / VERSUS + yellow checkered flag
+    pixel.draw(canvas, "PSBox", left - (&pixel != &fonts.bold ? 5 : 0), box.y + 58, 48, kTextPrimary);
+    const int vSize = compact43_ ? 92 : 122;
+    pixel.draw(canvas, "VERSUS", left + 6, box.y + 74, vSize, red);
+    const int logoEnd = pixel.draw(canvas, "VERSUS", left, box.y + 68, vSize, kTextPrimary);
+    drawKartCheckeredBadge(canvas, logoEnd + 4, box.y + (compact43_ ? 116 : 126), 4, 3, compact43_ ? 10 : 12, kArcadeYellow);
 
-    const std::string title = loftText("VERSUS LOCAL — SALA DO LOFT");
-    fonts.bold.draw(canvas, title, panel.x + 36, panel.y + 28, 34, kTextPrimary);
-    const std::string counts = std::string(loftText("Pilotos: ")) + std::to_string(roomLobby_.racerCount) +
-                               "/8   •   " + loftText("Espectadores: ") + std::to_string(roomLobby_.spectatorCount);
-    fonts.bold.draw(canvas, counts, panel.x + 36, panel.y + 76, 20, kGold);
-
-    const char* modeRole = roomLobby_.localSeat == -1 ? loftText("Seu papel: Espectador (ilimitado)")
-                                                      : loftText("Seu papel: Piloto");
-    fonts.semibold.draw(canvas, modeRole, panel.x + panel.w - 36 - fonts.semibold.measure(modeRole, 18),
-                        panel.y + 78, 18, roomLobby_.localSeat == -1 ? kCyanNeon : kEmerald);
-
-    // 8 Racer Slots grid (2x4)
-    const int colW = (panel.w - 96) / 2;
-    for (int i = 0; i < kMaxRacers; ++i) {
-        const int col = i / 4;
-        const int row = i % 4;
-        ui::Rect sr{panel.x + 36 + col * (colW + 24), panel.y + 132 + row * 72, colW, 58};
-        const bool occ = roomLobby_.racerOccupied[static_cast<size_t>(i)];
-        canvas.fillRect(sr, occ ? ui::rgba(20, 40, 68, 225) : ui::rgba(22, 30, 46, 175), 12);
-        canvas.strokeRect(sr, occ ? kGoldBorder : kBorderMuted, occ ? 2 : 1, 12);
-        const std::string label = "P" + std::to_string(i + 1) + "  •  " +
-                                  (occ && !roomLobby_.racerNames[static_cast<size_t>(i)].empty()
-                                       ? roomLobby_.racerNames[static_cast<size_t>(i)]
-                                       : std::string(loftText("Bot (vaga aberta)")));
-        fonts.bold.drawTruncated(canvas, label, sr.x + 18, fonts.bold.centeredY(sr.y, sr.h, 20), 20,
-                                 sr.w - 36, occ ? kTextPrimary : kTextDim);
+    // Left panel eyebrow
+    {
+        const std::string ey = loftText("SALA DO LOFT");
+        const auto& ef = kartArcadeFont(pixel, fonts.bold, ey);
+        const int ePx = (&ef == &pixel) ? 20 : 18;
+        ef.draw(canvas, ey, left, box.y + 244, ePx, kArcadeYellow);
+        canvas.fillRect({left, box.y + 276, 128, 3}, kArcadeYellow);
     }
 
-    // Track, Difficulty & Action Controls
-    const std::string trackLabel = std::string(loftText("Pista: < ")) + loftText(trackName(roomLobby_.trackId)) + " >";
-    const std::string diffName = std::string(loftText("Classe: < ")) + difficultyLabel(roomLobby_.difficulty) + " >";
-    const char* action0 = roomLobby_.isHost ? loftText("INICIAR CORRIDA") : loftText("AGUARDANDO HOST...");
-    const char* labels[4] = {action0, trackLabel.c_str(), diffName.c_str(), loftText("Voltar")};
-    const int btnY = panel.y + 448;
+    // 4 Slanted Arcade Action Rows
+    const std::string action0 = roomLobby_.isHost ? loftText("INICIAR CORRIDA") : loftText("AGUARDANDO HOST");
+    const std::string trackVal = loftText(trackName(roomLobby_.trackId));
+    const std::string diffVal = difficultyLabel(roomLobby_.difficulty);
+    const std::string trackTxt = roomLobby_.isHost
+        ? (std::string(loftText("PISTA: ")) + "< " + trackVal + " >")
+        : (std::string(loftText("PISTA: ")) + trackVal);
+    const std::string diffTxt = roomLobby_.isHost
+        ? (std::string(loftText("CLASSE: ")) + "< " + diffVal + " >")
+        : (std::string(loftText("CLASSE: ")) + diffVal);
+    const std::string backTxt = loftText("VOLTAR");
+    const std::array<std::string, 4> rowLabels = {{action0, trackTxt, diffTxt, backTxt}};
+    const std::array<const char* const*, 4> rowIcons = {{kIconFlag, kIconTrack, kIconGauge, kMenuModes[4].icon}};
+
     for (int i = 0; i < 4; ++i) {
-        ui::Rect br{panel.x + 36, btnY + i * 68, panel.w - 72, 54};
+        const ui::Rect row = layout.actionRow(i);
         const bool sel = (roomLobbyFocus_ == i);
-        canvas.fillRect(br, sel ? (i == 0 ? ui::rgba(16, 185, 129, 72) : kGoldBg) : ui::rgba(24, 34, 52, 205), 12);
-        canvas.strokeRect(br, sel ? (i == 0 ? kEmerald : kGold) : kBorderMuted, sel ? 2 : 1, 12);
-        fonts.bold.draw(canvas, labels[i], br.x + 22, fonts.bold.centeredY(br.y, br.h, 21), 21,
-                        sel ? kTextPrimary : kTextSecondary);
+        const int edgeAtY = box.x + split.edgeAtY(row.y - box.y + row.h / 2) - 8;
+        if (sel) {
+            const ui::Color barCol = (i == 0 && roomLobby_.isHost) ? kEmerald : red;
+            drawKartSlantedBar(canvas, row, edgeAtY, barCol, kArcadeYellow);
+        }
+        drawKartPixelIcon(canvas, rowIcons[static_cast<size_t>(i)], row.x + 26, row.y + (row.h - 36) / 2,
+                          sel ? kArcadeYellow : kTextPrimary, 3);
+        const auto& rf = kartArcadeFont(pixel, fonts.bold, rowLabels[static_cast<size_t>(i)]);
+        const int rPx = (i == 1) ? (compact43_ ? 18 : 22) : ((&rf == &pixel) ? (compact43_ ? 24 : 30) : (compact43_ ? 21 : 25));
+        const int maxW = std::max(120, std::min(row.w, edgeAtY - row.x) - 86);
+        rf.drawTruncated(canvas, rowLabels[static_cast<size_t>(i)], row.x + 78,
+                         rf.centeredY(row.y, row.h, rPx), rPx, maxW,
+                         (i == 0 && !roomLobby_.isHost && !sel) ? kTextDim : kTextPrimary);
     }
-    const std::string hint = loftText("[Triângulo] Alternar Jogar / Assistir   •   Até 8 jogadores + espectadores ilimitados no Loft");
-    fonts.regular.draw(canvas, hint, panel.x + 36, panel.y + panel.h - 46, 17, kTextDim);
+
+    // Play / Spectate toggle pill (clickable + keyboard/gamepad hint)
+    {
+        const ui::Rect tog = layout.roleToggle();
+        const int edgeAtY = box.x + split.edgeAtY(tog.y - box.y + tog.h / 2) - 10;
+        const ui::Rect drawTog{tog.x, tog.y, std::min(tog.w, std::max(260, edgeAtY - tog.x)), tog.h};
+        const bool isSpec = (roomLobby_.localSeat == -1);
+        drawKartAngledFrame(canvas, drawTog, 8, isSpec ? kArcadeLight : kEmerald,
+                            isSpec ? kArcadeLight : kArcadeYellow, ui::rgba(10, 22, 42, 228));
+        drawKartPixelIcon(canvas, isSpec ? kIconEye : kMenuModes[1].icon,
+                          drawTog.x + 20, drawTog.y + (drawTog.h - 24) / 2,
+                          isSpec ? kArcadeLight : kEmerald, 2);
+        const std::string roleLbl = isSpec ? loftText("MODO: ESPECTADOR") : loftText("MODO: PILOTO");
+        const auto& rlf = kartArcadeFont(pixel, fonts.bold, roleLbl);
+        const int rlPx = (&rlf == &pixel) ? 18 : 16;
+        rlf.drawTruncated(canvas, roleLbl, drawTog.x + 56, rlf.centeredY(drawTog.y, drawTog.h, rlPx),
+                          rlPx, drawTog.w - 72, kTextPrimary);
+    }
+
+    // Right side: Angled-corner Loft Starting Grid card (8 slots)
+    {
+        const ui::Rect card = layout.rightCard();
+        drawKartAngledFrame(canvas, card, 14, kArcadeTrim, kArcadeYellow, ui::rgba(12, 24, 46, 236));
+        drawKartCheckeredBadge(canvas, card.x + 28, card.y + 26, 4, 2, 8, kArcadeYellow, red);
+        const std::string hdr = loftText("GRID DO LOFT (8 VAGAS)");
+        const auto& hf = kartArcadeFont(pixel, fonts.bold, hdr);
+        const int hPx = (&hf == &pixel) ? 22 : 20;
+        hf.draw(canvas, hdr, card.x + 74, hf.centeredY(card.y + 18, 34, hPx), hPx, kTextPrimary);
+
+        const std::string counts = std::to_string(roomLobby_.racerCount) + "/8 " + loftText("PILOTOS") +
+                                   "  •  " + std::to_string(roomLobby_.spectatorCount) + " " + loftText("ESPECTADORES");
+        fonts.bold.draw(canvas, counts, card.x + 28, card.y + 72, 18, kArcadeYellow);
+
+        const bool isSpec = (roomLobby_.localSeat == -1);
+        const std::string roleBadge = isSpec ? loftText("ESPECTADOR") : loftText("PILOTO");
+        const int rbw = fonts.bold.measure(roleBadge, 14) + 28;
+        const ui::Rect rb{card.x + card.w - 28 - rbw, card.y + 66, rbw, 32};
+        drawKartAngledRect(canvas, rb, 5, isSpec ? ui::rgba(56, 189, 248, 48) : ui::rgba(16, 185, 129, 54));
+        canvas.strokeRect(rb, isSpec ? kCyanNeon : kEmerald, 2, 4);
+        fonts.bold.draw(canvas, roleBadge, rb.x + 14, fonts.bold.centeredY(rb.y, rb.h, 14), 14,
+                        isSpec ? kCyanNeon : kEmerald);
+
+        canvas.fillRect({card.x + 28, card.y + 114, card.w - 56, 3}, kArcadeTrim);
+
+        // 2x4 Starting Grid
+        const int cols = 2;
+        const int gapX = 18;
+        const int gapY = 16;
+        const int cellW = (card.w - 56 - gapX) / cols;
+        const int cellH = 104;
+        const int gridY = card.y + 142;
+        for (int i = 0; i < kMaxRacers; ++i) {
+            const int c = i % cols;
+            const int r = i / cols;
+            const ui::Rect sr{card.x + 28 + c * (cellW + gapX), gridY + r * (cellH + gapY), cellW, cellH};
+            const bool occ = roomLobby_.racerOccupied[static_cast<size_t>(i)];
+            const bool isMe = (roomLobby_.localSeat == i);
+            drawKartAngledFrame(canvas, sr, 7,
+                                isMe ? kArcadeYellow : (occ ? kEmerald : ui::rgba(48, 68, 98)),
+                                isMe ? kArcadeYellow : (occ ? kArcadeLight : ui::rgba(62, 84, 118)),
+                                occ ? ui::rgba(20, 42, 74, 232) : ui::rgba(13, 24, 42, 200));
+            const std::string pTag = "P" + std::to_string(i + 1);
+            pixel.draw(canvas, pTag, sr.x + 16, sr.y + 16, 20,
+                       isMe ? kArcadeYellow : (occ ? kEmerald : kTextDim));
+            const std::string nm = occ && !roomLobby_.racerNames[static_cast<size_t>(i)].empty()
+                                       ? roomLobby_.racerNames[static_cast<size_t>(i)]
+                                       : std::string(loftText("BOT IA (VAGA ABERTA)"));
+            fonts.bold.drawTruncated(canvas, nm, sr.x + 16, sr.y + 50, 19, sr.w - 32,
+                                     occ ? kTextPrimary : kTextDim);
+            if (isMe) {
+                const char* you = loftText("VOCÊ");
+                const int yw = fonts.bold.measure(you, 12) + 16;
+                canvas.fillRect({sr.x + sr.w - yw - 14, sr.y + 16, yw, 22}, kArcadeYellow, 4);
+                fonts.bold.draw(canvas, you, sr.x + sr.w - yw - 6, fonts.bold.centeredY(sr.y + 16, 22, 12), 12, kArcadeInk);
+            }
+        }
+
+        // Bottom info bar inside card
+        const ui::Rect infoBox{card.x + 28, card.y + card.h - 118, card.w - 56, 86};
+        drawKartAngledRect(canvas, infoBox, 8, kArcadeDeep);
+        canvas.fillRect({infoBox.x + 10, infoBox.y + 6, infoBox.w - 20, 2}, kArcadeTrim);
+        const std::string infoLine = loftText("Até 8 jogadores no Loft + espectadores ilimitados. Bots preenchem as vagas abertas.");
+        const auto infoLines = fonts.semibold.wrap(infoLine, 16, infoBox.w - 36, 2);
+        int iy = infoBox.y + (infoBox.h - static_cast<int>(infoLines.size()) * 24) / 2;
+        for (const auto& l : infoLines) {
+            fonts.semibold.draw(canvas, l, infoBox.x + 18, iy, 16, kTextSecondary);
+            iy += 24;
+        }
+    }
+
+    // Adaptive bottom footer bar
+    std::vector<KartFooterHint> hints;
+    hints.push_back({"Enter", ui::PadButton::Cross, false, loftText("Selecionar")});
+    hints.push_back({"← →", ui::PadButton::Cross, true, loftText("Pista / Classe")});
+    hints.push_back({"Esc", ui::PadButton::Circle, false, loftText("Voltar")});
+    drawKartFooterBar(canvas, fonts, pixel, box, left, hints,
+                      box.x + box.w - (compact43_ ? 56 : 104),
+                      loftText("Jogar / Assistir"), "T", ui::PadButton::Triangle);
 }
 
 void KartUi::renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const {
-    canvas.fillRect(box, ui::rgba(10, 14, 28, 255));
-    const auto stageMode = onlineSearching_ ? online::AstrolabeStageMode::Searching : online::AstrolabeStageMode::Idle;
-    online::renderAstrolabeStage(canvas, nowSeconds, box.x + box.w / 2, box.y + box.h / 2 - 40, stageMode);
+    renderMenuRace(canvas, fonts, box, nowSeconds);
+    const ui::Font& pixel = kartPixelFont(fonts.bold);
+    const ui::Color red = engine_.track().theme.curbA;
+    const KartOnlineLayout layout{box, compact43_};
 
-    const std::string title = loftText("PSBOX KART — ONLINE VERSUS");
-    fonts.bold.draw(canvas, title, box.x + (box.w - fonts.bold.measure(title, 38)) / 2, box.y + 62, 38, kTextPrimary);
-    const std::string sub = onlineStatusMsg_.empty()
-        ? loftText("Matchmaking 2–8 pilotos ou Sala Privada PIN (espectadores ilimitados)")
-        : onlineStatusMsg_;
-    fonts.semibold.drawTruncated(canvas, sub, box.x + 80, box.y + 118, 20, box.w - 160, kCyanNeon);
-
-    if (onlineReadyActive_) {
-        online::ReadyCheckOverlay ov;
-        ov.active = true;
-        ov.remainingSec = onlineReadyRemSec_;
-        ov.myReady = onlineMyReady_;
-        ov.focusBtn = onlineFocusBtn_;
-        online::ReadyCheckLabels lbls;
-        lbls.eyebrow = "FILA CASUAL · CORRIDA PRONTA";
-        lbls.title = "PILOTOS ENCONTRADOS!";
-        lbls.challengerLine = std::to_string(std::max(2, onlineRacersCount_)) + " pilotos na pista";
-        ov.renderModal(canvas, fonts, nowSeconds, lbls, box.w, box.h);
-        return;
-    }
-
-    if (onlinePinModalOpen_) {
-        const ui::Rect modal{box.x + box.w / 2 - 360, box.y + box.h / 2 - 190, 720, 380};
-        canvas.fillRect(modal, ui::rgba(13, 21, 36, 246), 20);
-        canvas.strokeRect(modal, kGoldBorder, 2, 20);
-        fonts.bold.draw(canvas, loftText("SALA PRIVADA ONLINE (PIN)"), modal.x + 36, modal.y + 32, 26, kTextPrimary);
-        const std::string pinLine = std::string(loftText("PIN: ")) + onlinePinCode_ +
-                                    "   •   " + std::to_string(onlineRacersCount_) + "/8 pilotos  ·  " +
-                                    std::to_string(onlineSpectatorsCount_) + " assistindo";
-        fonts.bold.draw(canvas, pinLine, modal.x + 36, modal.y + 84, 22, kGold);
-        const char* pBtns[3] = {loftText("Criar Sala (PIN)"), loftText("Entrar como Piloto"), loftText("Assistir Sala")};
-        for (int i = 0; i < 3; ++i) {
-            ui::Rect r{modal.x + 36 + i * 224, modal.y + 180, 206, 62};
-            online::drawOnlinePlaqueButton(canvas, fonts, r, online::OnlineArtId::PlaqueModalIdle,
-                                           pBtns[i], onlineFocusBtn_ == i, kCyanNeon, false, 16, nowSeconds);
-        }
-        fonts.regular.draw(canvas, loftText("[O] Voltar"), modal.x + 36, modal.y + modal.h - 46, 17, kTextDim);
-        return;
-    }
-
+    // Dedicated full-card Filling state (30s countdown + 8-slot Starting Grid + Bots)
     if (onlineFilling_) {
-        const ui::Rect card{box.x + box.w / 2 - 420, box.y + 185, 840, 390};
-        canvas.fillRect(card, ui::rgba(13, 21, 36, 240), 20);
-        canvas.strokeRect(card, kEmerald, 2, 20);
+        canvas.fillRect(box, ui::rgba(5, 11, 22, 184));
+        const ui::Rect card = layout.fillingCard();
+        drawKartAngledFrame(canvas, card, 16, kEmerald, kArcadeYellow, ui::rgba(13, 27, 50, 244));
+
+        // Header bar with checkered flag + huge countdown
+        drawKartCheckeredBadge(canvas, card.x + 34, card.y + 30, 4, 2, 9, kArcadeYellow, red);
+        const std::string hdr = loftText("GRID ENCONTRADO");
+        const auto& hf = kartArcadeFont(pixel, fonts.bold, hdr);
+        const int hPx = (&hf == &pixel) ? 32 : 28;
+        hf.draw(canvas, hdr, card.x + 86, hf.centeredY(card.y + 20, 48, hPx), hPx, kTextPrimary);
+
         const int remSec = std::max(0, static_cast<int>(std::ceil(onlineFillRemSec_)));
-        const std::string hdr = std::string(loftText("SALA ENCONTRADA  •  INICIANDO EM ")) + std::to_string(remSec) + "s";
-        fonts.bold.draw(canvas, hdr, card.x + (card.w - fonts.bold.measure(hdr, 28)) / 2, card.y + 34, 28, kGold);
-        const std::string info = std::to_string(std::max(2, onlineRacersCount_)) + "/8 " +
-                                 loftText("pilotos humanos (bots completam as vagas)  •  ") +
-                                 (onlineIsHost_ ? loftText("Você é o Host P2P") : loftText("Conectando ao Host P2P"));
-        fonts.semibold.draw(canvas, info, card.x + (card.w - fonts.semibold.measure(info, 17)) / 2, card.y + 84, 17, kCyanNeon);
-        for (size_t i = 0; i < onlineRacers_.size() && i < 8; ++i) {
-            const int col = static_cast<int>(i / 4);
-            const int row = static_cast<int>(i % 4);
-            ui::Rect r{card.x + 40 + col * 390, card.y + 132 + row * 48, 370, 38};
-            canvas.fillRect(r, ui::rgba(22, 34, 54, 230), 10);
-            canvas.strokeRect(r, onlineRacers_[i].first == onlineHostXuid_ ? kGold : kBorderMuted, 1, 10);
-            const std::string nm = "P" + std::to_string(i + 1) + " · " + onlineRacers_[i].second +
-                                   (onlineRacers_[i].first == onlineHostXuid_ ? " [HOST]" : "");
-            fonts.semibold.drawTruncated(canvas, nm, r.x + 14, fonts.semibold.centeredY(r.y, r.h, 16), 16, r.w - 28, kTextPrimary);
+        const std::string cdTxt = std::to_string(remSec) + "s";
+        const int cdW = pixel.measure(cdTxt, 44);
+        pixel.draw(canvas, cdTxt, card.x + card.w - 36 - cdW, card.y + 18, 44,
+                   remSec <= 5 ? red : kArcadeYellow);
+
+        // Smooth 30s countdown bar
+        const ui::Rect progBg{card.x + 34, card.y + 82, card.w - 68, 14};
+        canvas.fillRect(progBg, kArcadeDeep, 4);
+        const float frac = std::clamp(onlineFillRemSec_ / 30.0f, 0.0f, 1.0f);
+        const int fillW = std::max(0, static_cast<int>(std::lround(frac * static_cast<float>(progBg.w))));
+        if (fillW > 0) {
+            canvas.fillRect({progBg.x, progBg.y, fillW, progBg.h}, remSec <= 5 ? red : kArcadeYellow, 4);
         }
-        const char* cancelHint = loftText("[O] Cancelar e Sair da Corrida");
-        fonts.regular.draw(canvas, cancelHint, card.x + (card.w - fonts.regular.measure(cancelHint, 17)) / 2, card.y + card.h - 44, 17, kTextDim);
+
+        // Info row
+        const std::string countInfo = std::to_string(std::max(1, onlineRacersCount_)) + "/8 " +
+                                      loftText("PILOTOS HUMANOS · BOTS COMPLETAM AS VAGAS");
+        fonts.semibold.draw(canvas, countInfo, card.x + 34, card.y + 114, 18, kArcadeLight);
+        const std::string p2pTag = onlineIsHost_ ? loftText("HOST P2P") : loftText("CONECTADO AO HOST");
+        const int ptW = fonts.bold.measure(p2pTag, 14) + 26;
+        const ui::Rect pt{card.x + card.w - 34 - ptW, card.y + 110, ptW, 30};
+        drawKartAngledRect(canvas, pt, 5, onlineIsHost_ ? ui::rgba(255, 213, 42, 46) : ui::rgba(56, 189, 248, 42));
+        canvas.strokeRect(pt, onlineIsHost_ ? kArcadeYellow : kCyanNeon, 2, 4);
+        fonts.bold.draw(canvas, p2pTag, pt.x + 13, fonts.bold.centeredY(pt.y, pt.h, 14), 14,
+                        onlineIsHost_ ? kArcadeYellow : kCyanNeon);
+
+        // 2x4 Starting Grid showing ALL 8 slots (humans + bots!)
+        const int gapX = 20;
+        const int gapY = 14;
+        const int cellW = (card.w - 68 - gapX) / 2;
+        const int cellH = 82;
+        const int gridY = card.y + 162;
+        for (int i = 0; i < kMaxRacers; ++i) {
+            const int c = i % 2;
+            const int r = i / 2;
+            const ui::Rect sr{card.x + 34 + c * (cellW + gapX), gridY + r * (cellH + gapY), cellW, cellH};
+            const bool isHuman = (static_cast<size_t>(i) < onlineRacers_.size());
+            const bool isHostRacer = isHuman && (onlineRacers_[static_cast<size_t>(i)].first == onlineHostXuid_);
+            drawKartAngledFrame(canvas, sr, 7,
+                                isHostRacer ? kArcadeYellow : (isHuman ? kEmerald : ui::rgba(48, 68, 98)),
+                                isHostRacer ? kArcadeYellow : (isHuman ? kArcadeLight : ui::rgba(62, 84, 118)),
+                                isHuman ? ui::rgba(20, 42, 74, 234) : ui::rgba(12, 22, 38, 198));
+            const std::string pTag = "P" + std::to_string(i + 1);
+            pixel.draw(canvas, pTag, sr.x + 16, pixel.centeredY(sr.y, sr.h, 20), 20,
+                       isHostRacer ? kArcadeYellow : (isHuman ? kEmerald : kTextDim));
+            const std::string nm = isHuman ? onlineRacers_[static_cast<size_t>(i)].second : loftText("BOT IA");
+            fonts.bold.drawTruncated(canvas, nm, sr.x + 76, fonts.bold.centeredY(sr.y, sr.h, 20), 20,
+                                     sr.w - (isHostRacer ? 186 : 96), isHuman ? kTextPrimary : kTextDim);
+            if (isHostRacer) {
+                const char* hb = "HOST";
+                const int hw = fonts.bold.measure(hb, 12) + 16;
+                canvas.fillRect({sr.x + sr.w - hw - 14, sr.y + (sr.h - 24) / 2, hw, 24}, kArcadeYellow, 4);
+                fonts.bold.draw(canvas, hb, sr.x + sr.w - hw - 6, fonts.bold.centeredY(sr.y + (sr.h - 24) / 2, 24, 12), 12, kArcadeInk);
+            }
+        }
+
+        // Cancel slanted button
+        const ui::Rect cancelBtn = layout.fillingCancelBtn();
+        drawKartSlantedBar(canvas, cancelBtn, cancelBtn.x + cancelBtn.w, red, kArcadeYellow);
+        const std::string cLbl = loftText("CANCELAR E SAIR");
+        const auto& cf = kartArcadeFont(pixel, fonts.bold, cLbl);
+        const int cPx = (&cf == &pixel) ? 22 : 19;
+        const int cW = cf.measure(cLbl, cPx);
+        cf.draw(canvas, cLbl, cancelBtn.x + (cancelBtn.w - cW) / 2,
+                cf.centeredY(cancelBtn.y, cancelBtn.h, cPx), cPx, kTextPrimary);
+
+        std::vector<KartFooterHint> hints;
+        hints.push_back({"Esc", ui::PadButton::Circle, false, loftText("Cancelar")});
+        drawKartFooterBar(canvas, fonts, pixel, box, layout.leftX(), hints);
         return;
     }
 
-    // Mode tabs pill (Casual Ativo / Rankeada Em breve)
+    // Standard PSBox Kart Split Arcade Layout (Idle & Searching!)
+    const KartSplitMetrics split = drawKartSplitBackdrop(canvas, box, 43, kArcadeInk, red);
+    const int left = layout.leftX();
+
+    // Header: PSBox / ONLINE + yellow checkered flag
+    pixel.draw(canvas, "PSBox", left - (&pixel != &fonts.bold ? 5 : 0), box.y + 58, 48, kTextPrimary);
+    const int oSize = compact43_ ? 92 : 122;
+    pixel.draw(canvas, "ONLINE", left + 6, box.y + 74, oSize, red);
+    const int logoEnd = pixel.draw(canvas, "ONLINE", left, box.y + 68, oSize, kTextPrimary);
+    drawKartCheckeredBadge(canvas, logoEnd + 4, box.y + (compact43_ ? 116 : 126), 4, 3, compact43_ ? 10 : 12, kArcadeYellow);
+
+    // Casual / Ranked Racing Mode Tabs (under header)
     {
-        const ui::Rect cas{box.x + box.w / 2 - 220, box.y + 210, 210, 44};
-        const ui::Rect rnk{box.x + box.w / 2 + 10, box.y + 210, 210, 44};
-        canvas.fillRect(cas, ui::rgba(16, 185, 129, 52), 22);
-        canvas.strokeRect(cas, kEmerald, 2, 22);
-        fonts.bold.draw(canvas, loftText("Casual · Ativo"), cas.x + (cas.w - fonts.bold.measure(loftText("Casual · Ativo"), 16)) / 2,
-                        fonts.bold.centeredY(cas.y, cas.h, 16), 16, kEmerald);
-        canvas.fillRect(rnk, ui::rgba(30, 41, 59, 175), 22);
-        canvas.strokeRect(rnk, kBorderMuted, 1, 22);
-        fonts.semibold.draw(canvas, loftText("Rankeada · Em breve"), rnk.x + (rnk.w - fonts.semibold.measure(loftText("Rankeada · Em breve"), 15)) / 2,
-                            fonts.semibold.centeredY(rnk.y, rnk.h, 15), 15, kTextDim);
+        const int tabY = box.y + 258;
+        const char* casLbl = loftText("CASUAL");
+        const char* rnkLbl = loftText("RANKEADA");
+        const auto& casF = kartArcadeFont(pixel, fonts.bold, casLbl);
+        const auto& rnkF = kartArcadeFont(pixel, fonts.bold, rnkLbl);
+        const int casPx = (&casF == &pixel) ? 24 : 21;
+        const int rnkPx = (&rnkF == &pixel) ? 22 : 19;
+        const int casW = casF.measure(casLbl, casPx);
+        casF.draw(canvas, casLbl, left, tabY, casPx, kArcadeYellow);
+        canvas.fillRect({left, tabY + 34, casW, 4}, kArcadeYellow);
+        const char* atv = loftText("ATIVO");
+        canvas.fillRect({left, tabY + 46, fonts.bold.measure(atv, 11) + 14, 20}, ui::rgba(16, 185, 129, 58), 4);
+        fonts.bold.draw(canvas, atv, left + 7, fonts.bold.centeredY(tabY + 46, 20, 11), 11, kEmerald);
+
+        const int rnkX = left + std::max(casW + 46, 188);
+        rnkF.draw(canvas, rnkLbl, rnkX, tabY + 2, rnkPx, kTextDim);
+        const char* soon = loftText("EM BREVE");
+        canvas.fillRect({rnkX, tabY + 46, fonts.bold.measure(soon, 11) + 14, 20}, ui::rgba(71, 85, 105, 90), 4);
+        fonts.bold.draw(canvas, soon, rnkX + 7, fonts.bold.centeredY(tabY + 46, 20, 11), 11, kTextDim);
     }
 
-    const int bw = 420;
-    const int bx = box.x + (box.w - bw) / 2;
-    const char* btns[3] = {
-        onlineSearching_ ? loftText("Cancelar Busca") : loftText("Buscar Corrida (Casual)"),
-        loftText("Sala Privada (PIN / Espectador)"),
-        loftText("Voltar")
-    };
+    // 3 Signature Slanted Racing Action Rows
+    const bool searchingPulse = ((static_cast<int>(nowSeconds * 4.0f) & 1) == 0);
+    const std::string row0 = onlineSearching_ ? loftText("CANCELAR BUSCA") : loftText("BUSCAR CORRIDA");
+    const std::string row1 = loftText("SALA PRIVADA");
+    const std::string row2 = loftText("VOLTAR");
+    const std::array<std::string, 3> rows = {{row0, row1, row2}};
+    const std::array<const char* const*, 3> rowIcons = {{
+        onlineSearching_ ? kIconStop : kIconFlag,
+        kIconKey,
+        kMenuModes[4].icon
+    }};
+
     for (int i = 0; i < 3; ++i) {
-        ui::Rect br{bx, box.y + 320 + i * 96, bw, 68};
-        online::drawOnlinePlaqueButton(canvas, fonts, br,
-                                       (i == 0 && onlineSearching_) ? online::OnlineArtId::PlaqueHeroCancel : online::OnlineArtId::PlaqueHeroIdle,
-                                       btns[i], onlineFocusBtn_ == i, i == 0 ? kEmerald : kCyanNeon,
-                                       (i == 0 && !onlineKartEnabled_), 19, nowSeconds, i == 0 && onlineKartEnabled_);
+        const ui::Rect row = layout.modeRow(i);
+        const bool sel = (!onlinePinModalOpen_ && !onlineReadyActive_ && onlineFocusBtn_ == i);
+        const bool disabled = (i == 0 && !onlineKartEnabled_ && !onlineSearching_);
+        const int edgeAtY = box.x + split.edgeAtY(row.y - box.y + row.h / 2) - 8;
+        if (sel) {
+            const ui::Color barCol = (i == 0 && onlineSearching_)
+                                         ? (searchingPulse ? ui::rgba(217, 119, 6) : red)
+                                         : (disabled ? ui::rgba(71, 85, 105) : red);
+            drawKartSlantedBar(canvas, row, edgeAtY, barCol, kArcadeYellow);
+        }
+        const ui::Color icCol = sel ? kArcadeYellow : (disabled ? kTextDim : kTextPrimary);
+        drawKartPixelIcon(canvas, rowIcons[static_cast<size_t>(i)], row.x + 26, row.y + (row.h - 36) / 2, icCol, 3);
+        const auto& rf = kartArcadeFont(pixel, fonts.bold, rows[static_cast<size_t>(i)]);
+        const int rPx = (&rf == &pixel) ? (compact43_ ? 24 : 30) : (compact43_ ? 22 : 26);
+        const int maxW = std::max(120, std::min(row.w, edgeAtY - row.x) - 86);
+        rf.drawTruncated(canvas, rows[static_cast<size_t>(i)], row.x + 78,
+                         rf.centeredY(row.y, row.h, rPx) - (i == 1 ? 8 : 0),
+                         rPx, maxW, disabled && !sel ? kTextDim : kTextPrimary);
+        if (i == 1) {
+            const char* subTag = loftText("PIN / ESPECTADOR");
+            fonts.semibold.draw(canvas, subTag, row.x + 78, row.y + 46, 13,
+                                sel ? kArcadeYellow : kTextDim);
+        }
+    }
+
+    // Cilindrada selector (identical style to Main Menu!)
+    pixel.draw(canvas, loftText("CILINDRADA"), left, box.y + 786, 22, kTextSecondary);
+    for (int d = 0; d < 3; ++d) {
+        const ui::Rect r = layout.difficulty(d);
+        const auto diff = static_cast<KartDifficulty>(d);
+        const bool selected = (selectedDifficulty_ == diff);
+        const char* label = difficultyLabel(diff);
+        pixel.draw(canvas, label, r.x + (r.w - pixel.measure(label, 25)) / 2,
+                   pixel.centeredY(r.y, r.h, 25), 25, selected ? kArcadeYellow : kTextSecondary);
+        if (selected) canvas.fillRect({r.x, r.y + r.h - 3, r.w, 3}, kArcadeYellow);
+    }
+
+    // Right side over live Mode-7 track: Angled-corner GRID ONLINE · P2P showcase card
+    {
+        const ui::Rect card = layout.rightCard();
+        drawKartAngledFrame(canvas, card, 14, onlineSearching_ ? kArcadeYellow : kArcadeTrim,
+                            onlineSearching_ ? kArcadeYellow : kArcadeLight, ui::rgba(12, 24, 46, 236));
+
+        // Top card header + live status badge
+        drawKartCheckeredBadge(canvas, card.x + 28, card.y + 26, 4, 2, 8, kArcadeYellow, red);
+        const std::string hdr = loftText("GRID ONLINE · P2P");
+        const auto& hf = kartArcadeFont(pixel, fonts.bold, hdr);
+        const int hPx = (&hf == &pixel) ? 21 : 19;
+        hf.draw(canvas, hdr, card.x + 74, hf.centeredY(card.y + 18, 34, hPx), hPx, kTextPrimary);
+
+        const std::string badgeTxt = onlineSearching_ ? loftText("BUSCANDO...")
+                                   : onlineKartEnabled_ ? loftText("CASUAL · ATIVO")
+                                                        : loftText("OFFLINE");
+        const ui::Color badgeCol = onlineSearching_ ? kArcadeYellow
+                                 : onlineKartEnabled_ ? kEmerald
+                                                      : red;
+        const int bw = fonts.bold.measure(badgeTxt, 13) + 28;
+        const ui::Rect bp{card.x + card.w - 28 - bw, card.y + 22, bw, 30};
+        drawKartAngledRect(canvas, bp, 5, ui::withAlpha(badgeCol, 42));
+        canvas.strokeRect(bp, badgeCol, 2, 4);
+        fonts.bold.draw(canvas, badgeTxt, bp.x + 14, fonts.bold.centeredY(bp.y, bp.h, 13), 13, badgeCol);
+
+        canvas.fillRect({card.x + 28, card.y + 68, card.w - 56, 3}, onlineSearching_ ? kArcadeYellow : kArcadeTrim);
+
+        // Player Kart Showcase + Driver Stats
+        const ui::Rect pit{card.x + 28, card.y + 88, card.w - 56, 178};
+        drawKartAngledRect(canvas, pit, 10, ui::rgba(8, 17, 34, 224));
+        const int kcx = pit.x + 106;
+        const int kcy = pit.y + 114;
+        canvas.fillCircle(static_cast<float>(kcx), static_cast<float>(kcy), 62.0f,
+                          ui::withAlpha(playerKartStyle_.primaryColor, 42));
+        canvas.fillRect({kcx - 56, kcy + 26, 112, 16}, ui::rgba(0, 0, 0, 128), 8);
+        const ui::Image& kartSpr = menuGarageDirs_[static_cast<size_t>(garagePreviewDir_ & 7)];
+        if (kartSpr.w > 0 && kartSpr.h > 0) {
+            constexpr int kSz = 148;
+            LoftRenderer::drawScaledSubImage(canvas, kartSpr, {0, 0, kartSpr.w, kartSpr.h},
+                                             {kcx - kSz / 2, pit.y + 14, kSz, kSz}, 255);
+        }
+
+        const int infoX = pit.x + 206;
+        const int infoW = std::max(140, pit.w - 224);
+        fonts.bold.draw(canvas, loftText("SEU PILOTO"), infoX, pit.y + 24, 13, kArcadeLight);
+        fonts.bold.drawTruncated(canvas, playerName_, infoX, pit.y + 46, 28, infoW, kTextPrimary);
+        const std::string classInfo = std::string(loftText("CLASSE: ")) + difficultyLabel(selectedDifficulty_);
+        pixel.draw(canvas, classInfo, infoX, pit.y + 92, 18, kArcadeYellow);
+
+        const std::string goldTag = loftText("+GOLD POR CORRIDA");
+        const int gw = fonts.bold.measure(goldTag, 13) + 22;
+        const ui::Rect gp{infoX, pit.y + 126, std::min(infoW, gw), 28};
+        drawKartAngledRect(canvas, gp, 5, ui::rgba(255, 213, 42, 34));
+        canvas.strokeRect(gp, kArcadeYellow, 1, 4);
+        fonts.bold.drawTruncated(canvas, goldTag, gp.x + 11, fonts.bold.centeredY(gp.y, gp.h, 13), 13, gp.w - 22, kArcadeYellow);
+
+        // Compact 2x4 Starting Grid Preview
+        const int gridY = card.y + 290;
+        const int gapX = 14;
+        const int gapY = 12;
+        const int cellW = (card.w - 56 - gapX) / 2;
+        const int cellH = 68;
+        const int scanIdx = 1 + (static_cast<int>(nowSeconds * 4.0f) % 7);
+        for (int i = 0; i < kMaxRacers; ++i) {
+            const int c = i % 2;
+            const int r = i / 2;
+            const ui::Rect sr{card.x + 28 + c * (cellW + gapX), gridY + r * (cellH + gapY), cellW, cellH};
+            const bool isP1 = (i == 0);
+            const bool scanningHere = onlineSearching_ && (i == scanIdx);
+            drawKartAngledFrame(canvas, sr, 6,
+                                isP1 ? kArcadeYellow : (scanningHere ? kArcadeLight : ui::rgba(46, 66, 96)),
+                                isP1 ? kArcadeYellow : (scanningHere ? kCyanNeon : ui::rgba(58, 80, 114)),
+                                isP1 ? ui::rgba(26, 48, 82, 232) : (scanningHere ? ui::rgba(18, 42, 72, 224) : ui::rgba(12, 22, 38, 198)));
+            pixel.draw(canvas, "P" + std::to_string(i + 1), sr.x + 14, pixel.centeredY(sr.y, sr.h, 17), 17,
+                       isP1 ? kArcadeYellow : (scanningHere ? kArcadeLight : kTextDim));
+            const std::string slotName = isP1 ? playerName_
+                                       : (onlineSearching_ ? std::string(loftText("PROCURANDO..."))
+                                                           : std::string(loftText("VAGA / BOT IA")));
+            fonts.semibold.drawTruncated(canvas, slotName, sr.x + 62, fonts.semibold.centeredY(sr.y, sr.h, 16), 16,
+                                         sr.w - 76, isP1 ? kTextPrimary : (scanningHere ? kArcadeLight : kTextDim));
+        }
+
+        // Bottom status readout panel
+        const ui::Rect stBox{card.x + 28, card.y + card.h - 156, card.w - 56, 126};
+        drawKartAngledRect(canvas, stBox, 8, kArcadeDeep);
+        canvas.fillRect({stBox.x + 12, stBox.y + 6, stBox.w - 24, 2}, onlineSearching_ ? kArcadeYellow : kArcadeTrim);
+        const std::string statusMsg = onlineStatusMsg_.empty()
+            ? loftText("Matchmaking 2–8 pilotos ou Sala Privada PIN (espectadores ilimitados)")
+            : onlineStatusMsg_;
+        const auto stLines = fonts.semibold.wrap(statusMsg, 17, stBox.w - 40, 2);
+        int sy = stBox.y + 24;
+        for (const auto& l : stLines) {
+            fonts.semibold.draw(canvas, l, stBox.x + 20, sy, 17, onlineKartEnabled_ ? kTextPrimary : ui::rgba(253, 186, 116));
+            sy += 24;
+        }
+        const std::string ruleLine = loftText("2–8 PILOTOS · TIMER 30S · P2P DIRETO");
+        fonts.bold.drawTruncated(canvas, ruleLine, stBox.x + 20, stBox.y + stBox.h - 34, 13, stBox.w - 40, kArcadeYellow);
+    }
+
+    // Adaptive bottom footer bar
+    std::vector<KartFooterHint> hints;
+    hints.push_back({"Enter", ui::PadButton::Cross, false, loftText("Selecionar")});
+    hints.push_back({"← →", ui::PadButton::Cross, true, loftText("Cilindrada")});
+    hints.push_back({"Esc", ui::PadButton::Circle, false, loftText("Voltar")});
+    drawKartFooterBar(canvas, fonts, pixel, box, left, hints);
+
+    // Ready Check Modal (100% PSBox Kart arcade style — NO online_lobby_kit!)
+    if (onlineReadyActive_) {
+        canvas.fillRect(box, ui::rgba(4, 9, 18, 200));
+        const ui::Rect m = layout.readyModal();
+        drawKartAngledFrame(canvas, m, 14, kEmerald, kArcadeYellow, kArcadeInk);
+        drawKartCheckeredBadge(canvas, m.x + 28, m.y + 24, 4, 2, 8, kArcadeYellow, red);
+        const std::string ey = loftText("FILA CASUAL · CORRIDA PRONTA");
+        fonts.bold.draw(canvas, ey, m.x + 74, m.y + 28, 16, kArcadeYellow);
+        canvas.fillRect({m.x + 28, m.y + 66, m.w - 56, 3}, kEmerald);
+
+        const std::string title = loftText("PILOTOS ENCONTRADOS!");
+        const int tw = fonts.bold.measure(title, 34);
+        fonts.bold.draw(canvas, title, m.x + (m.w - tw) / 2, m.y + 98, 34, kTextPrimary);
+
+        const std::string cnt = std::to_string(std::max(2, onlineRacersCount_)) + " " + loftText("pilotos na pista");
+        const int cw = fonts.semibold.measure(cnt, 20);
+        fonts.semibold.draw(canvas, cnt, m.x + (m.w - cw) / 2, m.y + 154, 20, kArcadeLight);
+
+        const int remSec = std::max(0, static_cast<int>(std::ceil(onlineReadyRemSec_)));
+        const std::string secTxt = std::to_string(remSec) + "s";
+        const int sw = pixel.measure(secTxt, 32);
+        pixel.draw(canvas, secTxt, m.x + (m.w - sw) / 2, m.y + 194, 32, remSec <= 3 ? red : kArcadeYellow);
+
+        const ui::Rect progBg{m.x + 64, m.y + 244, m.w - 128, 14};
+        canvas.fillRect(progBg, kArcadeDeep, 4);
+        const float frac = std::clamp(onlineReadyRemSec_ / 10.0f, 0.0f, 1.0f);
+        canvas.fillRect({progBg.x, progBg.y, static_cast<int>(std::lround(frac * progBg.w)), progBg.h},
+                        remSec <= 3 ? red : kEmerald, 4);
+
+        const std::array<std::string, 2> rLabels = {{
+            onlineMyReady_ ? loftText("AGUARDANDO...") : loftText("PRONTO!"),
+            loftText("RECUSAR")
+        }};
+        for (int i = 0; i < 2; ++i) {
+            const ui::Rect br = layout.readyBtn(i);
+            const bool sel = (onlineFocusBtn_ == i);
+            const ui::Color fill = sel ? (i == 0 ? kEmerald : red) : ui::rgba(22, 38, 66, 232);
+            drawKartSlantedBar(canvas, br, br.x + br.w, fill, sel ? kArcadeYellow : kArcadeTrim);
+            const int lw = fonts.bold.measure(rLabels[static_cast<size_t>(i)], 21);
+            fonts.bold.draw(canvas, rLabels[static_cast<size_t>(i)], br.x + (br.w - lw) / 2,
+                            fonts.bold.centeredY(br.y, br.h, 21), 21, kTextPrimary);
+        }
+        return;
+    }
+
+    // Private Room PIN Modal (100% PSBox Kart arcade style — NO online_lobby_kit!)
+    if (onlinePinModalOpen_) {
+        canvas.fillRect(box, ui::rgba(4, 9, 18, 200));
+        const ui::Rect m = layout.pinModal();
+        drawKartAngledFrame(canvas, m, 14, kArcadeYellow, red, kArcadeInk);
+        drawKartCheckeredBadge(canvas, m.x + 28, m.y + 26, 4, 2, 8, kArcadeYellow, red);
+        drawKartPixelIcon(canvas, kIconKey, m.x + 74, m.y + 22, kArcadeYellow, 2);
+        const std::string hdr = loftText("SALA PRIVADA ONLINE (PIN)");
+        fonts.bold.draw(canvas, hdr, m.x + 110, m.y + 24, 24, kTextPrimary);
+        canvas.fillRect({m.x + 28, m.y + 68, m.w - 56, 3}, kArcadeYellow);
+
+        // Arcade Scoreboard PIN Display
+        const ui::Rect pinBox{m.x + 36, m.y + 98, m.w - 72, 132};
+        drawKartAngledRect(canvas, pinBox, 10, kArcadeDeep);
+        canvas.fillRect({pinBox.x + 14, pinBox.y + 6, pinBox.w - 28, 2}, kArcadeTrim);
+        const std::string pinTag = loftText("CÓDIGO PIN");
+        fonts.bold.draw(canvas, pinTag, pinBox.x + (pinBox.w - fonts.bold.measure(pinTag, 14)) / 2,
+                        pinBox.y + 18, 14, kArcadeLight);
+        std::string spacedPin;
+        for (size_t i = 0; i < onlinePinCode_.size(); ++i) {
+            if (i > 0) spacedPin += "  ";
+            spacedPin.push_back(onlinePinCode_[i]);
+        }
+        const int pw = pixel.measure(spacedPin, 54);
+        pixel.draw(canvas, spacedPin, pinBox.x + (pinBox.w - pw) / 2, pinBox.y + 42, 54, kArcadeYellow);
+
+        const std::string roomInfo = std::to_string(onlineRacersCount_) + "/8 " + loftText("pilotos") +
+                                     "  •  " + std::to_string(onlineSpectatorsCount_) + " " + loftText("assistindo");
+        fonts.semibold.draw(canvas, roomInfo,
+                            pinBox.x + (pinBox.w - fonts.semibold.measure(roomInfo, 16)) / 2,
+                            pinBox.y + pinBox.h - 28, 16, kTextSecondary);
+
+        // 3 Angled Arcade Action Buttons
+        const std::array<std::string, 3> pBtns = {{
+            loftText("Criar Sala (PIN)"),
+            loftText("Entrar como Piloto"),
+            loftText("Assistir Sala")
+        }};
+        const std::array<const char* const*, 3> pIcons = {{kIconKey, kIconFlag, kIconEye}};
+        for (int i = 0; i < 3; ++i) {
+            const ui::Rect r = layout.pinBtn(i);
+            const bool sel = (onlineFocusBtn_ == i);
+            drawKartAngledFrame(canvas, r, 8,
+                                sel ? kArcadeYellow : kArcadeTrim,
+                                sel ? kArcadeYellow : kArcadeLight,
+                                sel ? red : ui::rgba(20, 36, 64, 232));
+            drawKartPixelIcon(canvas, pIcons[static_cast<size_t>(i)], r.x + (r.w - 24) / 2, r.y + 14,
+                              sel ? kArcadeYellow : kArcadeLight, 2);
+            const int tw = fonts.bold.measure(pBtns[static_cast<size_t>(i)], 16);
+            const int lx = std::max(r.x + 12, r.x + (r.w - tw) / 2);
+            fonts.bold.drawTruncated(canvas, pBtns[static_cast<size_t>(i)],
+                                     lx, r.y + 48, 16, r.w - 24,
+                                     kTextPrimary);
+        }
+
+        const bool kb = ui::g_keyboardHints.load();
+        const std::string hint = kb ? loftText("← → Selecionar  •  Enter Confirmar  •  Esc Voltar")
+                                    : ui::formatPromptText(loftText("← → Selecionar  •  [X] Confirmar  •  [O] Voltar"));
+        fonts.semibold.draw(canvas, hint, m.x + (m.w - fonts.semibold.measure(hint, 15)) / 2,
+                            m.y + m.h - 56, 15, kTextDim);
     }
 }
 
@@ -1379,6 +2166,7 @@ void KartUi::startChampionship(float introSeconds) {
     screen_ = KartScreen::Racing;
     paused_ = false;
     garageOpen_ = false;
+    localVersusEmptyModalOpen_ = false;
     exitRequested_ = false;
     pauseFocusBtn_ = 0;
     standingsFocusBtn_ = 0;
@@ -1444,6 +2232,7 @@ bool KartUi::consumeStyleChanged(KartStyle& outStyle) {
 
 void KartUi::openGarage() {
     if (!started_ || screen_ != KartScreen::MainMenu) return;
+    localVersusEmptyModalOpen_ = false;
     garageOpen_ = true;
     rebuildMenuGaragePreview();
     garageFocusRow_ = 0;
@@ -1594,11 +2383,19 @@ void KartUi::update(float dtSeconds) {
     const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
     if (dt <= 0.0f) return;
 
-    if (screen_ == KartScreen::MainMenu) {
+    if (screen_ == KartScreen::MainMenu || screen_ == KartScreen::OnlineLobby || screen_ == KartScreen::RoomLobby) {
         const float menuDt = std::min(dt, 0.05f);
         engine_.step(menuDt, KartInput{});
-        if (engine_.isFinished()) startMenuRace();
+        if (engine_.isFinished()) resetBackdropRaceIfFinished();
         updateSkidMarks(menuDt);
+    }
+
+    if (screen_ == KartScreen::OnlineLobby) {
+        garagePreviewTimer_ += dt;
+        if (garagePreviewTimer_ >= 0.65f) {
+            garagePreviewTimer_ -= 0.65f;
+            garagePreviewDir_ = (garagePreviewDir_ + 1) & 7;
+        }
     }
 
     if (garageOpen_) {
@@ -1893,6 +2690,15 @@ void KartUi::updateSkidMarks(float dt) {
 void KartUi::handleInput(const ui::NavInput& nav) {
     if (!started_) return;
 
+    // 0. Empty-Loft Versus Local Modal
+    if (localVersusEmptyModalOpen_) {
+        pendingInput_ = KartInput{};
+        if (nav.accept || nav.back || nav.esc) {
+            localVersusEmptyModalOpen_ = false;
+        }
+        return;
+    }
+
     // 1. Garage Customizer Modal
     if (garageOpen_) {
         pendingInput_ = KartInput{};
@@ -2083,7 +2889,13 @@ void KartUi::handleInput(const ui::NavInput& nav) {
             return;
         }
         if (onlineFilling_) return;
-        if (nav.up) onlineFocusBtn_ = (onlineFocusBtn_ + 2) % 3;
+        if (nav.left || nav.l1) {
+            const int d = (static_cast<int>(selectedDifficulty_) + 2) % 3;
+            selectedDifficulty_ = static_cast<KartDifficulty>(d);
+        } else if (nav.right || nav.r1) {
+            const int d = (static_cast<int>(selectedDifficulty_) + 1) % 3;
+            selectedDifficulty_ = static_cast<KartDifficulty>(d);
+        } else if (nav.up) onlineFocusBtn_ = (onlineFocusBtn_ + 2) % 3;
         else if (nav.down) onlineFocusBtn_ = (onlineFocusBtn_ + 1) % 3;
         else if (nav.accept) {
             if (onlineFocusBtn_ == 0 && onlineKartEnabled_ && onlineKartAsyncRequest) {
@@ -2383,6 +3195,15 @@ bool KartUi::handlePointer(int x, int y, bool clicked, int /*wheelDelta*/) {
     if (!started_) return false;
     const ui::Rect box = kartViewportRect(1920, 1080, compact43_);
 
+    if (localVersusEmptyModalOpen_) {
+        const ui::Rect modal = emptyLoftModalRect(box);
+        const ui::Rect okBtn = emptyLoftOkRect(modal);
+        if (clicked && (pointInRect(x, y, okBtn) || !pointInRect(x, y, modal))) {
+            localVersusEmptyModalOpen_ = false;
+        }
+        return true;
+    }
+
     if (garageOpen_) {
         const ui::Rect modal = garageModalRect(box);
         if (!pointInRect(x, y, modal)) {
@@ -2441,6 +3262,106 @@ bool KartUi::handlePointer(int x, int y, bool clicked, int /*wheelDelta*/) {
             return true;
         }
         return true;
+    }
+
+    if (screen_ == KartScreen::RoomLobby) {
+        const KartRoomLayout layout{box, compact43_};
+        for (int i = 0; i < 4; ++i) {
+            const ui::Rect row = layout.actionRow(i);
+            if (pointInRect(x, y, row)) {
+                roomLobbyFocus_ = i;
+                if (clicked) {
+                    if (i == 0 && roomLobby_.isHost) {
+                        if (onRoomStartRace) onRoomStartRace();
+                    } else if (i == 1 && roomLobby_.isHost) {
+                        const int dir = (x < row.x + row.w / 2) ? -1 : 1;
+                        const int t = (static_cast<int>(roomLobby_.trackId) + dir + kCupTrackCount) % kCupTrackCount;
+                        roomLobby_.trackId = static_cast<TrackId>(t);
+                        if (onRoomSelectTrack) onRoomSelectTrack(roomLobby_.trackId);
+                    } else if (i == 2 && roomLobby_.isHost) {
+                        const int dir = (x < row.x + row.w / 2) ? -1 : 1;
+                        const int d = (static_cast<int>(roomLobby_.difficulty) + dir + 3) % 3;
+                        roomLobby_.difficulty = static_cast<KartDifficulty>(d);
+                        selectedDifficulty_ = roomLobby_.difficulty;
+                        if (onRoomSelectDifficulty) onRoomSelectDifficulty(roomLobby_.difficulty);
+                    } else if (i == 3) {
+                        if (onRoomLeave) onRoomLeave();
+                        startMenuRace();
+                    }
+                }
+                return true;
+            }
+        }
+        if (pointInRect(x, y, layout.roleToggle())) {
+            if (clicked && onRoomTogglePlaySpectate) onRoomTogglePlaySpectate();
+            return true;
+        }
+        return pointInRect(x, y, box);
+    }
+
+    if (screen_ == KartScreen::OnlineLobby) {
+        const KartOnlineLayout layout{box, compact43_};
+        if (onlineReadyActive_) {
+            for (int i = 0; i < 2; ++i) {
+                if (pointInRect(x, y, layout.readyBtn(i))) {
+                    onlineFocusBtn_ = i;
+                    if (clicked) {
+                        ui::NavInput nav{};
+                        nav.accept = true;
+                        handleInput(nav);
+                    }
+                    return true;
+                }
+            }
+            return pointInRect(x, y, box);
+        }
+        if (onlinePinModalOpen_) {
+            const ui::Rect modal = layout.pinModal();
+            if (!pointInRect(x, y, modal)) {
+                if (clicked) onlinePinModalOpen_ = false;
+                return true;
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (pointInRect(x, y, layout.pinBtn(i))) {
+                    onlineFocusBtn_ = i;
+                    if (clicked) {
+                        ui::NavInput nav{};
+                        nav.accept = true;
+                        handleInput(nav);
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+        if (onlineFilling_) {
+            if (pointInRect(x, y, layout.fillingCancelBtn())) {
+                if (clicked) {
+                    stopOnlineRaceSession(true);
+                    startMenuRace();
+                }
+                return true;
+            }
+            return pointInRect(x, y, box);
+        }
+        for (int d = 0; d < 3; ++d) {
+            if (pointInRect(x, y, layout.difficulty(d))) {
+                if (clicked) selectedDifficulty_ = static_cast<KartDifficulty>(d);
+                return true;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (pointInRect(x, y, layout.modeRow(i))) {
+                onlineFocusBtn_ = i;
+                if (clicked) {
+                    ui::NavInput nav{};
+                    nav.accept = true;
+                    handleInput(nav);
+                }
+                return true;
+            }
+        }
+        return pointInRect(x, y, box);
     }
 
     if (screen_ == KartScreen::MainMenu) {
@@ -4416,8 +5337,9 @@ void KartUi::render(ui::Canvas& canvas, const ui::Fonts& fonts, float nowSeconds
 
     if (screen_ == KartScreen::MainMenu) {
         renderMainMenu(canvas, fonts, box, nowSeconds);
-        if (playerKartStyle_.retroShader && !garageOpen_) applyRetroCrtShader(canvas, box);
+        if (playerKartStyle_.retroShader && !garageOpen_ && !localVersusEmptyModalOpen_) applyRetroCrtShader(canvas, box);
         if (garageOpen_ && !dualScreen_) renderGarageModal(canvas, fonts, box);
+        if (localVersusEmptyModalOpen_) renderLocalVersusEmptyModal(canvas, fonts, box, nowSeconds);
         return;
     }
 

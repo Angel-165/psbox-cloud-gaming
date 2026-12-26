@@ -81,6 +81,8 @@ public:
     void startChampionship(float introSeconds = 3.6f);
     void openRoomLobby();
     void openOnlineLobby();
+    void showLocalVersusEmptyModal();
+    bool isLocalVersusEmptyModalOpen() const { return localVersusEmptyModalOpen_; }
     void setRoomLobbyInfo(const KartRoomLobbyInfo& info);
     const KartRoomLobbyInfo& roomLobbyInfo() const { return roomLobby_; }
     void applyProjectedRoomRace(const json::Value& snap, int viewerSeat);
@@ -98,6 +100,18 @@ public:
     int onlineRewardGold() const { return onlineRewardGold_; }
     const std::string& onlineRewardCapReason() const { return onlineRewardCapReason_; }
     bool isOnlinePinModalOpen() const { return onlinePinModalOpen_; }
+    void setOnlineSearchingForTest(bool searching) { onlineSearching_ = searching; }
+    void setOnlinePinModalForTest(bool open, const std::string& pin = "4829", int racers = 2, int specs = 1) {
+        onlinePinModalOpen_ = open;
+        onlinePinCode_ = pin;
+        onlineRacersCount_ = racers;
+        onlineSpectatorsCount_ = specs;
+    }
+    void setOnlineRacersForTest(std::vector<std::pair<std::string, std::string>> racers, const std::string& hostXuid) {
+        onlineRacers_ = std::move(racers);
+        onlineHostXuid_ = hostXuid;
+        onlineRacersCount_ = static_cast<int>(onlineRacers_.size());
+    }
     void setOnlineFillStateForTest(bool filling, float remSec, int racers, bool isHost) {
         onlineFilling_ = filling;
         onlineFillRemSec_ = remSec;
@@ -197,6 +211,7 @@ private:
     std::optional<KartSavedCup> savedCup_;
 
     void startMenuRace();
+    void resetBackdropRaceIfFinished();
     void stopOnlineRaceSession(bool notifyLeave);
     void sendOnlineSettleIfNeeded();
     void updateSkidMarks(float dt);
@@ -217,6 +232,7 @@ private:
     void renderPodiumScene(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
     void renderRoomLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
     void renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
+    void renderLocalVersusEmptyModal(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box, float nowSeconds) const;
     void renderGarageModal(ui::Canvas& canvas, const ui::Fonts& fonts, ui::Rect box) const;
 
     KartEngine engine_;
@@ -230,6 +246,7 @@ private:
     bool started_ = false;
     bool paused_ = false;
     bool garageOpen_ = false;
+    bool localVersusEmptyModalOpen_ = false;
     bool styleChanged_ = false;
     bool exitRequested_ = false;
 
