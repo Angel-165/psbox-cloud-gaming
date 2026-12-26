@@ -91,6 +91,18 @@ int64_t tryDecodeJwtExp(const std::string& jwt) {
     return (*j)["exp"].asInt(0);
 }
 
+std::string tryDecodeJwtProviderName(const std::string& jwt) {
+    auto dot1 = jwt.find('.');
+    if (dot1 == std::string::npos) return {};
+    auto dot2 = jwt.find('.', dot1 + 1);
+    if (dot2 == std::string::npos) return {};
+    std::string decoded;
+    if (!base64UrlDecode(jwt.substr(dot1 + 1, dot2 - dot1 - 1), decoded)) return {};
+    auto j = json::parse(decoded);
+    if (!j || !j->isObject()) return {};
+    return toUpperAscii((*j)["idp_name"].str());
+}
+
 std::string urlDecode(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -259,6 +271,10 @@ bool GfnAuthManager::load() {
     const int policyMax = provider::policyForTier(loaded.tier).maxSessionSeconds;
     const int storedMax = static_cast<int>((*j)["maxSessionSeconds"].asInt(policyMax));
     loaded.maxSessionSeconds = storedMax > 0 ? storedMax : policyMax;
+    loaded.providerName = toUpperAscii((*j)["providerName"].str());
+    if (loaded.providerName.empty() && !loaded.idToken.empty()) {
+        loaded.providerName = tryDecodeJwtProviderName(loaded.idToken);
+    }
 
     for (const auto& item : (*j)["linkedStores"].items()) {
         if (!item.str().empty()) loaded.linkedStores.push_back(item.str());
@@ -288,6 +304,7 @@ bool GfnAuthManager::save() const {
     v.set("streamingBaseUrl", profile_.streamingBaseUrl);
     v.set("vpcId", profile_.vpcId);
     v.set("maxSessionSeconds", profile_.maxSessionSeconds);
+    v.set("providerName", profile_.providerName);
     json::Value stores = json::Value::array();
     for (const auto& s : profile_.linkedStores) stores.push(s);
     v.set("linkedStores", stores);
@@ -670,7 +687,15 @@ bool GfnAuthManager::exchangeTokenForm(const std::vector<std::pair<std::string, 
     if (!preserveRefreshIfOmitted) profile_ = GfnProfile{};
     profile_.accessToken = accessToken;
     if (!refreshToken.empty()) profile_.refreshToken = refreshToken;
-    if (!idToken.empty() || !preserveRefreshIfOmitted) profile_.idToken = idToken;
+    if (!idToken.empty() || !preserveRefreshIfOmitted) {
+        profile_.idToken = idToken;
+        if (!idToken.empty()) {
+            const std::string prov = tryDecodeJwtProviderName(idToken);
+            if (!prov.empty()) profile_.providerName = prov;
+        } else if (!preserveRefreshIfOmitted) {
+            profile_.providerName.clear();
+        }
+    }
     if (auto clientToken = (*j)["client_token"].str(); !clientToken.empty()) profile_.clientToken = clientToken;
     profile_.expiresAt = gfnUnixNow() + (expiresIn > 0 ? expiresIn : 3600);
 
@@ -883,6 +908,12 @@ bool GfnAuthManager::refreshMembership(const std::string& vpcId) {
         return save();
     }
     return true;
+}
+
+void GfnAuthManager::setLinkedStores(std::vector<std::string> stores) {
+    if (profile_.linkedStores == stores) return;
+    profile_.linkedStores = std::move(stores);
+    save();
 }
 
 bool GfnAuthManager::fetchEntitlements(std::string& err) {

@@ -2303,6 +2303,14 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
             if (auto it = gfnStoreUrls_.find(g->productId); it != gfnStoreUrls_.end() && !it->second.empty()) {
                 storeUrl = it->second;
             } else {
+                for (const auto& sv : g->storeVariants) {
+                    if (sv.store == g->storePlatform && !sv.storeUrl.empty()) {
+                        storeUrl = sv.storeUrl;
+                        break;
+                    }
+                }
+            }
+            if (storeUrl.empty()) {
                 storeUrl = gfn::buildGfnStorePurchaseUrl(g->name, g->storePlatform, settings_.storeCountry);
             }
         }
@@ -3824,8 +3832,9 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
         c.fillRect({card.x, card.y + 22, 4, 36}, gfnGreen, 2);
         drawGfnLogo(c, static_cast<float>(card.x + 42), static_cast<float>(card.y + 40), 17.0f);
         fonts_.bold.drawTruncated(c, tr(Str::GeForceNowName), card.x + 70, card.y + 25, 26, card.w / 2 - 40, kWhite);
+        const std::string gfnProv = !accountStatus_.gfnProviderName.empty() ? accountStatus_.gfnProviderName : std::string("NVIDIA");
         std::string st = accountStatus_.gfnConnected
-                             ? ((!accountStatus_.gfnDisplayName.empty() ? accountStatus_.gfnDisplayName : std::string("NVIDIA")) +
+                             ? ((!accountStatus_.gfnDisplayName.empty() ? (accountStatus_.gfnDisplayName + " (" + gfnProv + ")") : gfnProv) +
                                 " • " + (!accountStatus_.gfnTier.empty() ? accountStatus_.gfnTier : std::string("Free")) +
                                 " (" + std::to_string(std::max(1, accountStatus_.gfnMaxSessionSeconds / 60)) + " min)")
                              : tr(Str::AccountDisconnected);

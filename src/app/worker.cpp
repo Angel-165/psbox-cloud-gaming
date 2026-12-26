@@ -130,6 +130,7 @@ void syncUiAccountStatus() {
     st.gfnUserId = snap.gfnUserId;
     st.gfnTier = snap.gfnTier;
     st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
+    st.gfnProviderName = snap.gfnProviderName;
     st.gfnLinkedStores = snap.gfnLinkedStores;
     st.psboxDisplayName = snap.psboxDisplayName;
     st.psboxUserId = snap.psboxUserId;
@@ -162,12 +163,14 @@ void updateGfnStatusFromAuth(const auth::GfnAuthManager& gfnAm, bool connected, 
             s.gfnUserId = p.userId;
             s.gfnTier = gfnTierLabel(p.tier);
             s.gfnMaxSessionSeconds = p.maxSessionSeconds;
+            s.gfnProviderName = p.providerName;
             s.gfnLinkedStores = p.linkedStores;
         } else {
             s.gfnDisplayName.clear();
             s.gfnUserId.clear();
             s.gfnTier.clear();
             s.gfnMaxSessionSeconds = 3600;
+            s.gfnProviderName.clear();
             s.gfnLinkedStores.clear();
         }
     });
@@ -230,6 +233,18 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
             if (gfnAm.refreshMembership(vpc)) {
                 next->setTier(gfnAm.profile().tier);
                 updateGfnStatusFromAuth(gfnAm, true, false);
+            }
+            std::vector<std::string> linkedStores;
+            std::string storesErr;
+            int syncedGames = 0;
+            if (client.fetchUserAccountStores(gfnAm.profile().streamingToken(), linkedStores, storesErr, &syncedGames)) {
+                gfnAm.setLinkedStores(linkedStores);
+                updateGfnStatusFromAuth(gfnAm, true, false);
+                XC_LOGI("gfn account: provider=%s linkedStores=%zu syncedGames=%d",
+                        gfnAm.profile().providerName.empty() ? "UNKNOWN" : gfnAm.profile().providerName.c_str(),
+                        linkedStores.size(), syncedGames);
+            } else if (!storesErr.empty()) {
+                XC_LOGW("gfn account: userAccount unavailable (%s)", storesErr.c_str());
             }
             fetched = next->load(client, gfnAm.profile().streamingToken(), vpc, ui::catalogLanguage(), err, &g_cancel);
         }

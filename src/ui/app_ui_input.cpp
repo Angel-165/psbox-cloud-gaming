@@ -821,7 +821,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     gfnStoresModalFocus_ = idx;
                     if (caps_.openUrl) {
                         ev.action = Action::OpenUrl;
-                        ev.url = "https://play.geforcenow.com/mall/#/layout/games";
+                        ev.url = "https://play.geforcenow.com/mall/#/layout/settings";
                     } else {
                         showToast(tr(Str::GfnStoreLinkAccount));
                     }
@@ -2789,7 +2789,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
         if (in.triangle || in.square) {
             if (caps_.openUrl) {
                 ev.action = Action::OpenUrl;
-                ev.url = "https://play.geforcenow.com/mall/#/layout/games";
+                ev.url = "https://play.geforcenow.com/mall/#/layout/settings";
             } else {
                 showToast("play.geforcenow.com");
             }

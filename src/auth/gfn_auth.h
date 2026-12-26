@@ -45,6 +45,7 @@ struct GfnProfile {
     std::string streamingBaseUrl = "https://prod.cloudmatchbeta.nvidiagrid.net";
     std::string vpcId;
     int maxSessionSeconds = 3600;
+    std::string providerName;  // e.g. "ABYA", "NVIDIA" (from id_token idp_name claim)
     std::vector<std::string> linkedStores;
 };
 
@@ -70,6 +71,7 @@ public:
     bool ensureFresh(std::string& err, bool forceRefresh = false);
     bool fetchEntitlements(std::string& err);
     bool refreshMembership(const std::string& vpcId);
+    void setLinkedStores(std::vector<std::string> stores);
     int lastStatus() const { return lastStatus_; }
     bool lastAuthRejected() const { return lastAuthRejected_; }  // true on 400 invalid_grant / 401
     void signOut();

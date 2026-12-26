@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct GfnVariant {
     std::vector<std::string> supportedControls;
     bool owned = false;
     bool freeToPlay = false;
+    std::string storeUrl;
 };
 
 struct GfnGame {
@@ -69,7 +71,8 @@ struct GfnPriceResult {
 // Returns true if the request completed without transport/network error; sets `found`
 // to true when a matching priced listing was found.
 bool fetchGfnPrice(const std::string& title, const std::string& storePlatform,
-                   const std::string& market, GfnPriceResult& out, bool& found, std::string& err);
+                   const std::string& market, GfnPriceResult& out, bool& found, std::string& err,
+                   const std::string& storeUrl = {});
 
 // Builds a clean store purchase/search URL for QR codes & desktop browser launch.
 std::string buildGfnStorePurchaseUrl(const std::string& title, const std::string& storePlatform,
@@ -100,6 +103,17 @@ public:
 
     bool resolveRegion(const std::string& token, std::string& region, std::string& err,
                        std::vector<std::string>* streamingRegions = nullptr) const;
+    bool fetchUserAccountStores(const std::string& accessToken,
+                                std::vector<std::string>& outStores,
+                                std::string& err,
+                                int* outSyncedGames = nullptr) const;
+    static bool parseUserAccountStores(const std::string& responseBody,
+                                       std::vector<std::string>& outStores,
+                                       std::string& err,
+                                       int* outSyncedGames = nullptr);
+    static bool parseLibraryPanelIds(const std::string& responseBody,
+                                     std::set<std::string>& outCmsIds,
+                                     std::set<std::string>& outVariantIds);
     static bool parseCatalogPage(const std::string& responseBody,
                                  std::vector<GfnGame>& outGames,
                                  bool& outHasNextPage,

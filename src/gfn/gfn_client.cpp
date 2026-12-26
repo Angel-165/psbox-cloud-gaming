@@ -17,7 +17,7 @@ namespace xc::gfn {
 
 namespace {
 
-constexpr int kGfnCacheVersion = 2;
+constexpr int kGfnCacheVersion = 3;
 constexpr int kMaxCatalogPages = 50;
 constexpr size_t kMaxRecentEntries = 50;
 constexpr size_t kMaxPopularRowItems = 60;
@@ -31,11 +31,23 @@ constexpr const char* kGfnCatalogGraphqlQuery =
     "items { "
     "id title sortName shortDescription publisherName genres computedValues { paymentModels { __typename } } "
     "images { GAME_BOX_ART HERO_IMAGE KEY_ART TV_BANNER } "
-    "variants { id appStore osType supportedControls paymentModels { __typename } gfn { library { status selected } } } "
+    "variants { id appStore storeUrl osType supportedControls paymentModels { __typename } gfn { library { status selected } } } "
     "gfn { playType } "
     "} "
     "} "
     "}";
+
+constexpr const char* kGfnUserAccountQuery =
+    "{ userAccount { subscriptions { id } storesData { store accountLinkingData { "
+    "userDisplayName expiresIn userIdentifier accountSyncingData { totalNumberOfSyncedGfnGames syncState syncDate } "
+    "} } } }";
+
+constexpr const char* kGfnLibraryPanelsQuery =
+    "query GetStorePanels($vpcId: String!, $locale: String!, $panelNames: [String]!) { "
+    "panels(vpcId: $vpcId, language: $locale, names: $panelNames) { "
+    "id name sections { id title items { __typename ... on GameItem { app { "
+    "id title variants { id appStore } "
+    "} } } } } }";
 
 std::string toLowerAscii(std::string s) {
     for (char& c : s) {
@@ -247,6 +259,7 @@ GfnGame parseGameItem(const json::Value& item) {
         v.appId = jsonIdString(varVal["id"]);
         if (v.appId.empty()) v.appId = jsonIdString(varVal["appId"]);
         v.appStore = toUpperAscii(varVal["appStore"].str(varVal["store"].str(varVal["storeName"].str())));
+        v.storeUrl = normalizeUrl(varVal["storeUrl"].str());
         v.osType = toUpperAscii(varVal["osType"].str());
         for (const auto& ctrl : varVal["supportedControls"].items()) {
             const std::string c = ctrl.str();
@@ -313,6 +326,7 @@ json::Value serializeGame(const GfnGame& g) {
         json::Value vo = json::Value::object();
         vo.set("appId", v.appId);
         vo.set("appStore", v.appStore);
+        vo.set("storeUrl", v.storeUrl);
         vo.set("osType", v.osType);
         vo.set("owned", v.owned);
         vo.set("freeToPlay", v.freeToPlay);
@@ -353,6 +367,7 @@ GfnGame deserializeGame(const json::Value& obj) {
         GfnVariant v;
         v.appId = vo["appId"].str();
         v.appStore = vo["appStore"].str();
+        v.storeUrl = vo["storeUrl"].str();
         v.osType = vo["osType"].str();
         v.owned = vo["owned"].asBool(false);
         v.freeToPlay = vo["freeToPlay"].asBool(false);
@@ -464,11 +479,11 @@ ui::GameTile toGameTile(const GfnGame& game, const provider::GfnTierPolicy& tier
             return sv.appId == gv.appId || sv.store == gv.appStore;
         });
         if (!dup) {
-            t.storeVariants.push_back({gv.appId, gv.appStore, ownsVariant(game, &gv), gv.freeToPlay});
+            t.storeVariants.push_back({gv.appId, gv.appStore, ownsVariant(game, &gv), gv.freeToPlay, gv.storeUrl});
         }
     }
     if (t.storeVariants.empty() && !t.titleId.empty() && !t.storePlatform.empty()) {
-        t.storeVariants.push_back({t.titleId, t.storePlatform, effectiveOwned, t.freeToPlay});
+        t.storeVariants.push_back({t.titleId, t.storePlatform, effectiveOwned, t.freeToPlay, v ? v->storeUrl : std::string{}});
     }
     return t;
 }
@@ -545,7 +560,121 @@ static void authorizeCatalogRequest(net::Request& req, const auth::GfnEndpoints&
     req.headers.emplace_back("nv-client-type", "NATIVE");
     req.headers.emplace_back("nv-client-streamer", "NVIDIA-CLASSIC");
     req.headers.emplace_back("nv-client-version", "2.0.87.131");
+#if defined(_WIN32)
+    req.headers.emplace_back("nv-device-os", "WINDOWS");
+#elif defined(__APPLE__)
+    req.headers.emplace_back("nv-device-os", "MACOS");
+#else
+    req.headers.emplace_back("nv-device-os", "LINUX");
+#endif
     req.headers.emplace_back("nv-device-type", "DESKTOP");
+    req.headers.emplace_back("nv-device-make", "GENERIC");
+    req.headers.emplace_back("nv-device-model", "PC");
+    req.headers.emplace_back("User-Agent",
+                             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                             "Chrome/128.0.0.0 Safari/537.36 GFN-PC/2.0.87.131");
+}
+
+bool GfnClient::parseUserAccountStores(const std::string& responseBody,
+                                       std::vector<std::string>& outStores,
+                                       std::string& err,
+                                       int* outSyncedGames) {
+    outStores.clear();
+    if (outSyncedGames) *outSyncedGames = 0;
+    auto j = json::parse(responseBody);
+    if (!j || !j->isObject()) {
+        err = "GFN userAccount response is not valid JSON";
+        return false;
+    }
+    const auto& acct = (*j)["data"]["userAccount"];
+    if (!acct.isObject()) {
+        if ((*j)["errors"].isArray() && (*j)["errors"].size() > 0) {
+            err = (*j)["errors"][0]["message"].str("GFN userAccount GraphQL error");
+        } else {
+            err = "GFN userAccount response missing data.userAccount";
+        }
+        return false;
+    }
+    int totalSynced = 0;
+    for (const auto& entry : acct["storesData"].items()) {
+        if (!entry.isObject()) continue;
+        const auto& link = entry["accountLinkingData"];
+        if (!link.isObject()) continue;
+        const bool isLinked = !link["userIdentifier"].str().empty() ||
+                              !link["userDisplayName"].str().empty() ||
+                              link["accountSyncingData"].isObject();
+        if (!isLinked) continue;
+        std::string tok = canonicalStoreToken(entry["store"].str());
+        if (!tok.empty() && std::find(outStores.begin(), outStores.end(), tok) == outStores.end()) {
+            outStores.push_back(std::move(tok));
+        }
+        if (link["accountSyncingData"].isObject()) {
+            totalSynced += static_cast<int>(std::max<int64_t>(0, link["accountSyncingData"]["totalNumberOfSyncedGfnGames"].asInt(0)));
+        }
+    }
+    if (outSyncedGames) *outSyncedGames = totalSynced;
+    return true;
+}
+
+bool GfnClient::fetchUserAccountStores(const std::string& accessToken,
+                                       std::vector<std::string>& outStores,
+                                       std::string& err,
+                                       int* outSyncedGames) const {
+    outStores.clear();
+    if (outSyncedGames) *outSyncedGames = 0;
+    if (endpoints_.catalogGraphql.empty() || accessToken.empty()) {
+        err = "GFN userAccount unavailable";
+        return false;
+    }
+    json::Value body = json::Value::object();
+    body.set("query", kGfnUserAccountQuery);
+    net::Request req;
+    req.method = "POST";
+    req.url = endpoints_.catalogGraphql;
+    req.headers = {
+        {"Content-Type", "application/json"},
+        {"Accept", "application/json, text/plain, */*"},
+    };
+    authorizeCatalogRequest(req, endpoints_, accessToken);
+    req.headers.emplace_back("Origin", "https://play.geforcenow.com");
+    req.headers.emplace_back("Referer", "https://play.geforcenow.com/");
+    req.headers.emplace_back("nv-browser-type", "CHROME");
+    req.timeoutMs = 8000;
+    req.body = body.dump();
+    const net::Response resp = net::perform(req);
+    if (!resp.ok()) {
+        err = "GFN userAccount request failed: " + describeHttpError(resp);
+        return false;
+    }
+    return parseUserAccountStores(resp.body, outStores, err, outSyncedGames);
+}
+
+bool GfnClient::parseLibraryPanelIds(const std::string& responseBody,
+                                     std::set<std::string>& outCmsIds,
+                                     std::set<std::string>& outVariantIds) {
+    outCmsIds.clear();
+    outVariantIds.clear();
+    auto j = json::parse(responseBody);
+    if (!j || !j->isObject() || !(*j)["data"]["panels"].isArray()) return false;
+    for (const auto& panel : (*j)["data"]["panels"].items()) {
+        if (!panel.isObject()) continue;
+        for (const auto& section : panel["sections"].items()) {
+            if (!section.isObject()) continue;
+            for (const auto& item : section["items"].items()) {
+                if (!item.isObject()) continue;
+                const auto& app = item["app"];
+                if (!app.isObject()) continue;
+                const std::string cmsId = jsonIdString(app["id"]);
+                if (!cmsId.empty()) outCmsIds.insert(cmsId);
+                for (const auto& v : app["variants"].items()) {
+                    if (!v.isObject()) continue;
+                    const std::string vid = jsonIdString(v["id"]);
+                    if (!vid.empty()) outVariantIds.insert(vid);
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool GfnClient::resolveRegion(const std::string& accessToken, std::string& region, std::string& err,
@@ -671,7 +800,48 @@ bool GfnClient::fetchCatalog(const std::string& accessToken,
             }
         }
 
-        if (!hasNext) return true;
+        if (!hasNext) {
+            // Best-effort merge of NVIDIA's LIBRARY panel ("My Library" / "My Private Games").
+            if (!accessToken.empty() && (!cancel || !cancel->load())) {
+                json::Value pVars = json::Value::object();
+                pVars.set("vpcId", region.empty() ? "GFN-PC" : region);
+                pVars.set("locale", locale);
+                json::Value pNames = json::Value::array();
+                pNames.push("LIBRARY");
+                pVars.set("panelNames", std::move(pNames));
+                json::Value pBody = json::Value::object();
+                pBody.set("query", kGfnLibraryPanelsQuery);
+                pBody.set("variables", std::move(pVars));
+                net::Request pReq;
+                pReq.method = "POST";
+                pReq.url = endpoints_.catalogGraphql;
+                pReq.headers = {
+                    {"Content-Type", "application/json"},
+                    {"Accept", "application/json, text/plain, */*"},
+                };
+                authorizeCatalogRequest(pReq, endpoints_, accessToken);
+                pReq.headers.emplace_back("Origin", "https://play.geforcenow.com");
+                pReq.headers.emplace_back("Referer", "https://play.geforcenow.com/");
+                pReq.headers.emplace_back("nv-browser-type", "CHROME");
+                pReq.timeoutMs = 8000;
+                pReq.body = pBody.dump();
+                const net::Response pResp = net::perform(pReq);
+                std::set<std::string> libCms, libVars;
+                if (pResp.ok() && parseLibraryPanelIds(pResp.body, libCms, libVars) &&
+                    (!libCms.empty() || !libVars.empty())) {
+                    for (auto& g : out) {
+                        if (libCms.count(g.cmsId) > 0) g.owned = true;
+                        for (auto& v : g.variants) {
+                            if (libVars.count(v.appId) > 0) {
+                                v.owned = true;
+                                g.owned = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         if (nextCursor.empty() || !seenCursors.insert(nextCursor).second) {
             err = "Invalid GFN catalog cursor";
             return false;
@@ -711,7 +881,12 @@ bool GfnCatalog::load(const GfnClient& client,
     if (!cachePath_.empty()) {
         saveCache();
     }
-    XC_LOGI("gfn catalog: loaded %zu games", games_.size());
+    size_t ownedCount = 0, f2pCount = 0;
+    for (const auto& g : games_) {
+        if (g.owned) ++ownedCount;
+        if (g.freeToPlay) ++f2pCount;
+    }
+    XC_LOGI("gfn catalog: loaded %zu games (%zu owned, %zu f2p)", games_.size(), ownedCount, f2pCount);
     return true;
 }
 
@@ -1193,17 +1368,53 @@ std::string buildGfnStorePurchaseUrl(const std::string& title, const std::string
 }
 
 bool fetchGfnPrice(const std::string& title, const std::string& storePlatform,
-                   const std::string& market, GfnPriceResult& out, bool& found, std::string& err) {
+                   const std::string& market, GfnPriceResult& out, bool& found, std::string& err,
+                   const std::string& storeUrl) {
     out = GfnPriceResult{};
     found = false;
     err.clear();
     const std::string cleanTitle = stripTrademarkSymbols(title);
     const std::string queryNorm = normalizeTitleForMatch(cleanTitle);
-    if (queryNorm.empty()) return true;
+    if (queryNorm.empty() && storeUrl.empty()) return true;
 
     std::string cc = toUpperAscii(market);
     if (cc.size() != 2) cc = "US";
     const std::string tok = canonicalStoreToken(storePlatform);
+
+    auto trySteamAppId = [&]() -> bool {
+        if (tok != "steam" && !tok.empty()) return true;
+        const std::string marker = "store.steampowered.com/app/";
+        const size_t pos = storeUrl.find(marker);
+        if (pos == std::string::npos) return true;
+        size_t i = pos + marker.size();
+        std::string appId;
+        while (i < storeUrl.size() && std::isdigit(static_cast<unsigned char>(storeUrl[i]))) {
+            appId.push_back(storeUrl[i++]);
+        }
+        if (appId.empty()) return true;
+        net::Request req;
+        req.method = "GET";
+        req.url = "https://store.steampowered.com/api/appdetails?appids=" + appId +
+                  "&cc=" + cc + "&filters=price_overview";
+        req.headers = {{"Accept", "application/json"}, {"User-Agent", "PSBox/2.0"}};
+        req.timeoutMs = 6000;
+        const net::Response resp = net::perform(req);
+        if (!resp.ok()) return true;
+        auto j = json::parse(resp.body);
+        if (!j || !(*j)[appId]["success"].asBool(false)) return true;
+        const auto& po = (*j)[appId]["data"]["price_overview"];
+        if (!po.isObject()) return true;
+        const double finalCents = po["final"].asNumber(0.0);
+        const double initCents = po["initial"].asNumber(finalCents);
+        const std::string cur = po["currency"].str();
+        if (cur.empty() || finalCents <= 0.0) return true;
+        out.list = finalCents / 100.0;
+        out.msrp = std::max(initCents, finalCents) / 100.0;
+        out.currency = cur;
+        out.storeUrl = "https://store.steampowered.com/app/" + appId + "/";
+        found = true;
+        return true;
+    };
 
     auto tryGog = [&]() -> bool {
         net::Request req;
@@ -1287,6 +1498,8 @@ bool fetchGfnPrice(const std::string& title, const std::string& storePlatform,
         if (found) return true;
         if (!ok) return false;
     }
+    trySteamAppId();
+    if (found) return true;
     return trySteam();
 }
 

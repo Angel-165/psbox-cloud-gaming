@@ -2471,6 +2471,11 @@ static void testGfnClientCatalogAndTile() {
                 if (h.first == "Authorization") seenBearer = h.second;
             }
             auto body = json::parse(req.body);
+            if ((*body)["query"].str().find("panels(") != std::string::npos) {
+                r.status = 200;
+                r.body = R"({"data":{"panels":[]}})";
+                return r;
+            }
             const auto& vars = (*body)["variables"];
             seenVpc = vars["vpcId"].str();
             seenLang = vars["language"].str();
@@ -2851,6 +2856,83 @@ static void testGfnInLibraryGenresCrossOwnedAndPrices() {
         staleCat.setCachePath(stalePath);
         CHECK(!staleCat.loadCache());
         fs::removeFile(stalePath);
+    }
+
+    // 4. parseUserAccountStores extracts linked stores and synced game count, skipping unlinked entries
+    {
+        const std::string body = R"({
+            "data": {
+                "userAccount": {
+                    "subscriptions": [],
+                    "storesData": [
+                        {"store": "STEAM", "accountLinkingData": {"userDisplayName": "RafaelNGP", "userIdentifier": "7656", "accountSyncingData": {"totalNumberOfSyncedGfnGames": 41, "syncState": "SYNC_SUCCESS"}}},
+                        {"store": "EPIC", "accountLinkingData": null},
+                        {"store": "UPLAY", "accountLinkingData": {"userDisplayName": "UbiUser"}},
+                        {"store": "GOG", "accountLinkingData": {"userIdentifier": "g123", "accountSyncingData": {"totalNumberOfSyncedGfnGames": 5}}},
+                        {"store": "XBOX", "accountLinkingData": {}}
+                    ]
+                }
+            }
+        })";
+        std::vector<std::string> stores;
+        std::string err;
+        int synced = 0;
+        CHECK(GfnClient::parseUserAccountStores(body, stores, err, &synced));
+        CHECK(stores.size() == 3);
+        CHECK(std::find(stores.begin(), stores.end(), "steam") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "ubisoft") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "gog") != stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "epic") == stores.end());
+        CHECK(std::find(stores.begin(), stores.end(), "xbox") == stores.end());
+        CHECK(synced == 46);
+    }
+
+    // 5. parseLibraryPanelIds merges LIBRARY panel game/variant IDs
+    {
+        const std::string body = R"({
+            "data": {
+                "panels": [{
+                    "name": "LIBRARY",
+                    "sections": [{
+                        "title": "My Library",
+                        "items": [{
+                            "__typename": "GameItem",
+                            "app": {"id": "cms-forest", "title": "The Forest", "variants": [{"id": "100028911", "appStore": "STEAM"}]}
+                        }]
+                    }]
+                }]
+            }
+        })";
+        std::set<std::string> cmsIds, varIds;
+        CHECK(GfnClient::parseLibraryPanelIds(body, cmsIds, varIds));
+        CHECK(cmsIds.count("cms-forest") == 1);
+        CHECK(varIds.count("100028911") == 1);
+    }
+
+    // 6. v3 cache round-trip preserves variant storeUrl
+    {
+        const std::string path = "/tmp/xcloud-gfn-v3-storeurl-" + std::to_string(platform::currentProcessId()) + ".json";
+        GfnGame g;
+        g.cmsId = "forest-cms";
+        g.title = "The Forest";
+        GfnVariant v;
+        v.appId = "100028911";
+        v.appStore = "STEAM";
+        v.storeUrl = "https://store.steampowered.com/app/242760/";
+        g.variants.push_back(v);
+
+        GfnCatalog cat;
+        cat.setCachePath(path);
+        cat.setGames({g});
+        CHECK(cat.saveCache());
+
+        GfnCatalog loaded;
+        loaded.setCachePath(path);
+        CHECK(loaded.loadCache());
+        CHECK(loaded.games().size() == 1);
+        CHECK(loaded.games()[0].variants.size() == 1);
+        CHECK(loaded.games()[0].variants[0].storeUrl == "https://store.steampowered.com/app/242760/");
+        fs::removeFile(path);
     }
 }
 

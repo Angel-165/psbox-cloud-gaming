@@ -95,6 +95,7 @@ struct GameTile {
         std::string store;
         bool owned = false;
         bool freeToPlay = false;
+        std::string storeUrl;
     };
     std::vector<StoreVariant> storeVariants;
 };
@@ -339,6 +340,7 @@ struct AccountUiStatus {
     std::string gfnUserId;
     std::string gfnTier;
     int gfnMaxSessionSeconds = 3600;
+    std::string gfnProviderName;
     std::vector<std::string> gfnLinkedStores;
 
     std::string psboxDisplayName;
@@ -435,6 +437,7 @@ public:
         std::string productId;
         std::string name;
         std::string storePlatform;
+        std::string storeUrl;
     };
     std::vector<GfnPriceRequest> gfnPricesWanted(size_t max);
     void setGfnStoreUrl(const std::string& productId, const std::string& storePlatform, const std::string& url);

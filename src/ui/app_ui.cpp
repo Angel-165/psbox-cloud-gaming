@@ -1189,7 +1189,14 @@ std::vector<AppUi::GfnPriceRequest> AppUi::gfnPricesWanted(size_t max) {
         if (!t.purchasable || isFreeGameLocked(t) || gfnOwned_.count(t.productId) > 0) return;
         if (prices_.count(t.productId) || pricesNone_.count(t.productId)) return;
         if (pricesAsked_.insert(t.productId).second) {
-            out.push_back({t.productId, t.name, t.storePlatform});
+            std::string vUrl;
+            for (const auto& sv : t.storeVariants) {
+                if (sv.store == t.storePlatform && !sv.storeUrl.empty()) {
+                    vUrl = sv.storeUrl;
+                    break;
+                }
+            }
+            out.push_back({t.productId, t.name, t.storePlatform, std::move(vUrl)});
         }
     };
 

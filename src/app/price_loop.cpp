@@ -331,7 +331,7 @@ void priceLoop() {
                     gfn::GfnPriceResult pr;
                     bool found = false;
                     std::string gErr;
-                    const bool ok = gfn::fetchGfnPrice(req.name, req.storePlatform, market, pr, found, gErr);
+                    const bool ok = gfn::fetchGfnPrice(req.name, req.storePlatform, market, pr, found, gErr, req.storeUrl);
                     if (!ok) {
                         gfnFail.push_back(req.productId);
                     } else if (found && !pr.currency.empty()) {
