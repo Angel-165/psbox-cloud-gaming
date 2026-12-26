@@ -93,6 +93,8 @@ inline std::string gameProfileKey(const std::string& productId, const std::strin
 
 // Normalizes a GFN store filter token (lowercase; "all" -> "").
 std::string normalizeGfnStore(const std::string& raw);
+// Normalizes a GFN login provider code (uppercase; empty / "AUTO" -> ""; "ABY" -> "ABYA").
+std::string normalizeGfnProvider(const std::string& raw);
 
 struct Settings {
     std::string language = "en";     // ui::languageCode()
@@ -200,6 +202,7 @@ struct Settings {
     // Provider preferences & GFN settings (R1, R2)
     bool onboardingCompleted = false; // Auto-migrated true if account.json or gfn_account.json exists
     std::string gfnRegion;            // Partner's streaming region ("" = auto)
+    std::string gfnProvider;          // "" = auto, "NVIDIA", "ABYA", or Alliance partner code
     std::string gfnPreferredStore;    // "" / "all" / "steam" / "epic" / "ubisoft" / "xbox"
 
     bool ensurePsboxUserId();

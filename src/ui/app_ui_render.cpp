@@ -789,7 +789,10 @@ void AppUi::drawSignIn(Canvas& c, uint64_t nowMs) {
     // Unified minimalist provider header
     if (isGfn) {
         drawGfnLogo(c, left + 26.0f, 160.0f, 26.0f);
-        fonts_.semibold.draw(c, tr(Str::GeForceNowName), left + 70, 144, 30, kWhite);
+        const std::string gfnHdr = gfnProvider_.empty()
+                                       ? std::string(tr(Str::GeForceNowName))
+                                       : (std::string(tr(Str::GeForceNowName)) + " • " + gfnProviderDisplayName(gfnProvider_));
+        fonts_.semibold.draw(c, gfnHdr, left + 70, 144, 30, kWhite);
     } else {
         drawLogo(c, left + 26.0f, 160.0f, 26.0f);
         fonts_.semibold.draw(c, tr(Str::XboxCloudName), left + 70, 144, 30, kWhite);
@@ -3852,6 +3855,9 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
                     drawRow(2, rr, tr(accountStatus_.gfnConnected || accountStatus_.gfnNeedsReauth ? Str::ReconnectAccount : Str::ConnectAccount),
                             "", false, accountStatus_.gfnConnected ? 0 : 1, gfnGreen);
                     break;
+                case 5:
+                    drawRow(5, rr, tr(Str::GfnProviderLabel), gfnProviderDisplayName(gfnProvider_), true, 0, gfnGreen);
+                    break;
                 case 3:
                     drawRow(3, rr, tr(Str::GfnRegionLabel), gfnRegion_.empty() ? "Auto" : gfnRegion_, true, 0, gfnGreen);
                     break;
@@ -3917,6 +3923,7 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
             case 13: descId = Str::AcctDescCheckSignIn; break;
             case 1: descId = Str::AcctDescDisconnectXbox; break;
             case 2: descId = Str::AcctDescConnectGfn; break;
+            case 5: descId = Str::AcctDescGfnProvider; break;
             case 3: descId = Str::AcctDescGfnRegion; break;
             case 4: descId = Str::AcctDescGfnStores; break;
             case 6: descId = Str::AcctDescDisconnectGfn; break;

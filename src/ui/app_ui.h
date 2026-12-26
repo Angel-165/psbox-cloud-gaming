@@ -325,6 +325,7 @@ struct UiEvent {
     std::string textInput;          // SavePsboxDisplayName
     std::string gfnRegion;          // SaveGfnSettings
     std::string gfnPreferredStore;  // SaveGfnSettings
+    std::string gfnProvider;        // SaveGfnSettings
 };
 
 struct AccountUiStatus {
@@ -369,7 +370,8 @@ public:
     void showOnboarding();
     void showAccountCenter();
     void setAccountStatus(const AccountUiStatus& status);
-    void setGfnSettings(const std::string& region, const std::string& preferredStore);
+    void setGfnSettings(const std::string& region, const std::string& preferredStore,
+                        const std::string& provider = {});
     std::vector<std::string> gfnRegions() const;
     void setGfnRegions(const std::vector<std::string>& regions);
     void setPendingAuthProvider(provider::ProviderKind provider);
@@ -873,7 +875,7 @@ private:
     provider::ProviderKind signInProvider_ = provider::ProviderKind::XboxCloud;
     AccountUiStatus accountStatus_;
     bool accountStatusInitialized_ = false;
-    std::string gfnRegion_, gfnPreferredStore_;
+    std::string gfnRegion_, gfnPreferredStore_, gfnProvider_;
     std::vector<std::string> gfnZones_{""}; // Auto, followed by the partner's regions
     int onboardingFocus_ = 0;
     float onboardingAnimT_ = 0.0f;

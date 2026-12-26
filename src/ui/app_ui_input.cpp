@@ -836,6 +836,7 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                     ev.action = Action::SaveGfnSettings;
                     ev.gfnRegion = gfnRegion_;
                     ev.gfnPreferredStore = gfnPreferredStore_;
+                    ev.gfnProvider = gfnProvider_;
                     dirty_ = true;
                     return ev;
                 }
@@ -2783,6 +2784,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             ev.action = Action::SaveGfnSettings;
             ev.gfnRegion = gfnRegion_;
             ev.gfnPreferredStore = gfnPreferredStore_;
+            ev.gfnProvider = gfnProvider_;
             dirty_ = true;
             return;
         }
@@ -2913,13 +2915,28 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
         dirty_ = true;
     };
 
-    const bool isCycleable = (rowId == 10 || rowId == 11 || rowId == 12 || rowId == 3);
+    const bool isCycleable = (rowId == 10 || rowId == 11 || rowId == 12 || rowId == 5 || rowId == 3);
     if (accountCenterEditing_ && isCycleable) {
         if (in.left || in.right) {
             const int delta = in.left ? -1 : 1;
             if (rowId == 10) { cycleXboxSetting(2, delta); return; }
             if (rowId == 11) { cycleXboxSetting(8, delta); return; }
             if (rowId == 12) { cycleXboxSetting(27, delta); return; }
+            if (rowId == 5) {
+                constexpr int n = static_cast<int>(std::size(kGfnProviderChoices));
+                int idx = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (gfnProvider_ == kGfnProviderChoices[i].code) { idx = i; break; }
+                }
+                idx = (idx + delta + n) % n;
+                gfnProvider_ = kGfnProviderChoices[idx].code;
+                ev.action = Action::SaveGfnSettings;
+                ev.gfnRegion = gfnRegion_;
+                ev.gfnPreferredStore = gfnPreferredStore_;
+                ev.gfnProvider = gfnProvider_;
+                dirty_ = true;
+                return;
+            }
             if (rowId == 3) {
                 const int n = static_cast<int>(gfnZones_.size());
                 if (n <= 1 && gfnRegion_.empty()) return;
@@ -2932,6 +2949,7 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
                 ev.action = Action::SaveGfnSettings;
                 ev.gfnRegion = gfnRegion_;
                 ev.gfnPreferredStore = gfnPreferredStore_;
+                ev.gfnProvider = gfnProvider_;
                 dirty_ = true;
                 return;
             }

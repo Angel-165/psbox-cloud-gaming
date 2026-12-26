@@ -268,11 +268,20 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
 
 bool signInGfnInteractive(auth::GfnAuthManager& gfnAm) {
     const std::string previousUserId = gfnAm.profile().userId;
+    const std::string previousProvider = gfnAm.profile().providerName;
+    const std::string previousBaseUrl = gfnAm.profile().streamingBaseUrl;
+    std::string preferredProvider;
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        preferredProvider = g_settings.gfnProvider;
+    }
     std::string err;
 
     // Try silent token refresh first so "Reconnect" renews an existing session
-    // instead of immediately kicking the user out to the interactive login screen.
-    if (gfnAm.signedIn() || gfnAm.hasStoredAccount()) {
+    // instead of immediately kicking the user out to the interactive login screen,
+    // unless the user switched to a different login provider.
+    const bool hasStored = gfnAm.signedIn() || gfnAm.hasStoredAccount();
+    if (hasStored && gfnAm.profileMatchesProvider(preferredProvider)) {
         std::string refreshErr;
         if (gfnAm.ensureFresh(refreshErr, /*forceRefresh=*/true)) {
             std::string entErr;
@@ -288,12 +297,15 @@ bool signInGfnInteractive(auth::GfnAuthManager& gfnAm) {
         }
         XC_LOGW("gfn auth: silent reconnect failed (%s); falling back to interactive login",
                 refreshErr.c_str());
+    } else if (hasStored) {
+        XC_LOGI("gfn auth: provider changed (%s -> %s); starting interactive sign-in",
+                previousProvider.c_str(), preferredProvider.c_str());
     }
 
     auto onCode = [](const std::string& code, const std::string& url) {
         g_ui->showSignInProvider(provider::ProviderKind::GeForceNow, code, url);
     };
-    const bool ok = gfnAm.signIn(onCode, err, &g_cancel, !shell::caps().console);
+    const bool ok = gfnAm.signIn(onCode, err, &g_cancel, !shell::caps().console, preferredProvider);
 
     if (!ok) {
         XC_LOGW("gfn sign-in failed: %s", err.c_str());
@@ -325,10 +337,16 @@ bool signInGfnInteractive(auth::GfnAuthManager& gfnAm) {
         if (g_settings.listsAccount.empty()) {
             g_settings.useListsOf(g_settings.psboxUserId);
         }
+        if (!previousBaseUrl.empty() && previousBaseUrl != gfnAm.profile().streamingBaseUrl) {
+            g_settings.gfnRegion.clear();
+            g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore, g_settings.gfnProvider);
+        }
         g_settings.save(settingsPath());
     }
-    // Never reuse ownership or recents from a different NVIDIA account.
-    if (previousUserId.empty() || previousUserId != gfnAm.profile().userId) {
+    // Never reuse ownership or recents from a different NVIDIA account or partner.
+    if (previousUserId.empty() || previousUserId != gfnAm.profile().userId ||
+        previousProvider != gfnAm.profile().providerName ||
+        previousBaseUrl != gfnAm.profile().streamingBaseUrl) {
         fs::removeFile(gfnLibraryCachePath());
         std::lock_guard<std::mutex> lock(s_libraryMutex);
         s_gfnCatalog.reset();

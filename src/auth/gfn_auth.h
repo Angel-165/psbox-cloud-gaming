@@ -63,7 +63,8 @@ public:
 
     bool signIn(const std::function<void(const std::string& code, const std::string& url)>& onCode,
                 std::string& err, const std::atomic<bool>* cancel = nullptr,
-                bool allowLoopback = true);
+                bool allowLoopback = true, const std::string& preferredProvider = {});
+    bool profileMatchesProvider(const std::string& preferredProvider) const;
     bool signInWithCode(const std::string& authCode, const std::string& codeVerifier,
                         const std::string& redirectUri, std::string& err);
     bool signInWithTokens(const std::string& accessToken, const std::string& refreshToken,
@@ -84,7 +85,8 @@ public:
 private:
     bool acquireClientToken();
     bool signInDevice(const std::function<void(const std::string&, const std::string&)>& onCode,
-                      std::string& err, const std::atomic<bool>* cancel);
+                      std::string& err, const std::atomic<bool>* cancel,
+                      const std::string& preferredProvider = {});
     bool exchangeTokenForm(const std::vector<std::pair<std::string, std::string>>& fields,
                            std::string& err, bool preserveRefreshIfOmitted, std::string* oauthErrorOut = nullptr);
 

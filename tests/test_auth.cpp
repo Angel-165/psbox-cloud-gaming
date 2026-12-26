@@ -1011,6 +1011,43 @@ static void testGfnAuthManager() {
         CHECK(restored.profile().userId == "player" && polls == 2);
     }
 
+    // Explicit provider override: even in BR with ABYA preferred, forcing "NVIDIA" uses NVIDIA's idpId & host.
+    {
+        GfnEndpoints device;
+        const auto file = dir + "/br_forced_nvidia.json";
+        bool usedNvidiaIdp = false;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url == device.providersUrl) {
+                r.body = R"({"gfnServiceInfo":{"clientCountryCode":"BR","defaultProvider":"NVIDIA","loginPreferredProviders":["Abya"],"gfnServiceEndpoints":[
+                    {"loginProviderCode":"ABY","loginProvider":"ABYA","idpId":"br-abya","streamingServiceUrl":"https://br.test/"},
+                    {"loginProviderCode":"NVIDIA","loginProvider":"NVIDIA","loginProviderDisplayName":"NVIDIA","idpId":"nv-direct","streamingServiceUrl":"https://nv.test/"}
+                ]}})";
+            } else if (req.url == device.deviceUrl) {
+                usedNvidiaIdp = req.body.find("idp_id=nv-direct") != std::string::npos;
+                r.body = R"({"user_code":"NVDA-9999","device_code":"nv-dev","verification_uri_complete":"https://example.test/nv","interval":1,"expires_in":30})";
+            } else if (req.url == device.tokenUrl) {
+                r.body = R"({"access_token":"nv-access","id_token":"nv-id","expires_in":3600})";
+            } else if (req.url == device.userInfoUrl) {
+                r.body = R"({"sub":"nv-player"})";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+        std::string error;
+        GfnAuthManager am(file, device);
+        CHECK(am.signIn([](const std::string&, const std::string&) {}, error, nullptr, true, "NVIDIA"));
+        CHECK(usedNvidiaIdp);
+        CHECK(am.profile().streamingBaseUrl == "https://nv.test");
+        CHECK(am.profile().providerName == "NVIDIA");
+        CHECK(am.profileMatchesProvider(""));
+        CHECK(am.profileMatchesProvider("AUTO"));
+        CHECK(am.profileMatchesProvider("NVIDIA"));
+        CHECK(!am.profileMatchesProvider("ABYA"));
+    }
+
     // 1. signInWithCode (PKCE token exchange + entitlements) + sealed storage + load roundtrip
     {
         const std::string store = dir + "/gfn_code.json";
@@ -1451,6 +1488,7 @@ static void testGfnSettingsAndIdentity() {
 
         s.psboxDisplayName = "LoftExplorer";
         s.gfnRegion = "NP-SAO-01";
+        s.gfnProvider = "NVIDIA";
         s.gfnPreferredStore = "STEAM";
         s.onboardingCompleted = true;
 
@@ -1462,11 +1500,15 @@ static void testGfnSettingsAndIdentity() {
         CHECK(back.psboxUserId == generated);
         CHECK(back.psboxDisplayName == "LoftExplorer");
         CHECK(back.gfnRegion == "NP-SAO-01");
+        CHECK(back.gfnProvider == "NVIDIA");
         CHECK(back.gfnPreferredStore == "steam");
         CHECK(back.onboardingCompleted);
         CHECK(app::normalizeGfnStore("ALL").empty());
         CHECK(app::normalizeGfnStore("all").empty());
         CHECK(app::normalizeGfnStore("EPIC") == "epic");
+        CHECK(app::normalizeGfnProvider("  nvidia ") == "NVIDIA");
+        CHECK(app::normalizeGfnProvider("auto").empty());
+        CHECK(app::normalizeGfnProvider("aby") == "ABYA");
 
         // Missing psboxUserId in JSON auto-generates on load
         platform::writeFileAtomic(path, R"({"language":"en"})");

@@ -255,7 +255,8 @@ void AppUi::setAccountStatus(const AccountUiStatus& status) {
     dirty_ = true;
 }
 
-void AppUi::setGfnSettings(const std::string& region, const std::string& preferredStore) {
+void AppUi::setGfnSettings(const std::string& region, const std::string& preferredStore,
+                           const std::string& provider) {
     std::lock_guard<std::mutex> lock(mutex_);
     gfnRegion_ = region;
     gfnPreferredStore_ = preferredStore;
@@ -263,6 +264,10 @@ void AppUi::setGfnSettings(const std::string& region, const std::string& preferr
     // the uppercase variant names supplied by GeForce NOW.
     for (char& c : gfnPreferredStore_) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     if (gfnPreferredStore_ == "ALL") gfnPreferredStore_.clear();
+    gfnProvider_ = provider;
+    for (char& c : gfnProvider_) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (gfnProvider_ == "AUTO") gfnProvider_.clear();
+    else if (gfnProvider_ == "ABY") gfnProvider_ = "ABYA";
     dirty_ = true;
 }
 
@@ -367,11 +372,13 @@ std::vector<int> AppUi::accountCenterLeftRowsLocked() const {
 std::vector<int> AppUi::accountCenterRightRowsLocked() const {
     // GeForce NOW column:
     //   2: Connect / Reconnect Account
+    //   5: Login Provider (cycleable after confirm: Auto / NVIDIA / ABYA / partners)
     //   3: Server Region (cycleable after confirm)
     //   4: GFN Stores (opens multi-store toggle + account link modal)
     //   6: Disconnect GeForce NOW (when connected)
     std::vector<int> rows;
     rows.push_back(2);
+    rows.push_back(5);
     rows.push_back(3);
     rows.push_back(4);
     if (accountStatus_.gfnConnected) {

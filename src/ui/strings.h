@@ -788,6 +788,8 @@ enum class Str {
     GfnAlreadyOwnLaunch,
     GfnMarkOwned,
     GfnUnmarkOwned,
+    GfnProviderLabel,
+    AcctDescGfnProvider,
     Count
 };
 

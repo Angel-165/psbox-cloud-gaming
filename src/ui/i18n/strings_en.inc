@@ -779,4 +779,6 @@ constexpr Column kEnglish = {
     "Already own • Launch", // GfnAlreadyOwnLaunch
     "+ My games", // GfnMarkOwned
     "In my games ✓", // GfnUnmarkOwned
+    "GFN provider", // GfnProviderLabel
+    "Selects the GeForce NOW login provider (Auto, NVIDIA direct, or regional partner such as ABYA). Reconnect to switch.", // AcctDescGfnProvider
 };

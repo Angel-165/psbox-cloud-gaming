@@ -779,4 +779,6 @@ constexpr Column kFrench = {
     "Déjà acheté • Lancer", // GfnAlreadyOwnLaunch
     "+ Mes jeux", // GfnMarkOwned
     "Dans mes jeux ✓", // GfnUnmarkOwned
+    "Fournisseur GFN", // GfnProviderLabel
+    "Choisit le fournisseur de connexion GeForce NOW (Auto, NVIDIA direct ou partenaire régional comme ABYA). Reconnectez-vous pour changer.", // AcctDescGfnProvider
 };

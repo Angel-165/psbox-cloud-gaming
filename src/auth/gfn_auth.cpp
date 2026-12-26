@@ -355,10 +355,44 @@ void GfnAuthManager::clearPendingSubmission() {
     pendingRefreshToken_.clear();
 }
 
+bool GfnAuthManager::profileMatchesProvider(const std::string& preferredProvider) const {
+    const std::string want = toUpperAscii(preferredProvider);
+    if (want.empty() || want == "AUTO") return true;
+    const std::string cur = toUpperAscii(profile_.providerName);
+    const std::string url = toUpperAscii(profile_.streamingBaseUrl);
+    if (!cur.empty() && cur == want) return true;
+    struct Alias { const char* code; const char* alt1; const char* alt2; const char* host; };
+    static constexpr Alias kAliases[] = {
+        {"NVIDIA", "NVIDIA", "", "CLOUDMATCHBETA.NVIDIAGRID.NET"},
+        {"ABYA", "ABY", "", ".ABY.GEFORCENOW."},
+        {"DIG", "DIGEVO", "", ".DIG.GEFORCENOW."},
+        {"GKR", "GFN KOREA", "", ".GKR.GEFORCENOW."},
+        {"KDD", "KDDI", "AU", ".KDD.GEFORCENOW."},
+        {"TWM", "TAIWAN MOBILE", "", ".TWM.GEFORCENOW."},
+        {"STR", "STARHUB", "", ".STR.GEFORCENOW."},
+        {"PNT", "PENTANET", "CLOUD.GG", ".PNT.GEFORCENOW."},
+        {"TKC", "TURKCELL", "GAME+", ".TKC.GEFORCENOW."},
+        {"YES", "YES", "", ".YES.GEFORCENOW."},
+        {"ZAI", "ZAIN", "", ".ZAI.GEFORCENOW."},
+        {"GCS", "GFN.AM", "", ".GCS.GEFORCENOW."},
+        {"RAN", "RAIN", "", ".RAN.GEFORCENOW."},
+        {"BPC", "BROTHERS PICTURES", "", ".BPC.GEFORCENOW."},
+    };
+    for (const auto& a : kAliases) {
+        if (want == a.code || want == a.alt1 || (*a.alt2 && want == a.alt2)) {
+            if (!cur.empty() && (cur == a.code || cur == a.alt1 || (*a.alt2 && cur == a.alt2))) return true;
+            if (url.find(a.host) != std::string::npos) return true;
+            return false;
+        }
+    }
+    return false;
+}
+
 // Resolve the partner at login time. A cached account always keeps the service
 // it was issued for, even if the device has since changed countries.
 bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, const std::string&)>& onCode,
-                                  std::string& err, const std::atomic<bool>* cancel) {
+                                  std::string& err, const std::atomic<bool>* cancel,
+                                  const std::string& preferredProvider) {
     auto cancelled = [&] { return cancel && cancel->load(); };
     net::Request req;
     req.url = endpoints_.providersUrl;
@@ -371,11 +405,16 @@ bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, c
         return false;
     }
     const auto& info = (*response)["gfnServiceInfo"];
+    const std::string forced = toUpperAscii(preferredProvider);
     std::vector<std::string> choices;
-    if (info["clientCountryCode"].str() == "BR") choices.emplace_back("ABYA");
-    for (const auto& choice : info["loginPreferredProviders"].items()) choices.push_back(toUpperAscii(choice.str()));
-    choices.push_back(toUpperAscii(info["defaultProvider"].str("NVIDIA")));
-    std::string idp, base;
+    if (!forced.empty() && forced != "AUTO") {
+        choices.push_back(forced);
+    } else {
+        if (info["clientCountryCode"].str() == "BR") choices.emplace_back("ABYA");
+        for (const auto& choice : info["loginPreferredProviders"].items()) choices.push_back(toUpperAscii(choice.str()));
+        choices.push_back(toUpperAscii(info["defaultProvider"].str("NVIDIA")));
+    }
+    std::string idp, base, resolvedProviderName;
     for (const auto& choice : choices) {
         if (choice.empty()) continue;
         for (const auto& entry : info["gfnServiceEndpoints"].items()) {
@@ -388,12 +427,17 @@ bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, c
             while (!url.empty() && url.back() == '/') url.pop_back();
             idp = entry["idpId"].str();
             base = url;
+            resolvedProviderName = toUpperAscii(
+                entry["loginProviderDisplayName"].str(
+                    entry["loginProvider"].str(entry["loginProviderCode"].str())));
             break;
         }
         if (!idp.empty()) break;
     }
     if (idp.empty()) {
-        err = "No GeForce NOW provider available for this region";
+        err = (!forced.empty() && forced != "AUTO")
+                  ? ("Selected GeForce NOW provider is unavailable: " + forced)
+                  : "No GeForce NOW provider available for this region";
         return false;
     }
     if (cancelled()) { err = "sign-in cancelled"; return false; }
@@ -462,6 +506,9 @@ bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, c
         }
         profile_.streamingBaseUrl = base;
         profile_.deviceId = device;
+        if (profile_.providerName.empty() && !resolvedProviderName.empty()) {
+            profile_.providerName = resolvedProviderName;
+        }
         if (cancelled() || !fetchEntitlements(err) || profile_.userId.empty() || cancelled()) {
             profile_ = previous;
             if (err.empty()) err = cancelled() ? "sign-in cancelled" : "Missing NVIDIA user ID";
@@ -482,13 +529,14 @@ bool GfnAuthManager::signInDevice(const std::function<void(const std::string&, c
 }
 
 bool GfnAuthManager::signIn(const std::function<void(const std::string& code, const std::string& url)>& onCode,
-                            std::string& err, const std::atomic<bool>* cancel, bool allowLoopback) {
+                            std::string& err, const std::atomic<bool>* cancel, bool allowLoopback,
+                            const std::string& preferredProvider) {
     clearPendingSubmission();
     lastStatus_ = 0;
     lastAuthRejected_ = false;
 
     if (cancel && cancel->load()) { err = "sign-in cancelled"; return false; }
-    if (endpoints_.authUrl.empty()) return signInDevice(onCode, err, cancel);
+    if (endpoints_.authUrl.empty()) return signInDevice(onCode, err, cancel, preferredProvider);
     uint8_t verifierBytes[32]{};
     fillRandomBytes(verifierBytes, sizeof(verifierBytes));
     const std::string codeVerifier = base64UrlEncode(verifierBytes, sizeof(verifierBytes));

@@ -2053,7 +2053,7 @@ static void testMultiProviderM4Ui() {
         CHECK(app.effectiveLoftDisplayName() == "XboxHero");
         // Symmetric 2-column Account Center when both connected:
         // Left column (Xbox): 10 (Region), 11 (LoginCountry), 12 (StoreCountry), 13 (CheckSignIn), 1 (SignOutXbox)
-        // Right column (GFN): 2 (Reconnect), 3 (Server region), 4 (GFN Stores), 6 (SignOutGfn)
+        // Right column (GFN): 2 (Reconnect), 5 (Login Provider), 3 (Server region), 4 (GFN Stores), 6 (SignOutGfn)
         ui::NavInput down, r1, l1, right, left;
         down.down = true;
         r1.r1 = true;
@@ -2089,6 +2089,18 @@ static void testMultiProviderM4Ui() {
         accept.nowMs = 350;
         CHECK(app.handle(accept).action == ui::Action::SignInGfn);
 
+        // Down to row 5 (GFN login provider): Left/Right switches column until Accept enters edit mode
+        down.nowMs = 352;
+        app.handle(down);
+        accept.nowMs = 354;
+        CHECK(app.handle(accept).action == ui::Action::None);  // enters edit mode
+        right.nowMs = 356;
+        const auto provEv = app.handle(right);
+        CHECK(provEv.action == ui::Action::SaveGfnSettings);
+        CHECK(provEv.gfnProvider == "NVIDIA");
+        accept.nowMs = 358;
+        app.handle(accept);  // exits edit mode
+
         // Down to row 3 (GFN server region): Left/Right switches column until Accept enters edit mode
         down.nowMs = 360;
         app.handle(down);
@@ -2098,6 +2110,7 @@ static void testMultiProviderM4Ui() {
         const auto zoneEv = app.handle(right);
         CHECK(zoneEv.action == ui::Action::SaveGfnSettings);
         CHECK(zoneEv.gfnRegion == "LATAM South");
+        CHECK(zoneEv.gfnProvider == "NVIDIA");
         accept.nowMs = 372;
         app.handle(accept);  // exits edit mode
 
@@ -2110,6 +2123,7 @@ static void testMultiProviderM4Ui() {
         const auto storeEv = app.handle(accept);
         CHECK(storeEv.action == ui::Action::SaveGfnSettings);
         CHECK(!storeEv.gfnPreferredStore.empty() && storeEv.gfnPreferredStore.find("steam") == std::string::npos);
+        CHECK(storeEv.gfnProvider == "NVIDIA");
         ui::NavInput modalBack;
         modalBack.back = true;
         modalBack.nowMs = 395;

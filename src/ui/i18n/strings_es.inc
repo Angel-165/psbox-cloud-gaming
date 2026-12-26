@@ -779,4 +779,6 @@ constexpr Column kSpanish = {
     "Ya lo tengo • Abrir", // GfnAlreadyOwnLaunch
     "+ Mis juegos", // GfnMarkOwned
     "En mis juegos ✓", // GfnUnmarkOwned
+    "Proveedor GFN", // GfnProviderLabel
+    "Elige el proveedor de inicio de sesión de GeForce NOW (Auto, NVIDIA directo o socio regional como ABYA). Reconecta para cambiar.", // AcctDescGfnProvider
 };

@@ -529,6 +529,40 @@ inline constexpr const char* kGfnStoreChoices[] = {
     "STEAM", "EPIC", "UBISOFT", "XBOX", "EA", "GOG", "BATTLENET"
 };
 
+struct GfnProviderChoice {
+    const char* code;
+    const char* label;
+};
+
+inline constexpr GfnProviderChoice kGfnProviderChoices[] = {
+    {"", "Auto"},
+    {"NVIDIA", "NVIDIA"},
+    {"ABYA", "ABYA"},
+    {"DIG", "Digevo"},
+    {"GKR", "GFN Korea"},
+    {"KDD", "KDDI (au)"},
+    {"TWM", "Taiwan Mobile"},
+    {"STR", "StarHub"},
+    {"PNT", "Cloud.GG"},
+    {"TKC", "GAME+"},
+    {"YES", "YES"},
+    {"ZAI", "Zain"},
+    {"GCS", "GFN.AM"},
+    {"RAN", "rain"},
+    {"BPC", "Brothers Pictures"},
+};
+
+inline std::string gfnProviderDisplayName(std::string_view code) {
+    std::string up(code);
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (up.empty() || up == "AUTO") return "Auto";
+    if (up == "ABY") up = "ABYA";
+    for (const auto& ch : kGfnProviderChoices) {
+        if (up == ch.code) return ch.label;
+    }
+    return up;
+}
+
 inline std::string gfnStoreTokenLower(std::string_view raw) {
     std::string out;
     out.reserve(raw.size());

@@ -666,6 +666,7 @@ bool coreStartup() {
             }
             root.set("region", g_settings.region);
             root.set("gfnRegion", g_settings.gfnRegion);
+            root.set("gfnProvider", g_settings.gfnProvider);
             root.set("gfnPreferredStore", g_settings.gfnPreferredStore);
             root.set("micEnabled", g_settings.micEnabled);
             root.set("streamStats", g_settings.streamStats);
@@ -1316,9 +1317,11 @@ bool coreStartup() {
             gfn.set("userId", snap.gfnUserId);
             gfn.set("tier", snap.gfnTier);
             gfn.set("maxSessionSeconds", snap.gfnMaxSessionSeconds);
+            gfn.set("providerName", snap.gfnProviderName);
             {
                 std::lock_guard<std::mutex> lock(g_settingsMutex);
                 gfn.set("region", g_settings.gfnRegion);
+                gfn.set("provider", g_settings.gfnProvider);
                 gfn.set("preferredStore", g_settings.gfnPreferredStore);
             }
             {
@@ -1370,11 +1373,14 @@ bool coreStartup() {
                 return true;
             }
             if (action == "gfn_settings") {
-                std::string reg, store;
+                std::string reg, store, prov;
                 bool storeChanged = false;
                 {
                     std::lock_guard<std::mutex> lock(g_settingsMutex);
                     if (body.has("region") && body["region"].isString()) g_settings.gfnRegion = body["region"].str();
+                    if (body.has("provider") && body["provider"].isString()) {
+                        g_settings.gfnProvider = normalizeGfnProvider(body["provider"].str());
+                    }
                     if (body.has("preferredStore") && body["preferredStore"].isString()) {
                         const std::string norm = normalizeGfnStore(body["preferredStore"].str());
                         if (norm != g_settings.gfnPreferredStore) {
@@ -1386,8 +1392,9 @@ bool coreStartup() {
                     g_settingsVersion.fetch_add(1);
                     reg = g_settings.gfnRegion;
                     store = g_settings.gfnPreferredStore;
+                    prov = g_settings.gfnProvider;
                 }
-                if (g_ui) g_ui->setGfnSettings(reg, store);
+                if (g_ui) g_ui->setGfnSettings(reg, store, prov);
                 if (storeChanged) updateGfnStoreFilter(store);
                 return true;
             }
@@ -1438,7 +1445,7 @@ bool coreStartup() {
                                           : g_settings.librarySort == "console" ? ui::LibrarySort::Console
                                                                                 : ui::LibrarySort::Recent,
                        g_settings.favorites, g_settings.wishlist, g_settings.gfnOwned);
-        g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore);
+        g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore, g_settings.gfnProvider);
         {
             const AccountStatusSnapshot snap = accountStatusSnapshot();
             ui::AccountUiStatus st;
@@ -1453,6 +1460,7 @@ bool coreStartup() {
             st.gfnUserId = snap.gfnUserId;
             st.gfnTier = snap.gfnTier;
             st.gfnMaxSessionSeconds = snap.gfnMaxSessionSeconds;
+            st.gfnProviderName = snap.gfnProviderName;
             st.psboxDisplayName = snap.psboxDisplayName;
             st.psboxUserId = snap.psboxUserId;
             g_ui->setAccountStatus(st);
@@ -1810,7 +1818,7 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
                 refreshSettingsUiLocked();
                 if (g_ui) {
                     g_ui->setPerGameSettings(g_settings.perGame);
-                    g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore);
+                    g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore, g_settings.gfnProvider);
                     g_ui->setPsboxDisplayName(g_settings.psboxDisplayName);
                 }
             }
@@ -1868,6 +1876,7 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             {
                 std::lock_guard<std::mutex> lock(g_settingsMutex);
                 g_settings.gfnRegion = ev.gfnRegion;
+                g_settings.gfnProvider = normalizeGfnProvider(ev.gfnProvider);
                 const std::string normStore = normalizeGfnStore(ev.gfnPreferredStore);
                 if (normStore != g_settings.gfnPreferredStore) {
                     g_settings.gfnPreferredStore = normStore;

@@ -779,4 +779,6 @@ constexpr Column kGerman = {
     "Bereits im Besitz • Starten", // GfnAlreadyOwnLaunch
     "+ Meine Spiele", // GfnMarkOwned
     "In meinen Spielen ✓", // GfnUnmarkOwned
+    "GFN-Anbieter", // GfnProviderLabel
+    "Wählt den GeForce NOW-Anmeldeanbieter (Auto, NVIDIA direkt oder regionaler Partner wie ABYA). Zum Wechseln neu verbinden.", // AcctDescGfnProvider
 };

@@ -779,4 +779,6 @@ constexpr Column kKorean = {
     "이미 보유함 • 실행", // GfnAlreadyOwnLaunch
     "+ 내 게임", // GfnMarkOwned
     "내 게임에 포함됨 ✓", // GfnUnmarkOwned
+    "GFN 제공업체", // GfnProviderLabel
+    "GeForce NOW 로그인 제공업체(자동, NVIDIA 직접 또는 ABYA·GFN Korea 등 지역 파트너)를 선택합니다. 변경하려면 다시 연결하세요.", // AcctDescGfnProvider
 };

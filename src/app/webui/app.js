@@ -3195,7 +3195,14 @@ function renderAccountsPanel(data) {
   }
   const gfnEl = document.getElementById('acctGfnStatus');
   if (gfnEl) {
-    gfnEl.textContent = gfn.connected ? ((gfn.displayName || 'NVIDIA') + (gfn.tier ? ' (' + gfn.tier + ')' : '')) : sgTr('Desconectado');
+    const provLabel = gfn.providerName || '';
+    const who = gfn.displayName ? (gfn.displayName + (provLabel ? ' (' + provLabel + ')' : '')) : (provLabel || 'NVIDIA');
+    gfnEl.textContent = gfn.connected ? (who + (gfn.tier ? ' (' + gfn.tier + ')' : '')) : sgTr('Desconectado');
+  }
+  const gfnProvSel = document.getElementById('acctGfnProvider');
+  if (gfnProvSel && document.activeElement !== gfnProvSel) {
+    const targetProv = gfn.provider || '';
+    gfnProvSel.value = targetProv;
   }
   const gfnSignin = document.getElementById('acctGfnSignin');
   if (gfnSignin) gfnSignin.textContent = sgTr(gfn.connected || gfn.needsReauth ? 'Reconectar GFN' : 'Conectar GFN');
@@ -3267,9 +3274,11 @@ function postAccountAction(endpoint, payload) {
 }
 
 function saveGfnSettingsFromWeb() {
+  const provSel = document.getElementById('acctGfnProvider');
   const zoneSel = document.getElementById('acctGfnZone');
   const storeSel = document.getElementById('acctGfnStore');
   const payload = {
+    provider: provSel ? provSel.value : '',
     region: zoneSel ? zoneSel.value : '',
     preferredStore: storeSel ? storeSel.value : ''
   };

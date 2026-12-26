@@ -100,6 +100,24 @@ std::string normalizeGfnStore(const std::string& raw) {
     return out;
 }
 
+std::string normalizeGfnProvider(const std::string& raw) {
+    size_t s = 0;
+    size_t e = raw.size();
+    while (s < e && std::isspace(static_cast<unsigned char>(raw[s]))) ++s;
+    while (e > s && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    if (s == e) return {};
+    std::string out = raw.substr(s, e - s);
+    if (out.size() > 32) return {};
+    for (char& c : out) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || c == '"' || c == '\\') return {};
+        c = static_cast<char>(std::toupper(u));
+    }
+    if (out == "AUTO") return {};
+    if (out == "ABY") return "ABYA";
+    return out;
+}
+
 std::string Settings::storeMarket(const std::string& sessionMarket) const {
     std::string market = normalizeStoreCountry(storeCountry);
     if (market.empty()) market = sessionMarket.empty() ? "US" : sessionMarket;
@@ -285,6 +303,7 @@ bool Settings::load(const std::string& path) {
         migrateOnboardingIfAccountExists(hasAccount);
     }
     gfnRegion = (*j)["gfnRegion"].str(gfnRegion);
+    gfnProvider = normalizeGfnProvider((*j)["gfnProvider"].str(gfnProvider));
     gfnPreferredStore = normalizeGfnStore((*j)["gfnPreferredStore"].str(gfnPreferredStore));
     auto readSessionPrefs = [](const json::Value& object) {
         auto readChoices = [](const json::Value& choices, SessionChoices values, int minimum) {
@@ -643,6 +662,7 @@ bool Settings::save(const std::string& path) const {
     v.set("psboxUserId", psboxUserId);
     v.set("onboardingCompleted", onboardingCompleted);
     v.set("gfnRegion", gfnRegion);
+    v.set("gfnProvider", normalizeGfnProvider(gfnProvider));
     v.set("gfnPreferredStore", normalizeGfnStore(gfnPreferredStore));
     const auto writeSessionPrefs = [](json::Value& object, const SessionPreferences& prefs) {
         auto writeChoices = [](const SessionChoices& values) {

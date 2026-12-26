@@ -961,6 +961,26 @@
             <button type="button" class="btn ds-svc-btn" id="acctGfnSignout" onclick="postAccountAction('/api/accounts/gfn/signout', {})">Desconectar GFN</button>
           </div>
           <div class="ds-svc-kv" style="gap:8px; margin-bottom:6px;">
+            <label for="acctGfnProvider">Provedor GFN</label>
+            <select id="acctGfnProvider" class="form-control" style="max-width:220px; padding:5px 8px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px; color:#fff; font-size:0.82rem;" onchange="saveGfnSettingsFromWeb()">
+              <option value="">Auto</option>
+              <option value="NVIDIA">NVIDIA</option>
+              <option value="ABYA">ABYA</option>
+              <option value="DIG">Digevo</option>
+              <option value="GKR">GFN Korea</option>
+              <option value="KDD">KDDI (au)</option>
+              <option value="TWM">Taiwan Mobile</option>
+              <option value="STR">StarHub</option>
+              <option value="PNT">Cloud.GG</option>
+              <option value="TKC">GAME+</option>
+              <option value="YES">YES</option>
+              <option value="ZAI">Zain</option>
+              <option value="GCS">GFN.AM</option>
+              <option value="RAN">rain</option>
+              <option value="BPC">Brothers Pictures</option>
+            </select>
+          </div>
+          <div class="ds-svc-kv" style="gap:8px; margin-bottom:6px;">
             <label for="acctGfnZone">Região GFN</label>
             <select id="acctGfnZone" class="form-control" style="max-width:220px; padding:5px 8px; background:var(--surface-alt); border:1px solid var(--border); border-radius:6px; color:#fff; font-size:0.82rem;" onchange="saveGfnSettingsFromWeb()">
               <option value="">Auto</option>
