@@ -91,7 +91,12 @@ public:
                                   const HeldConsumable* held = nullptr,
                                   const std::string& emoteId = "",
                                   bool sittingOnStool = false);
-    static ui::Image renderAvatarSprite(const AvatarConfig& cfg, Facing facing = Facing::Down, int size = 64);
+    static ui::Image renderAvatarSprite(const AvatarConfig& cfg, Facing facing = Facing::Down, int size = 64, bool sitting = false);
+    // Draws the front-facing (_h) pixel-art sofa sprite (supporting custom tint colors) fitted inside dst.
+    static void drawSofaFrontSprite(ui::Canvas& canvas, ui::Rect dst,
+                                    const std::string& catalogId = "sofa_leather",
+                                    ui::Color primaryColor = 0,
+                                    ui::Color secondaryColor = 0);
     static ui::Image renderKartDriverSprite(const AvatarConfig& cfg, Facing facing, bool holdWheel,
                                             ui::Color kartPrimary, ui::Color kartSecondary,
                                             bool matchKartSuit = true);

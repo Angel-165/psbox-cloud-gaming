@@ -2531,19 +2531,34 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
 void AppUi::ensureLaunchingAvatarLoaded() const {
     if (launchingAvatarReady_) return;
     launchingAvatarReady_ = true;
+    launchingSofaId_ = "sofa_leather";
+    launchingSofaPrimary_ = 0;
+    launchingSofaSecondary_ = 0;
+    auto pickSofa = [&](const loft::LoftMap& map) {
+        for (const auto& item : map.placedItems()) {
+            if (loft::isSofaId(item.catalogId)) {
+                launchingSofaId_ = item.catalogId;
+                launchingSofaPrimary_ = item.appearance ? item.appearance->primary : item.primaryColor;
+                launchingSofaSecondary_ = item.appearance ? item.appearance->secondary : item.secondaryColor;
+                break;
+            }
+        }
+    };
     loft::AvatarConfig cfg;
     if (loft_) {
         cfg = loft_->map().avatarConfig();
+        pickSofa(loft_->map());
     } else {
         const std::string path = resolvedLoftProfilePathLocked();
         if (!path.empty()) {
             loft::LoftMap tmp;
             if (tmp.loadFromFile(path)) {
                 cfg = tmp.avatarConfig();
+                pickSofa(tmp);
             }
         }
     }
-    launchingAvatarImg_ = loft::LoftRenderer::renderAvatarSprite(cfg, loft::Facing::Down, 84);
+    launchingAvatarImg_ = loft::LoftRenderer::renderAvatarSprite(cfg, loft::Facing::Down, 76, /*sitting=*/true);
 }
 
 void AppUi::drawLaunching(Canvas& c, uint64_t nowMs) {
@@ -2569,22 +2584,20 @@ void AppUi::drawLaunching(Canvas& c, uint64_t nowMs) {
         c.fillRect({bx + 2, by + 2, bw - 4, bh / 2}, rgba(255, 255, 255, 10), 20);
         c.strokeRect(banner, rgba(74, 222, 128, 225), 2, 22);
 
-        // Left cozy mini-scene: armchair + player's live dynamic pixel-art avatar + tiny glowing handheld
-        Rect scene{bx + 12, by + 10, 96, 88};
+        // Left cozy mini-scene: real Loft pixel-art sofa sprite + player's seated avatar + tiny glowing handheld
+        Rect scene{bx + 12, by + 10, 128, 88};
         c.fillRect(scene, rgba(10, 20, 28, 235), 14);
         c.strokeRect(scene, rgba(74, 222, 128, 70), 1, 14);
-        // Tiny cozy armchair silhouette behind avatar
-        c.fillRect({scene.x + 16, scene.y + 34, 64, 44}, rgba(72, 46, 36, 235), 10);
-        c.fillRect({scene.x + 12, scene.y + 52, 12, 26}, rgba(96, 62, 48, 245), 5);
-        c.fillRect({scene.x + 72, scene.y + 52, 12, 26}, rgba(96, 62, 48, 245), 5);
-        c.fillRect({scene.x + 18, scene.y + 68, 60, 12}, rgba(112, 74, 56, 245), 4);
+        loft::LoftRenderer::drawSofaFrontSprite(
+            c, {scene.x + 6, scene.y + 28, scene.w - 12, scene.h - 35},
+            launchingSofaId_, launchingSofaPrimary_, launchingSofaSecondary_);
         // Player's live pixel-art Loft avatar with gentle idle bob
         const int bobY = static_cast<int>(std::lround(std::sin(static_cast<double>(nowMs) * 0.0045) * 1.6));
         if (launchingAvatarImg_.w > 0 && launchingAvatarImg_.h > 0) {
             c.drawImage(launchingAvatarImg_, scene.x + (scene.w - launchingAvatarImg_.w) / 2, scene.y + 4 + bobY, 255, 0);
         }
         // Tiny pixel handheld console held in front with shimmering screen
-        const int hx = scene.x + 38, hy = scene.y + 60 + bobY;
+        const int hx = scene.x + (scene.w - 20) / 2, hy = scene.y + 54 + bobY;
         c.fillRect({hx, hy, 20, 12}, rgba(34, 40, 52, 255), 3);
         const bool pulse = ((nowMs / 400) % 2) == 0;
         c.fillRect({hx + 5, hy + 2, 10, 8}, pulse ? rgba(74, 222, 128, 240) : rgba(56, 189, 248, 240), 1);
@@ -2593,8 +2606,8 @@ void AppUi::drawLaunching(Canvas& c, uint64_t nowMs) {
         animating_ = true;
 
         // Right copy + subtle chevron
-        const int tx = bx + 128;
-        const int maxTxtW = bw - 178;
+        const int tx = bx + 154;
+        const int maxTxtW = bw - 204;
         fonts_.bold.drawTruncated(c, tr(Str::WaitInLoft), tx, by + 24, 26, maxTxtW, kWhite);
         std::string sub = fonts_.regular.fit(tr(Str::TipVisitLoft), 17, maxTxtW);
         fonts_.regular.draw(c, sub, tx, by + 62, 17, rgba(187, 247, 208, 220));

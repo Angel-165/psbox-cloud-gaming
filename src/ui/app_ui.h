@@ -935,6 +935,9 @@ private:
     mutable Rect launchingLoftRect_{};
     mutable Image launchingAvatarImg_;
     mutable bool launchingAvatarReady_ = false;
+    mutable std::string launchingSofaId_ = "sofa_leather";
+    mutable Color launchingSofaPrimary_ = 0;
+    mutable Color launchingSofaSecondary_ = 0;
     mutable Rect oskCharRects_[4][10]{};
     mutable Rect oskActionRects_[6]{};
     std::string loftXuid_;

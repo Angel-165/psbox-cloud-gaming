@@ -3604,9 +3604,9 @@ void LoftRenderer::drawModularAvatar(ui::Canvas& canvas,
                           false, false);
 }
 
-ui::Image LoftRenderer::renderAvatarSprite(const AvatarConfig& cfg, Facing facing, int size) {
+ui::Image LoftRenderer::renderAvatarSprite(const AvatarConfig& cfg, Facing facing, int size, bool sitting) {
     std::array<uint32_t, kAvW * kAvH> buf{};
-    composeModularAvatar(buf, cfg, facing, 0.0f, false, false);
+    composeModularAvatar(buf, cfg, facing, 0.0f, false, sitting);
 
     ui::Image out;
     if (size <= 0 || size == kAvW) {
@@ -3628,6 +3628,33 @@ ui::Image LoftRenderer::renderAvatarSprite(const AvatarConfig& cfg, Facing facin
         }
     }
     return out;
+}
+
+void LoftRenderer::drawSofaFrontSprite(ui::Canvas& canvas, ui::Rect dst,
+                                       const std::string& catalogId,
+                                       ui::Color primaryColor,
+                                       ui::Color secondaryColor) {
+    if (dst.w <= 0 || dst.h <= 0) return;
+    const std::string id = isSofaId(catalogId) ? catalogId : std::string("sofa_leather");
+    bool flipX = false;
+    const std::string spriteKey = resolveFurnitureSpriteKey(id, 2, flipX);
+    const ui::Image* spr = nullptr;
+    std::shared_ptr<const ui::Image> sprOwner = getTintedFurnitureSprite(id, spriteKey, primaryColor, secondaryColor, spr);
+    if (sprOwner) spr = sprOwner.get();
+    if (!spr) spr = getEmbeddedSprite("sofa_leather_h");
+    if (!spr) spr = getEmbeddedSprite("sofa_navy_h");
+    if (!spr || spr->w <= 0 || spr->h <= 0) return;
+
+    int fw = dst.w;
+    int fh = (fw * spr->h) / spr->w;
+    if (fh > dst.h) {
+        fh = dst.h;
+        fw = (fh * spr->w) / spr->h;
+    }
+    fw = std::max(1, fw);
+    fh = std::max(1, fh);
+    const ui::Rect fitted{dst.x + (dst.w - fw) / 2, dst.y + (dst.h - fh), fw, fh};
+    drawScaledImage(canvas, *spr, fitted, 255, false);
 }
 
 const ui::Image* LoftRenderer::embeddedSprite(const std::string& name) {
