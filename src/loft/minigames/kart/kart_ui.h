@@ -96,6 +96,12 @@ public:
     bool isOnlineKartEnabled() const { return onlineKartEnabled_; }
     bool isOnlineSearching() const { return onlineSearching_; }
     bool isOnlineFilling() const { return onlineFilling_; }
+    int onlineLoftCount() const { return onlineLoftCount_; }
+    int onlineQueueCount() const { return onlineQueueCount_; }
+    void setOnlineLiveCountsForTest(int loftOnline, int kartQueue) {
+        onlineLoftCount_ = loftOnline;
+        onlineQueueCount_ = kartQueue;
+    }
     float onlineFillRemainingSec() const { return onlineFillRemSec_; }
     int onlineRewardGold() const { return onlineRewardGold_; }
     const std::string& onlineRewardCapReason() const { return onlineRewardCapReason_; }
@@ -214,6 +220,8 @@ private:
     void resetBackdropRaceIfFinished();
     void stopOnlineRaceSession(bool notifyLeave);
     void sendOnlineSettleIfNeeded();
+    void applyOnlineLiveCounts(const json::Value& reply);
+    void pollOnlineLobbyStatus();
     void updateSkidMarks(float dt);
     void rebuildMenuGaragePreview();
     void rebuildAllKartCaches();
@@ -276,6 +284,8 @@ private:
     std::string onlineStatusMsg_;
     int onlineRacersCount_ = 0;
     int onlineSpectatorsCount_ = 0;
+    int onlineLoftCount_ = -1;
+    int onlineQueueCount_ = -1;
     float onlinePollTimer_ = 0.0f;
     bool onlinePollBusy_ = false;
     bool onlineReadyActive_ = false;

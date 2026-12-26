@@ -12928,12 +12928,25 @@ static void testKartVersusEmptyModalAndOnlineLobbyRedesign() {
         CHECK(loft.kartUi().roomLobbyInfo().difficulty != prevDiff);
     }
 
-    // 4. OnlineLobby redesigned arcade views + pointer clicks
+    // 4. OnlineLobby redesigned arcade views + live counts + pointer clicks
     {
         loft.setMode(loft::LoftScreen::Mode::KartGame);
+        auto prevAsync = loft.kartUi().onlineKartAsyncRequest;
+        loft.kartUi().onlineKartAsyncRequest = [](json::Value req, std::function<void(json::Value)> onReply) {
+            if (req["op"].str() == "status" && onReply) {
+                auto rep = json::Value::object();
+                rep.set("status", "idle");
+                rep.set("onlineLoftCount", 14);
+                rep.set("queueCount", 3);
+                onReply(std::move(rep));
+            }
+        };
         loft.kartUi().setOnlineKartEnabled(true);
         loft.kartUi().openOnlineLobby();
         CHECK(loft.kartUi().screen() == loft::kart::KartScreen::OnlineLobby);
+        CHECK(loft.kartUi().onlineLoftCount() == 14);
+        CHECK(loft.kartUi().onlineQueueCount() == 3);
+        loft.kartUi().onlineKartAsyncRequest = std::move(prevAsync);
 
         ui::Canvas c(1920, 1080, ui::rgba(10, 15, 25));
         loft.render(c, 3000);

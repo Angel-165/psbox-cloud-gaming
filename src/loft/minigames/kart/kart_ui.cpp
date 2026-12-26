@@ -1448,6 +1448,90 @@ void KartUi::sendOnlineSettleIfNeeded() {
     });
 }
 
+void KartUi::applyOnlineLiveCounts(const json::Value& reply) {
+    if (reply["onlineLoftCount"].isNumber()) {
+        onlineLoftCount_ = std::max(0, static_cast<int>(reply["onlineLoftCount"].asInt(0)));
+    } else if (reply["onlineDuelists"].isNumber()) {
+        onlineLoftCount_ = std::max(0, static_cast<int>(reply["onlineDuelists"].asInt(0)));
+    }
+    if (reply["queueCount"].isNumber()) {
+        onlineQueueCount_ = std::max(0, static_cast<int>(reply["queueCount"].asInt(0)));
+    }
+}
+
+void KartUi::pollOnlineLobbyStatus() {
+    if (!onlineKartEnabled_ || !onlineKartAsyncRequest || onlinePollBusy_) return;
+    onlinePollTimer_ = 0.0f;
+    onlinePollBusy_ = true;
+    const uint64_t gen = onlineSessionGen_;
+    auto req = json::Value::object();
+    req.set("op", "status");
+    if (!onlineMatchId_.empty()) req.set("matchId", onlineMatchId_);
+    onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
+        onlinePollBusy_ = false;
+        if (gen != onlineSessionGen_ || reply.isNull() || reply.has("error")) return;
+        applyOnlineLiveCounts(reply);
+        const std::string st = reply["status"].str();
+        onlineRacersCount_ = static_cast<int>(reply["racersCount"].asInt(onlineRacersCount_));
+        onlineSpectatorsCount_ = static_cast<int>(reply["spectatorsCount"].asInt(onlineSpectatorsCount_));
+        if (reply["isHost"].isBool()) onlineIsHost_ = reply["isHost"].asBool();
+        if (reply["hostXuid"].isString()) onlineHostXuid_ = reply["hostXuid"].str();
+        if (reply["racers"].isArray()) {
+            onlineRacers_.clear();
+            for (const auto& r : reply["racers"].items()) {
+                onlineRacers_.emplace_back(r["xuid"].str(), r["name"].str());
+            }
+        }
+        if (st == "filling") {
+            onlineSearching_ = false;
+            onlineFilling_ = true;
+            onlineMatchId_ = reply["matchId"].str();
+            onlineFillRemSec_ = static_cast<float>(reply["fillRemainingSec"].asInt(30));
+            onlineStatusMsg_ = loftText("Aguardando mais pilotos (30s)...");
+        } else if (st == "ready_check") {
+            onlineSearching_ = false;
+            onlineFilling_ = false;
+            onlineReadyActive_ = true;
+            onlineMatchId_ = reply["matchId"].str();
+            onlineReadyRemSec_ = static_cast<float>(reply["readyRemainingSec"].asInt(10));
+        } else if (st == "active") {
+            onlineSearching_ = false;
+            onlineFilling_ = false;
+            onlineWaitingRoom_ = false;
+            onlineReadyActive_ = false;
+            onlineMatchId_ = reply["matchId"].str();
+            onlineRaceActive_ = true;
+            onlineSettleSent_ = false;
+            onlineSettleDone_ = false;
+            onlineRewardGold_ = 0;
+            onlineRewardCapReason_.clear();
+            KartRaceConfig cfg;
+            cfg.trackId = static_cast<TrackId>(std::clamp(static_cast<int>(reply["trackId"].asInt(0)), 0, kCupTrackCount - 1));
+            cfg.difficulty = static_cast<KartDifficulty>(std::clamp(static_cast<int>(reply["difficulty"].asInt(1)), 0, 2));
+            cfg.isRoomVersus = true;
+            cfg.numRacers = kMaxRacers; // Bots fill remaining open seats up to 8!
+            cfg.seed = static_cast<uint32_t>(reply["seed"].asInt(1));
+            cfg.introSeconds = 0.0f;
+            cfg.countdownSeconds = 3.0f;
+            const int mySeat = static_cast<int>(reply["seat"].asInt(0));
+            for (size_t i = 0; i < onlineRacers_.size() && i < static_cast<size_t>(kMaxRacers); ++i) {
+                cfg.humanSlots[i] = true;
+                cfg.humanNames[i] = onlineRacers_[i].second;
+            }
+            if (mySeat >= 0 && mySeat < kMaxRacers) {
+                cfg.humanSlots[static_cast<size_t>(mySeat)] = true;
+                cfg.humanNames[static_cast<size_t>(mySeat)] = playerName_;
+                cfg.humanAvatars[static_cast<size_t>(mySeat)] = playerAvatar_;
+                cfg.humanKartStyles[static_cast<size_t>(mySeat)] = playerKartStyle_;
+            }
+            enterRoomRace(mySeat, cfg);
+            if (onOnlineP2pStart) {
+                onOnlineP2pStart(onlineMatchId_, onlineIsHost_, mySeat, onlineRacers_, cfg);
+            }
+        }
+    });
+}
+
 void KartUi::openOnlineLobby() {
     started_ = true;
     paused_ = false;
@@ -1458,11 +1542,18 @@ void KartUi::openOnlineLobby() {
     onlineFillRemSec_ = 0.0f;
     onlineRacers_.clear();
     onlineFocusBtn_ = 0;
+    onlinePollTimer_ = 0.0f;
+    onlinePollBusy_ = false;
+    if (!onlineKartEnabled_) {
+        onlineLoftCount_ = -1;
+        onlineQueueCount_ = -1;
+    }
     rebuildMenuGaragePreview();
     onlineStatusMsg_ = onlineKartEnabled_
         ? loftText("Encontre pilotos online para corridas de até 8 jogadores.")
         : loftText("Conecte-se à sua conta online para disputar corridas no matchmaking.");
     screen_ = KartScreen::OnlineLobby;
+    pollOnlineLobbyStatus();
 }
 
 void KartUi::setRoomLobbyInfo(const KartRoomLobbyInfo& info) {
@@ -1925,8 +2016,10 @@ void KartUi::renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::R
                                              {kcx - kSz / 2, pit.y + 14, kSz, kSz}, 255);
         }
 
+        const int statsW = compact43_ ? 236 : 332;
+        const int statsX = pit.x + pit.w - statsW - 18;
         const int infoX = pit.x + 206;
-        const int infoW = std::max(140, pit.w - 224);
+        const int infoW = std::max(120, statsX - infoX - 18);
         fonts.bold.draw(canvas, loftText("SEU PILOTO"), infoX, pit.y + 24, 13, kArcadeLight);
         fonts.bold.drawTruncated(canvas, playerName_, infoX, pit.y + 46, 28, infoW, kTextPrimary);
 
@@ -1936,6 +2029,28 @@ void KartUi::renderOnlineLobby(ui::Canvas& canvas, const ui::Fonts& fonts, ui::R
         drawKartAngledRect(canvas, gp, 5, ui::rgba(255, 213, 42, 34));
         canvas.strokeRect(gp, kArcadeYellow, 1, 4);
         fonts.bold.drawTruncated(canvas, goldTag, gp.x + 11, fonts.bold.centeredY(gp.y, gp.h, 13), 13, gp.w - 22, kArcadeYellow);
+
+        // Live counters beside pilot info: online in Loft & in Kart queue
+        auto drawLiveStatCard = [&](const ui::Rect& r, ui::Color accent, ui::Color border,
+                                    const char* label, int count) {
+            drawKartAngledFrame(canvas, r, 7, border, kArcadeLight, ui::rgba(14, 30, 56, 236));
+            canvas.fillCircle(static_cast<float>(r.x + 18), static_cast<float>(r.y + r.h / 2), 5.0f, accent);
+            const std::string valTxt = (count >= 0) ? std::to_string(count) : "--";
+            const int valPx = compact43_ ? 24 : 30;
+            const int valW = pixel.measure(valTxt, valPx);
+            const int valX = r.x + r.w - 18 - valW;
+            pixel.draw(canvas, valTxt, valX, pixel.centeredY(r.y, r.h, valPx), valPx, accent);
+            const int lblX = r.x + 34;
+            const int lblPx = compact43_ ? 12 : 13;
+            const int lblMaxW = std::max(40, valX - lblX - 10);
+            fonts.bold.drawTruncated(canvas, label, lblX, fonts.bold.centeredY(r.y, r.h, lblPx),
+                                     lblPx, lblMaxW, kArcadeLight);
+        };
+        const ui::Rect c0{statsX, pit.y + 17, statsW, 66};
+        const ui::Rect c1{statsX, pit.y + 17 + 66 + 12, statsW, 66};
+        drawLiveStatCard(c0, kEmerald, kEmerald, loftText("ONLINE NO LOFT"), onlineLoftCount_);
+        drawLiveStatCard(c1, kArcadeYellow, onlineSearching_ ? kArcadeYellow : kArcadeTrim,
+                         loftText("NA FILA DO KART"), onlineQueueCount_);
 
         // Compact 2x4 Starting Grid Preview
         const int gridY = card.y + 290;
@@ -2391,78 +2506,13 @@ void KartUi::update(float dtSeconds) {
         if (onlineFilling_) {
             onlineFillRemSec_ = std::max(0.0f, onlineFillRemSec_ - dt);
         }
-        if (onlineKartEnabled_ && onlineKartAsyncRequest &&
-            (onlineSearching_ || onlineFilling_ || onlineWaitingRoom_ || onlineReadyActive_) && !onlinePollBusy_) {
+        if (onlineKartEnabled_ && onlineKartAsyncRequest && !onlinePollBusy_) {
+            const float pollInterval = (onlineSearching_ || onlineFilling_ || onlineWaitingRoom_ || onlineReadyActive_)
+                                           ? 1.0f
+                                           : 3.5f;
             onlinePollTimer_ += dt;
-            if (onlinePollTimer_ >= 1.0f) {
-                onlinePollTimer_ = 0.0f;
-                onlinePollBusy_ = true;
-                const uint64_t gen = onlineSessionGen_;
-                auto req = json::Value::object();
-                req.set("op", "status");
-                if (!onlineMatchId_.empty()) req.set("matchId", onlineMatchId_);
-                onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
-                    onlinePollBusy_ = false;
-                    if (gen != onlineSessionGen_) return;
-                    const std::string st = reply["status"].str();
-                    onlineRacersCount_ = static_cast<int>(reply["racersCount"].asInt(onlineRacersCount_));
-                    onlineSpectatorsCount_ = static_cast<int>(reply["spectatorsCount"].asInt(onlineSpectatorsCount_));
-                    if (reply["isHost"].isBool()) onlineIsHost_ = reply["isHost"].asBool();
-                    if (reply["hostXuid"].isString()) onlineHostXuid_ = reply["hostXuid"].str();
-                    if (reply["racers"].isArray()) {
-                        onlineRacers_.clear();
-                        for (const auto& r : reply["racers"].items()) {
-                            onlineRacers_.emplace_back(r["xuid"].str(), r["name"].str());
-                        }
-                    }
-                    if (st == "filling") {
-                        onlineSearching_ = false;
-                        onlineFilling_ = true;
-                        onlineMatchId_ = reply["matchId"].str();
-                        onlineFillRemSec_ = static_cast<float>(reply["fillRemainingSec"].asInt(30));
-                        onlineStatusMsg_ = loftText("Aguardando mais pilotos (30s)...");
-                    } else if (st == "ready_check") {
-                        onlineSearching_ = false;
-                        onlineFilling_ = false;
-                        onlineReadyActive_ = true;
-                        onlineMatchId_ = reply["matchId"].str();
-                        onlineReadyRemSec_ = static_cast<float>(reply["readyRemainingSec"].asInt(10));
-                    } else if (st == "active") {
-                        onlineSearching_ = false;
-                        onlineFilling_ = false;
-                        onlineWaitingRoom_ = false;
-                        onlineReadyActive_ = false;
-                        onlineMatchId_ = reply["matchId"].str();
-                        onlineRaceActive_ = true;
-                        onlineSettleSent_ = false;
-                        onlineSettleDone_ = false;
-                        onlineRewardGold_ = 0;
-                        onlineRewardCapReason_.clear();
-                        KartRaceConfig cfg;
-                        cfg.trackId = static_cast<TrackId>(std::clamp(static_cast<int>(reply["trackId"].asInt(0)), 0, kCupTrackCount - 1));
-                        cfg.difficulty = static_cast<KartDifficulty>(std::clamp(static_cast<int>(reply["difficulty"].asInt(1)), 0, 2));
-                        cfg.isRoomVersus = true;
-                        cfg.numRacers = kMaxRacers; // Bots fill remaining open seats up to 8!
-                        cfg.seed = static_cast<uint32_t>(reply["seed"].asInt(1));
-                        cfg.introSeconds = 0.0f;
-                        cfg.countdownSeconds = 3.0f;
-                        const int mySeat = static_cast<int>(reply["seat"].asInt(0));
-                        for (size_t i = 0; i < onlineRacers_.size() && i < static_cast<size_t>(kMaxRacers); ++i) {
-                            cfg.humanSlots[i] = true;
-                            cfg.humanNames[i] = onlineRacers_[i].second;
-                        }
-                        if (mySeat >= 0 && mySeat < kMaxRacers) {
-                            cfg.humanSlots[static_cast<size_t>(mySeat)] = true;
-                            cfg.humanNames[static_cast<size_t>(mySeat)] = playerName_;
-                            cfg.humanAvatars[static_cast<size_t>(mySeat)] = playerAvatar_;
-                            cfg.humanKartStyles[static_cast<size_t>(mySeat)] = playerKartStyle_;
-                        }
-                        enterRoomRace(mySeat, cfg);
-                        if (onOnlineP2pStart) {
-                            onOnlineP2pStart(onlineMatchId_, onlineIsHost_, mySeat, onlineRacers_, cfg);
-                        }
-                    }
-                });
+            if (onlinePollTimer_ >= pollInterval) {
+                pollOnlineLobbyStatus();
             }
         }
         return;
@@ -2872,7 +2922,11 @@ void KartUi::handleInput(const ui::NavInput& nav) {
                     onlineSearching_ = false;
                     auto req = json::Value::object();
                     req.set("op", "cancel_queue");
-                    onlineKartAsyncRequest(std::move(req), nullptr);
+                    const uint64_t gen = onlineSessionGen_;
+                    onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
+                        if (gen != onlineSessionGen_) return;
+                        applyOnlineLiveCounts(reply);
+                    });
                     onlineStatusMsg_ = loftText("Busca cancelada.");
                 } else {
                     onlineSearching_ = true;
@@ -2884,6 +2938,7 @@ void KartUi::handleInput(const ui::NavInput& nav) {
                     const uint64_t gen = onlineSessionGen_;
                     onlineKartAsyncRequest(std::move(req), [this, gen](json::Value reply) {
                         if (gen != onlineSessionGen_) return;
+                        applyOnlineLiveCounts(reply);
                         const std::string st = reply["status"].str();
                         if (st == "filling") {
                             onlineSearching_ = false;
