@@ -12942,9 +12942,15 @@ static void testKartVersusEmptyModalAndOnlineLobbyRedesign() {
             writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_idle.ppm");
         }
 
-        // Cilindrada pointer click (150CC = 3rd slot around x=360, y=858)
-        CHECK(loft.kartUi().handlePointer(390, 858, true));
-        CHECK(loft.kartUi().difficulty() == loft::kart::KartDifficulty::Cc150);
+        // Row 1 ("BUSCAR RANQUEADA", y=446..526) is greyed out with "EM BREVE": must NOT open PIN modal or search
+        CHECK(loft.kartUi().handlePointer(250, 486, true));
+        CHECK(!loft.kartUi().isOnlinePinModalOpen());
+        CHECK(!loft.kartUi().isOnlineSearching());
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::OnlineLobby);
+        loft.render(c, 3250);
+        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
+            writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_ranked_focus.ppm");
+        }
 
         // Searching state
         loft.kartUi().setOnlineSearchingForTest(true);
@@ -12953,18 +12959,6 @@ static void testKartVersusEmptyModalAndOnlineLobbyRedesign() {
             writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_searching.ppm");
         }
         loft.kartUi().setOnlineSearchingForTest(false);
-
-        // Sala Privada PIN modal via pointer click on row 1 (y=482..558)
-        CHECK(loft.kartUi().handlePointer(250, 515, true));
-        CHECK(loft.kartUi().isOnlinePinModalOpen());
-        loft.kartUi().setOnlinePinModalForTest(true, "4829", 3, 2);
-        loft.render(c, 4000);
-        if (const char* dir = std::getenv("PSBOX_DUMP_KART_LOBBY"); dir && dir[0]) {
-            writeCanvasPpmForTest(c, std::string(dir) + "/kart_online_pin_modal.ppm");
-        }
-        // Outside click closes PIN modal
-        CHECK(loft.kartUi().handlePointer(40, 40, true));
-        CHECK(!loft.kartUi().isOnlinePinModalOpen());
 
         // Filling state (30s countdown + humans + bots)
         loft.kartUi().setOnlineRacersForTest({{"h1", "RafaelNGP"}, {"h2", "LunaDrift"}, {"h3", "KiroKart"}}, "h1");
@@ -12976,6 +12970,12 @@ static void testKartVersusEmptyModalAndOnlineLobbyRedesign() {
         // Clicking cancel returns to MainMenu
         CHECK(loft.kartUi().handlePointer(960, 775, true));
         CHECK(!loft.kartUi().isOnlineFilling());
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::MainMenu);
+
+        // Re-open OnlineLobby and verify Row 2 ("VOLTAR", y=548..628) returns cleanly to MainMenu
+        loft.kartUi().openOnlineLobby();
+        CHECK(loft.kartUi().screen() == loft::kart::KartScreen::OnlineLobby);
+        CHECK(loft.kartUi().handlePointer(250, 588, true));
         CHECK(loft.kartUi().screen() == loft::kart::KartScreen::MainMenu);
     }
 
