@@ -17,7 +17,7 @@ namespace xc::gfn {
 
 namespace {
 
-constexpr int kGfnCacheVersion = 1;
+constexpr int kGfnCacheVersion = 2;
 constexpr int kMaxCatalogPages = 50;
 constexpr size_t kMaxRecentEntries = 50;
 constexpr size_t kMaxPopularRowItems = 60;
@@ -171,7 +171,11 @@ void parseLibraryBlock(const json::Value& libObj, bool& outOwned, bool& outSelec
     const std::string status = toUpperAscii(libObj["status"].str());
     const bool selected = libObj["selected"].asBool(false);
     if (selected) outSelected = true;
-    if (status == "OWNED" || selected) outOwned = true;
+    const bool statusOwned =
+        status == "OWNED" || status == "IN_LIBRARY" || status == "SYNCED" ||
+        status == "ADDED" || status == "USER_ADDED" || status == "PURCHASED" ||
+        status == "ENTITLED";
+    if (statusOwned || selected) outOwned = true;
 }
 
 bool freePaymentModel(const json::Value& models) {
@@ -862,6 +866,7 @@ std::vector<ui::GameRow> GfnCatalog::rows() const {
     if (filtered.empty()) return out;
 
     // 3. GeForce NOW • Free to Play
+    bool hasF2pShelf = false;
     {
         ui::GameRow f2pRow;
         f2pRow.title = "GeForce NOW • Free to Play";
@@ -876,7 +881,10 @@ std::vector<ui::GameRow> GfnCatalog::rows() const {
         });
         f2pRow.tiles.reserve(f2pGames.size());
         for (const auto* g : f2pGames) f2pRow.tiles.push_back(makeTile(*g));
-        if (!f2pRow.tiles.empty()) out.push_back(std::move(f2pRow));
+        if (!f2pRow.tiles.empty()) {
+            hasF2pShelf = true;
+            out.push_back(std::move(f2pRow));
+        }
     }
 
     // 4. GeForce NOW • Popular
@@ -897,7 +905,9 @@ std::vector<ui::GameRow> GfnCatalog::rows() const {
     std::map<std::string, std::vector<const GfnGame*>> byGenre;
     for (const auto* g : filtered) {
         for (const auto& genre : g->genres) {
-            if (!genre.empty()) byGenre[genre].push_back(g);
+            if (genre.empty()) continue;
+            if (hasF2pShelf && toUpperAscii(genre) == "FREE_TO_PLAY") continue;
+            byGenre[genre].push_back(g);
         }
     }
     std::vector<std::pair<std::string, std::vector<const GfnGame*>>> genreList;
@@ -1035,6 +1045,249 @@ void GfnCatalog::recordRecent(const std::string& productIdOrTitleId) {
     if (!cachePath_.empty()) {
         saveCache();
     }
+}
+
+namespace {
+
+std::string stripTrademarkSymbols(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        // UTF-8 ® (C2 AE), © (C2 A9)
+        if (c == 0xC2 && i + 1 < raw.size() &&
+            (static_cast<unsigned char>(raw[i + 1]) == 0xAE || static_cast<unsigned char>(raw[i + 1]) == 0xA9)) {
+            i += 2;
+            continue;
+        }
+        // UTF-8 ™ (E2 84 A2)
+        if (c == 0xE2 && i + 2 < raw.size() &&
+            static_cast<unsigned char>(raw[i + 1]) == 0x84 &&
+            static_cast<unsigned char>(raw[i + 2]) == 0xA2) {
+            i += 3;
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+        ++i;
+    }
+    return out;
+}
+
+std::string normalizeTitleForMatch(std::string_view raw) {
+    static const char kLatin1[] = "aaaaaaaceeeeiiiidnooooo ouuuuytsaaaaaaaceeeeiiiidnooooo ouuuuyty";
+    const std::string clean = stripTrademarkSymbols(raw);
+    std::string out;
+    out.reserve(clean.size());
+    bool lastSpace = true;
+    for (size_t i = 0; i < clean.size();) {
+        unsigned char c = static_cast<unsigned char>(clean[i]);
+        uint32_t cp = ' ';
+        size_t n = 1;
+        if (c < 0x80) {
+            cp = c;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < clean.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(clean[i + 1]) & 0x3Fu);
+            n = 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            n = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            n = 4;
+        }
+        i += n;
+        char ch = ' ';
+        if (cp < 0x80 && std::isalnum(static_cast<int>(cp))) {
+            ch = static_cast<char>(std::tolower(static_cast<int>(cp)));
+        } else if (cp >= 0xC0 && cp <= 0xFF) {
+            ch = kLatin1[cp - 0xC0];
+        }
+        if (ch == ' ') {
+            if (!lastSpace) {
+                out.push_back(' ');
+                lastSpace = true;
+            }
+        } else {
+            out.push_back(ch);
+            lastSpace = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool containsWord(const std::string& hay, std::string_view word) {
+    if (word.empty() || hay.size() < word.size()) return false;
+    size_t pos = 0;
+    while ((pos = hay.find(word, pos)) != std::string::npos) {
+        const bool leftOk = (pos == 0 || hay[pos - 1] == ' ');
+        const bool rightOk = (pos + word.size() == hay.size() || hay[pos + word.size()] == ' ');
+        if (leftOk && rightOk) return true;
+        pos += word.size();
+    }
+    return false;
+}
+
+int scoreTitleMatch(const std::string& queryNorm, const std::string& candNorm) {
+    if (queryNorm.empty() || candNorm.empty()) return 0;
+    if (queryNorm == candNorm) return 100;
+
+    static constexpr const char* kAddonWords[] = {
+        "soundtrack", "ost", "artbook", "dlc", "season pass", "upgrade",
+        "expansion", "pack", "demo", "redkit", "modkit", "beta", "pts", "test server"
+    };
+    for (const char* w : kAddonWords) {
+        if (containsWord(candNorm, w) && !containsWord(queryNorm, w)) return 0;
+    }
+
+    // Allow exact prefix match when store appends edition suffix (e.g. "Game: Definitive Edition")
+    if (candNorm.size() > queryNorm.size() &&
+        candNorm.compare(0, queryNorm.size(), queryNorm) == 0 &&
+        candNorm[queryNorm.size()] == ' ') {
+        return 80;
+    }
+    if (queryNorm.size() > candNorm.size() &&
+        queryNorm.compare(0, candNorm.size(), candNorm) == 0 &&
+        queryNorm[candNorm.size()] == ' ') {
+        return 75;
+    }
+    return 0;
+}
+
+std::string gogCurrencyForMarket(const std::string& cc) {
+    if (cc == "BR") return "BRL";
+    if (cc == "GB" || cc == "UK") return "GBP";
+    if (cc == "CA") return "CAD";
+    if (cc == "PL") return "PLN";
+    if (cc == "JP") return "JPY";
+    if (cc == "KR") return "KRW";
+    if (cc == "AU") return "AUD";
+    if (cc == "DE" || cc == "FR" || cc == "ES" || cc == "IT" || cc == "PT" || cc == "NL" || cc == "BE") return "EUR";
+    return "USD";
+}
+
+}  // namespace
+
+std::string buildGfnStorePurchaseUrl(const std::string& title, const std::string& storePlatform,
+                                     const std::string& storeCountry) {
+    const std::string cleanTitle = stripTrademarkSymbols(title);
+    const std::string q = net::urlEncode(cleanTitle);
+    const std::string tok = canonicalStoreToken(storePlatform);
+    if (tok == "steam") return "https://store.steampowered.com/search/?term=" + q;
+    if (tok == "epic") return "https://store.epicgames.com/browse?q=" + q;
+    if (tok == "gog") return "https://www.gog.com/en/games?query=" + q;
+    if (tok == "ubisoft") return "https://store.ubisoft.com/search?q=" + q;
+    if (tok == "ea") return "https://www.ea.com/games/library?search=" + q;
+    if (tok == "battlenet") return "https://shop.battle.net/search?q=" + q;
+    if (tok == "xbox") {
+        std::string loc = "en-US";
+        const std::string cc = toLowerAscii(storeCountry);
+        if (cc == "br") loc = "pt-BR";
+        else if (cc == "es" || cc == "mx") loc = "es-ES";
+        else if (cc == "fr") loc = "fr-FR";
+        else if (cc == "de") loc = "de-DE";
+        else if (cc == "it") loc = "it-IT";
+        else if (cc == "jp") loc = "ja-JP";
+        else if (cc == "kr") loc = "ko-KR";
+        return "https://www.xbox.com/" + loc + "/search?q=" + q;
+    }
+    return "https://store.steampowered.com/search/?term=" + q;
+}
+
+bool fetchGfnPrice(const std::string& title, const std::string& storePlatform,
+                   const std::string& market, GfnPriceResult& out, bool& found, std::string& err) {
+    out = GfnPriceResult{};
+    found = false;
+    err.clear();
+    const std::string cleanTitle = stripTrademarkSymbols(title);
+    const std::string queryNorm = normalizeTitleForMatch(cleanTitle);
+    if (queryNorm.empty()) return true;
+
+    std::string cc = toUpperAscii(market);
+    if (cc.size() != 2) cc = "US";
+    const std::string tok = canonicalStoreToken(storePlatform);
+
+    auto tryGog = [&]() -> bool {
+        net::Request req;
+        req.method = "GET";
+        req.url = "https://catalog.gog.com/v1/catalog?query=like:" + net::urlEncode(cleanTitle) +
+                  "&countryCode=" + cc + "&currencyCode=" + gogCurrencyForMarket(cc) + "&limit=5";
+        req.headers = {{"Accept", "application/json"}, {"User-Agent", "PSBox/2.0"}};
+        req.timeoutMs = 6000;
+        const net::Response resp = net::perform(req);
+        if (!resp.ok()) {
+            err = "gog price: " + describeHttpError(resp);
+            return false;
+        }
+        auto j = json::parse(resp.body);
+        if (!j || !(*j)["products"].isArray()) return true;
+        int bestScore = 0;
+        for (const auto& prod : (*j)["products"].items()) {
+            const int sc = scoreTitleMatch(queryNorm, normalizeTitleForMatch(prod["title"].str()));
+            if (sc <= bestScore) continue;
+            const auto& priceObj = prod["price"];
+            if (!priceObj.isObject()) continue;
+            const auto& fm = priceObj["finalMoney"];
+            const auto& bm = priceObj["baseMoney"];
+            std::string fStr = fm["amount"].str();
+            std::string bStr = bm["amount"].str();
+            std::string cur = fm["currency"].str(gogCurrencyForMarket(cc));
+            if (fStr.empty()) continue;
+            double list = std::strtod(fStr.c_str(), nullptr);
+            double msrp = bStr.empty() ? list : std::strtod(bStr.c_str(), nullptr);
+            if (list <= 0.005 && msrp <= 0.005) continue;
+            bestScore = sc;
+            out.list = list;
+            out.msrp = std::max(msrp, list);
+            out.currency = cur;
+            std::string slug = prod["slug"].str();
+            if (!slug.empty()) out.storeUrl = "https://www.gog.com/en/game/" + slug;
+            found = true;
+        }
+        return true;
+    };
+
+    auto trySteam = [&]() -> bool {
+        net::Request req;
+        req.method = "GET";
+        req.url = "https://store.steampowered.com/api/storesearch/?term=" + net::urlEncode(cleanTitle) +
+                  "&l=english&cc=" + cc;
+        req.headers = {{"Accept", "application/json"}, {"User-Agent", "PSBox/2.0"}};
+        req.timeoutMs = 6000;
+        const net::Response resp = net::perform(req);
+        if (!resp.ok()) {
+            err = "steam price: " + describeHttpError(resp);
+            return false;
+        }
+        auto j = json::parse(resp.body);
+        if (!j || !(*j)["items"].isArray()) return true;
+        int bestScore = 0;
+        for (const auto& item : (*j)["items"].items()) {
+            const int sc = scoreTitleMatch(queryNorm, normalizeTitleForMatch(item["name"].str()));
+            if (sc <= bestScore) continue;
+            const auto& priceObj = item["price"];
+            if (!priceObj.isObject()) continue;
+            const double finalCents = priceObj["final"].asNumber(0.0);
+            const double initCents = priceObj["initial"].asNumber(finalCents);
+            const std::string cur = priceObj["currency"].str();
+            if (cur.empty() || finalCents <= 0.0) continue;
+            bestScore = sc;
+            out.list = finalCents / 100.0;
+            out.msrp = std::max(initCents, finalCents) / 100.0;
+            out.currency = cur;
+            const std::string appId = jsonIdString(item["id"]);
+            if (!appId.empty() && (tok == "steam" || tok.empty())) {
+                out.storeUrl = "https://store.steampowered.com/app/" + appId + "/";
+            }
+            found = true;
+        }
+        return true;
+    };
+
+    if (tok == "gog") {
+        bool ok = tryGog();
+        if (found) return true;
+        if (!ok) return false;
+    }
+    return trySteam();
 }
 
 }  // namespace xc::gfn

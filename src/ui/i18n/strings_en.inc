@@ -775,4 +775,8 @@ constexpr Column kEnglish = {
     "Link account", // GfnStoreLinkAccount
     "Linked", // GfnStoreLinked
     "Not linked", // GfnStoreNotLinked
+    "Sync your PC stores in GeForce NOW or mark games you already own.", // GfnOwnedEmptyHint
+    "Already own • Launch", // GfnAlreadyOwnLaunch
+    "+ My games", // GfnMarkOwned
+    "In my games ✓", // GfnUnmarkOwned
 };

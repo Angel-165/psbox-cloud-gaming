@@ -183,6 +183,9 @@ bool Settings::load(const std::string& path) {
     wishlist.clear();
     for (const auto& id : (*j)["wishlist"].items())
         if (!id.str().empty()) wishlist.push_back(id.str());
+    gfnOwned.clear();
+    for (const auto& id : (*j)["gfnOwned"].items())
+        if (!id.str().empty()) gfnOwned.push_back(id.str());
     librarySort = (*j)["librarySort"].str(librarySort);
     streamStats = (*j)["streamStats"].asBool(streamStats);
     statsMask = static_cast<uint32_t>((*j)["statsMask"].asInt(static_cast<int64_t>(statsMask)));
@@ -578,6 +581,9 @@ bool Settings::save(const std::string& path) const {
     json::Value wishIds = json::Value::array();
     for (const auto& id : wishlist) wishIds.push(id);
     v.set("wishlist", wishIds);
+    json::Value gfnOwnedIds = json::Value::array();
+    for (const auto& id : gfnOwned) gfnOwnedIds.push(id);
+    v.set("gfnOwned", gfnOwnedIds);
     v.set("librarySort", librarySort);
     v.set("streamStats", streamStats);
     v.set("statsMask", static_cast<int64_t>(statsMask));

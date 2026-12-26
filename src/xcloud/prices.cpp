@@ -130,6 +130,14 @@ std::string formatPrice(double amount, const std::string& currency) {
     if (currency == "GBP") return "\xC2\xA3" + number(',', '.');
     if (currency == "EUR") return number('.', ',') + " \xE2\x82\xAC";
     if (currency == "JPY") return "\xC2\xA5" + std::to_string(std::lround(amount));
+    if (currency == "KRW") {
+        std::string digits = std::to_string(std::lround(amount)), grouped;
+        for (size_t i = 0; i < digits.size(); ++i) {
+            if (i && (digits.size() - i) % 3 == 0) grouped += ',';
+            grouped += digits[i];
+        }
+        return "\xE2\x82\xA9" + grouped;
+    }
     return currency + " " + number(',', '.');
 }
 

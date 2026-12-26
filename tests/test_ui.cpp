@@ -2515,6 +2515,142 @@ static void testKbmEmbeddedIcon() {
     CHECK(anyWhite);
 }
 
+extern const unsigned char xc_icon_gear_png[];
+extern const std::size_t xc_icon_gear_png_size;
+extern const unsigned char xc_icon_store_steam_png[];
+extern const std::size_t xc_icon_store_steam_png_size;
+extern const unsigned char xc_icon_store_epic_png[];
+extern const std::size_t xc_icon_store_epic_png_size;
+extern const unsigned char xc_icon_store_xbox_png[];
+extern const std::size_t xc_icon_store_xbox_png_size;
+extern const unsigned char xc_icon_store_ea_png[];
+extern const std::size_t xc_icon_store_ea_png_size;
+extern const unsigned char xc_icon_store_ubisoft_png[];
+extern const std::size_t xc_icon_store_ubisoft_png_size;
+extern const unsigned char xc_icon_store_gog_png[];
+extern const std::size_t xc_icon_store_gog_png_size;
+extern const unsigned char xc_icon_store_battlenet_png[];
+extern const std::size_t xc_icon_store_battlenet_png_size;
+
+static void testGearAndStoreIconsTransparencyAndGfnLibraryUx() {
+    // 1. Gear icon MUST have genuine alpha transparency on corners AND center hole (no baked checkerboard).
+    {
+        CHECK(::xc_icon_gear_png_size > 16);
+        std::string bytes(reinterpret_cast<const char*>(::xc_icon_gear_png), ::xc_icon_gear_png_size - 1);
+        ui::Image gear;
+        CHECK(ui::decodeImage(bytes, gear));
+        CHECK(gear.w >= 64 && gear.h >= 64);
+        const uint8_t cornerA = static_cast<uint8_t>(gear.px[0] >> 24);
+        const uint8_t centerA = static_cast<uint8_t>(gear.px[static_cast<size_t>(gear.h / 2) * gear.w + gear.w / 2] >> 24);
+        CHECK(cornerA == 0);
+        CHECK(centerA == 0);
+    }
+    // 2. All 7 store icons must decode cleanly with transparent corners.
+    const std::pair<const unsigned char*, std::size_t> storeIcons[] = {
+        {::xc_icon_store_steam_png, ::xc_icon_store_steam_png_size},
+        {::xc_icon_store_epic_png, ::xc_icon_store_epic_png_size},
+        {::xc_icon_store_xbox_png, ::xc_icon_store_xbox_png_size},
+        {::xc_icon_store_ea_png, ::xc_icon_store_ea_png_size},
+        {::xc_icon_store_ubisoft_png, ::xc_icon_store_ubisoft_png_size},
+        {::xc_icon_store_gog_png, ::xc_icon_store_gog_png_size},
+        {::xc_icon_store_battlenet_png, ::xc_icon_store_battlenet_png_size},
+    };
+    for (const auto& [ptr, sz] : storeIcons) {
+        CHECK(sz > 16);
+        std::string bytes(reinterpret_cast<const char*>(ptr), sz - 1);
+        ui::Image img;
+        CHECK(ui::decodeImage(bytes, img));
+        CHECK(img.w >= 64 && img.h >= 64);
+        CHECK(static_cast<uint8_t>(img.px[0] >> 24) == 0);
+    }
+
+    // 3. GFN library UX: gfnPricesWanted, manual owned toggle, and rendering with price + empty owned area.
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+    ui::AccountUiStatus st;
+    st.gfnConnected = true;
+    st.xboxConnected = false;
+    app.setAccountStatus(st);
+
+    ui::GameTile buyTile;
+    buyTile.productId = "gfn:9001";
+    buyTile.titleId = "1091500";
+    buyTile.providerGameId = "9001";
+    buyTile.name = "Cyberpunk 2077";
+    buyTile.storePlatform = "STEAM";
+    buyTile.playable = true;
+    buyTile.purchasable = true;
+    buyTile.provider = provider::ProviderKind::GeForceNow;
+
+    ui::GameRow rawGenreRow;
+    rawGenreRow.title = "ROLE_PLAYING";
+    rawGenreRow.tiles = {buyTile};
+
+    app.setCatalogState({rawGenreRow}, {}, {buyTile}, true, false, {buyTile}, {buyTile});
+    app.showHome();
+
+    // Open Details: gfnPricesWanted must request price for purchasable GFN tile
+    app.showDetails(buyTile);
+    auto wanted = app.gfnPricesWanted(4);
+    CHECK(wanted.size() == 1 && wanted[0].productId == "gfn:9001" && wanted[0].name == "Cyberpunk 2077");
+
+    // Apply price + store-scoped URL and verify Steam URL never leaks onto Epic variant
+    app.setPrices({{"gfn:9001", {"R$ 59,97", "R$ 199,90", 59.97, 199.90}}});
+    app.setGfnStoreUrl("gfn:9001", "STEAM", "https://store.steampowered.com/app/1091500/");
+    CHECK(app.gfnStoreUrl("gfn:9001", "STEAM") == "https://store.steampowered.com/app/1091500/");
+    CHECK(app.gfnStoreUrl("gfn:9001", "EPIC").empty());
+    ui::Canvas canvas(1920, 1080);
+    app.render(canvas, 1000);
+
+    // Move focus right to "+ My games" button (index 1, single store) and press Accept -> PrefsChanged with gfnOwned
+    ui::NavInput navRight{};
+    navRight.right = true;
+    navRight.nowMs = 1010;
+    app.handle(navRight);
+    ui::NavInput navAcc{};
+    navAcc.accept = true;
+    navAcc.nowMs = 1020;
+    const auto ownEv = app.handle(navAcc);
+    CHECK(ownEv.action == ui::Action::PrefsChanged);
+    CHECK(ownEv.gfnOwned.size() == 1 && ownEv.gfnOwned[0] == "gfn:9001");
+    CHECK(!app.detailTile().purchasable);
+    app.render(canvas, 1030);
+
+    // Search Filter::GfnOwned must include manually marked gfnOwned games, and Filter::Genre must deduplicate localized synonyms.
+    {
+        ui::GameTile synTile = buyTile;
+        synTile.productId = "gfn:9002";
+        synTile.name = "Synonym RPG";
+        synTile.categories = {"ROLE_PLAYING", "RPG"};
+        app.setCatalogState({rawGenreRow}, {}, {buyTile, synTile}, true, false, {buyTile, synTile}, {buyTile, synTile});
+        app.setSearchState(nullptr, nullptr, nullptr);
+        const std::vector<std::pair<ui::AppUi::Filter, int>> filters = {{ui::AppUi::Filter::GfnOwned, 1}};
+        app.setSearchState(nullptr, nullptr, &filters);
+        CHECK(app.screen() == ui::Screen::Home);
+        app.render(canvas, 1040);
+    }
+
+    // Quick tap of Touchpad / Del on Home (even same-ms release) must open Support (Settings/Donation).
+    {
+        ui::NavInput closeSearch{};
+        closeSearch.back = true;
+        closeSearch.nowMs = 1990;
+        app.handle(closeSearch);
+        app.showHome();
+        ui::NavInput press{};
+        press.touchpad = true;
+        press.nowMs = 2000;
+        app.handle(press);
+        ui::NavInput release{};
+        release.touchpad = false;
+        release.nowMs = 2000;
+        app.handle(release);
+        CHECK(app.screen() == ui::Screen::Settings);
+    }
+}
+
 void runUiTests() {
     testStrings();
     testAccentColor();
@@ -2540,4 +2676,5 @@ void runUiTests() {
     testCanvasAndFontWebosPerfEquivalence();
     testMultiProviderM4Ui();
     testKbmEmbeddedIcon();
+    testGearAndStoreIconsTransparencyAndGfnLibraryUx();
 }

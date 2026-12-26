@@ -57,6 +57,24 @@ bool matchesStoreFilter(const GfnGame& game, const std::string& storeFilter);
 ui::GameTile toGameTile(const GfnGame& game, const provider::GfnTierPolicy& tierPolicy,
                         const std::string& storeFilter = {});
 
+struct GfnPriceResult {
+    double list = 0.0;
+    double msrp = 0.0;
+    std::string currency;
+    std::string storeUrl;
+};
+
+// Queries public regional PC storefront APIs (Steam / GOG) with strict title matching
+// to resolve live prices and direct store links for purchasable GFN titles.
+// Returns true if the request completed without transport/network error; sets `found`
+// to true when a matching priced listing was found.
+bool fetchGfnPrice(const std::string& title, const std::string& storePlatform,
+                   const std::string& market, GfnPriceResult& out, bool& found, std::string& err);
+
+// Builds a clean store purchase/search URL for QR codes & desktop browser launch.
+std::string buildGfnStorePurchaseUrl(const std::string& title, const std::string& storePlatform,
+                                     const std::string& storeCountry = {});
+
 class GfnClient {
 public:
     explicit GfnClient(auth::GfnEndpoints endpoints = {});

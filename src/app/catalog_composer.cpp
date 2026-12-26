@@ -63,13 +63,71 @@ void localizeGfnRowTitle(std::string& title) {
         title = ui::tr(ui::Str::GfnShelfFreeToPlay);
     } else if (title == "GeForce NOW • Popular") {
         title = ui::tr(ui::Str::GfnShelfPopular);
+    } else if (!title.empty()) {
+        std::string loc = ui::localizeGenre(title);
+        if (!loc.empty()) title = std::move(loc);
     }
 }
 
 std::vector<ui::GameRow> localizedGfnRows(const gfn::GfnCatalog& gfn) {
-    std::vector<ui::GameRow> rows = gfn.rows();
-    for (auto& r : rows) localizeGfnRowTitle(r.title);
-    return rows;
+    std::vector<ui::GameRow> raw = gfn.rows();
+    std::vector<ui::GameRow> out;
+    out.reserve(raw.size());
+    for (auto& r : raw) {
+        localizeGfnRowTitle(r.title);
+        auto it = std::find_if(out.begin(), out.end(), [&](const ui::GameRow& existing) {
+            return existing.title == r.title;
+        });
+        if (it != out.end()) {
+            appendDedupedTiles(it->tiles, r.tiles);
+        } else {
+            out.push_back(std::move(r));
+        }
+    }
+    return out;
+}
+
+std::string foldTitleForCrossMatch(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool lastSpace = true;
+    for (size_t i = 0; i < raw.size();) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == 0xC2 && i + 1 < raw.size() &&
+            (static_cast<unsigned char>(raw[i + 1]) == 0xAE || static_cast<unsigned char>(raw[i + 1]) == 0xA9)) {
+            i += 2;
+            continue;
+        }
+        if (c == 0xE2 && i + 2 < raw.size() &&
+            static_cast<unsigned char>(raw[i + 1]) == 0x84 &&
+            static_cast<unsigned char>(raw[i + 2]) == 0xA2) {
+            i += 3;
+            continue;
+        }
+        ++i;
+        if (c < 0x80 && std::isalnum(c)) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            lastSpace = false;
+        } else if (!lastSpace) {
+            out.push_back(' ');
+            lastSpace = true;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool tileHasXboxStoreVariant(const ui::GameTile& t) {
+    auto isXboxStore = [](const std::string& s) {
+        std::string u;
+        for (unsigned char ch : s) u.push_back(static_cast<char>(std::toupper(ch)));
+        return u == "XBOX" || u == "MS_STORE" || u == "MICROSOFT" || u == "MICROSOFT_STORE" || u == "GAME_PASS";
+    };
+    if (isXboxStore(t.storePlatform)) return true;
+    for (const auto& v : t.storeVariants) {
+        if (isXboxStore(v.store)) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -176,7 +234,33 @@ std::vector<ui::GameTile> CatalogComposer::owned() const {
     if (!useXbox && useGfn) return gfn_->owned();
 
     std::vector<ui::GameTile> out = xbox_->owned();
+    std::set<std::string> xboxOwnedTitles;
+    for (const auto& xt : out) {
+        std::string norm = foldTitleForCrossMatch(xt.name);
+        if (!norm.empty()) xboxOwnedTitles.insert(std::move(norm));
+    }
     appendDedupedTiles(out, gfn_->owned());
+    // Cross-promote Xbox-owned games that also have an Xbox storefront variant in GeForce NOW.
+    if (!xboxOwnedTitles.empty()) {
+        std::vector<ui::GameTile> crossOwned;
+        for (auto gt : gfn_->purchasable()) {
+            if (!tileHasXboxStoreVariant(gt)) continue;
+            if (xboxOwnedTitles.count(foldTitleForCrossMatch(gt.name)) > 0) {
+                gt.purchasable = false;
+                for (auto& v : gt.storeVariants) {
+                    std::string u;
+                    for (unsigned char ch : v.store) u.push_back(static_cast<char>(std::toupper(ch)));
+                    if (u == "XBOX" || u == "MS_STORE" || u == "MICROSOFT" || u == "MICROSOFT_STORE") {
+                        v.owned = true;
+                        gt.titleId = v.appId;
+                        gt.storePlatform = v.store;
+                    }
+                }
+                crossOwned.push_back(std::move(gt));
+            }
+        }
+        appendDedupedTiles(out, crossOwned);
+    }
     return out;
 }
 
@@ -188,7 +272,20 @@ std::vector<ui::GameTile> CatalogComposer::purchasable() const {
     if (!useXbox && useGfn) return gfn_->purchasable();
 
     std::vector<ui::GameTile> out = xbox_->purchasable();
-    appendDedupedTiles(out, gfn_->purchasable());
+    std::set<std::string> xboxOwnedTitles;
+    for (const auto& xt : xbox_->owned()) {
+        std::string norm = foldTitleForCrossMatch(xt.name);
+        if (!norm.empty()) xboxOwnedTitles.insert(std::move(norm));
+    }
+    std::vector<ui::GameTile> gfnPurch;
+    for (auto& gt : gfn_->purchasable()) {
+        if (!xboxOwnedTitles.empty() && tileHasXboxStoreVariant(gt) &&
+            xboxOwnedTitles.count(foldTitleForCrossMatch(gt.name)) > 0) {
+            continue;
+        }
+        gfnPurch.push_back(std::move(gt));
+    }
+    appendDedupedTiles(out, gfnPurch);
     return out;
 }
 

@@ -508,6 +508,13 @@ static void testKeyboardNav() {
     xc::input::ControllerState p3;
     xc::input::keyboardToPad({}, p3);
     CHECK(!p3.btnA && !p3.dpadUp && p3.rightStickY == 0.0f);
+    // Hide shortcut must be H only — pressing X must NOT trigger Square/btnX.
+    xc::input::ControllerState pX;
+    xc::input::keyboardToPad({'X'}, pX);
+    CHECK(!pX.btnX);
+    xc::input::ControllerState pH;
+    xc::input::keyboardToPad({'H'}, pH);
+    CHECK(pH.btnX);
 
     std::vector<uint8_t> invKeys = {0x26, 'A', 'W', 0x09};
     float wx = 0.0f, wy = 0.0f;

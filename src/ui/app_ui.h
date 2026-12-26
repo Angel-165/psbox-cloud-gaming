@@ -312,10 +312,11 @@ struct UiEvent {
     SettingsChoice settings;  // SettingsChanged
     app::GameProfile gameProfile;  // GameSettingsChanged
     bool hasGameProfile = false;
-    // PrefsChanged: hidden games (product ids), favorites, and the "Your games" order.
+    // PrefsChanged: hidden games (product ids), favorites, wishlist, manually marked GFN owned games, and the "Your games" order.
     std::vector<std::string> hidden;
     std::vector<std::string> favorites;
     std::vector<std::string> wishlist;
+    std::vector<std::string> gfnOwned;
     LibrarySort librarySort = LibrarySort::Recent;
     std::string reportWhat;  // Report: the error on screen (empty from Settings)
     std::string url;         // OpenUrl
@@ -426,8 +427,18 @@ public:
     void setPrices(const std::map<std::string, PriceInfo>& prices);
     // A new store market must recheck both prices and unavailable products.
     void resetStorePrices();
-    // Saved preferences: hidden games, the "Your games" order, favorites, and wishlist.
-    void setPrefs(const std::vector<std::string>& hidden, LibrarySort sort, const std::vector<std::string>& favorites = {}, const std::vector<std::string>& wishlist = {});
+    // Saved preferences: hidden games, the "Your games" order, favorites, wishlist, and manually marked GFN owned games.
+    void setPrefs(const std::vector<std::string>& hidden, LibrarySort sort, const std::vector<std::string>& favorites = {},
+                  const std::vector<std::string>& wishlist = {}, const std::vector<std::string>& gfnOwned = {});
+    void toggleGfnOwned(const GameTile& tile, UiEvent& ev);
+    struct GfnPriceRequest {
+        std::string productId;
+        std::string name;
+        std::string storePlatform;
+    };
+    std::vector<GfnPriceRequest> gfnPricesWanted(size_t max);
+    void setGfnStoreUrl(const std::string& productId, const std::string& storePlatform, const std::string& url);
+    std::string gfnStoreUrl(const std::string& productId, const std::string& storePlatform = {}) const;
     // Asks for achievements of the open details page or active stream game; empty if not wanted
     std::string achievementsWanted(uint64_t nowMs);
     bool hasTitleAchievements(const std::string& xboxTitleId) const;
@@ -1081,6 +1092,9 @@ private:
     void handleGameSettings(const NavInput& in, UiEvent& ev);
     void drawGameSettings(Canvas& c);
     std::set<std::string> wishlist_;
+    std::set<std::string> gfnOwned_;
+    std::map<std::string, std::string> gfnStoreUrls_;
+    Rect detailOwnRect_{};
     std::map<std::string, xcloud::TitleAchievements> achievements_;
     std::map<std::string, std::string> achievementErrors_;
     std::string achievementsAskedFor_;
@@ -1162,6 +1176,7 @@ private:
     bool returnFromLoftTvLocked();
     void closeLoftLocked();
     void finishLoftInputLocked();
+    void openSupportFromHomeLocked(std::function<void()>& outNudge);
     UiEvent handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lock, std::function<void()>& outNudge);
     mutable std::vector<std::pair<int, Rect>> hintRects_;
     mutable Rect homeSupportRect_{};

@@ -748,8 +748,23 @@ void AppUi::rebuildLocked(bool keepPosition, CursorSnapshot snap) {
         }
     }
     owned_ = visible(allOwned_);
+    std::set<std::string> ownedGfnPids;
+    for (const auto& t : owned_) {
+        if (t.provider == provider::ProviderKind::GeForceNow && !t.productId.empty()) {
+            ownedGfnPids.insert(t.productId);
+        }
+    }
+    purchasable_.clear();
+    for (auto t : visible(allPurchasable_)) {
+        if (t.provider == provider::ProviderKind::GeForceNow &&
+            !t.productId.empty() && gfnOwned_.count(t.productId) > 0) {
+            t.purchasable = false;
+            if (ownedGfnPids.insert(t.productId).second) owned_.push_back(std::move(t));
+        } else {
+            purchasable_.push_back(std::move(t));
+        }
+    }
     sortTiles(owned_);
-    purchasable_ = visible(allPurchasable_);
     sortTiles(purchasable_);
     std::stable_partition(purchasable_.begin(), purchasable_.end(), [&](const GameTile& t) {
         return wishlist_.count(t.productId) > 0;
@@ -781,6 +796,14 @@ void AppUi::rebuildLocked(bool keepPosition, CursorSnapshot snap) {
         r.gamePassBadges = row.gamePassBadges;
         r.isGrid = row.isGrid;
         r.tiles = visible(row.tiles);
+        if (!gfnOwned_.empty()) {
+            for (auto& t : r.tiles) {
+                if (t.provider == provider::ProviderKind::GeForceNow &&
+                    !t.productId.empty() && gfnOwned_.count(t.productId) > 0) {
+                    t.purchasable = false;
+                }
+            }
+        }
         if (!r.tiles.empty() || !accountStatusInitialized_) rows.push_back(std::move(r));
     }
     if (!hiddenRow.tiles.empty()) rows.push_back(std::move(hiddenRow));
@@ -875,11 +898,13 @@ void AppUi::drawProgressBar(Canvas& c, int x, int y, int w, uint64_t nowMs,
     animating_ = true;
 }
 
-void AppUi::setPrefs(const std::vector<std::string>& hidden, LibrarySort sort, const std::vector<std::string>& favorites, const std::vector<std::string>& wishlist) {
+void AppUi::setPrefs(const std::vector<std::string>& hidden, LibrarySort sort, const std::vector<std::string>& favorites,
+                     const std::vector<std::string>& wishlist, const std::vector<std::string>& gfnOwned) {
     std::lock_guard<std::mutex> lock(mutex_);
     hidden_ = std::set<std::string>(hidden.begin(), hidden.end());
     favorites_ = std::set<std::string>(favorites.begin(), favorites.end());
     wishlist_ = std::set<std::string>(wishlist.begin(), wishlist.end());
+    gfnOwned_ = std::set<std::string>(gfnOwned.begin(), gfnOwned.end());
     librarySort_ = sort;
     rebuild(true);
 }
@@ -914,7 +939,26 @@ void AppUi::prefsEvent(UiEvent& ev) const {
     ev.hidden.assign(hidden_.begin(), hidden_.end());
     ev.favorites.assign(favorites_.begin(), favorites_.end());
     ev.wishlist.assign(wishlist_.begin(), wishlist_.end());
+    ev.gfnOwned.assign(gfnOwned_.begin(), gfnOwned_.end());
     ev.librarySort = librarySort_;
+}
+
+void AppUi::toggleGfnOwned(const GameTile& tile, UiEvent& ev) {
+    // Caller holds mutex_.
+    if (tile.productId.empty() || tile.provider != provider::ProviderKind::GeForceNow) return;
+    const bool markOwned = !gfnOwned_.count(tile.productId);
+    if (markOwned) {
+        gfnOwned_.insert(tile.productId);
+        wishlist_.erase(tile.productId);
+    } else {
+        gfnOwned_.erase(tile.productId);
+    }
+    if (detail_.productId == tile.productId) {
+        detail_.purchasable = !markOwned && !isFreeGameLocked(detail_);
+    }
+    rebuild(true);
+    prefsEvent(ev);
+    dirty_ = true;
 }
 
 void AppUi::toggleHidden(const GameTile& tile, UiEvent& ev) {
@@ -946,6 +990,9 @@ void AppUi::toggleFavorite(const GameTile& tile, UiEvent& ev) {
 }
 
 bool AppUi::isAcquired(const GameTile& t) const {
+    if (t.provider == provider::ProviderKind::GeForceNow && !t.productId.empty() && gfnOwned_.count(t.productId) > 0) {
+        return true;
+    }
     const std::string tPid = xcloud::normalizeProductId(t.productId);
     if (!tPid.empty()) {
         for (const auto& o : allOwned_)
@@ -1127,6 +1174,68 @@ std::vector<std::string> AppUi::pricesWanted(size_t max, bool background) {
     if (background && out.empty() && allowBackgroundAll)
         for (const auto& t : allPurchasable_) want(t);
     return out;
+}
+
+std::vector<AppUi::GfnPriceRequest> AppUi::gfnPricesWanted(size_t max) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<GfnPriceRequest> out;
+    if (max == 0 || screen_ == Screen::Streaming || screen_ == Screen::Launching) return out;
+    if (screen_ != Screen::Home && screen_ != Screen::Details) return out;
+
+    auto want = [&](const GameTile& t) {
+        if (out.size() >= max) return;
+        if (t.provider != provider::ProviderKind::GeForceNow) return;
+        if (t.productId.empty() || t.name.empty()) return;
+        if (!t.purchasable || isFreeGameLocked(t) || gfnOwned_.count(t.productId) > 0) return;
+        if (prices_.count(t.productId) || pricesNone_.count(t.productId)) return;
+        if (pricesAsked_.insert(t.productId).second) {
+            out.push_back({t.productId, t.name, t.storePlatform});
+        }
+    };
+
+    if (screen_ == Screen::Details) want(detail_);
+    if (searching_) {
+        for (const auto& t : results_) want(t);
+    } else if (tab_ == Tab::Library && !purchasable_.empty()) {
+        const LibraryLayout& L = libraryLayout();
+        float top = gridScroll_.target - kGridPitchY, bottom = gridScroll_.target + kH + 2 * kGridPitchY;
+        for (size_t i = owned_.size(); i < L.rowOf.size(); ++i) {
+            int y = L.rowY[static_cast<size_t>(L.rowOf[i])];
+            if (y >= top && y <= bottom && i - owned_.size() < purchasable_.size())
+                want(purchasable_[i - owned_.size()]);
+        }
+    } else if (screen_ == Screen::Home && tab_ == Tab::GamePass) {
+        if (const GameTile* focus = focusedTile()) want(*focus);
+        if (focusRow_ >= 0 && focusRow_ < static_cast<int>(rows_.size())) {
+            const auto& tiles = rows_[static_cast<size_t>(focusRow_)].tiles;
+            const int curCol = focusCol_[static_cast<size_t>(focusRow_)];
+            for (int d = 0; d <= 5 && out.size() < max; ++d) {
+                if (curCol + d < static_cast<int>(tiles.size())) want(tiles[static_cast<size_t>(curCol + d)]);
+            }
+        }
+    }
+    return out;
+}
+
+void AppUi::setGfnStoreUrl(const std::string& productId, const std::string& storePlatform, const std::string& url) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!productId.empty() && !url.empty()) {
+        const std::string tok = gfnStoreTokenLower(storePlatform);
+        const std::string key = tok.empty() ? productId : (productId + "|" + tok);
+        gfnStoreUrls_[key] = url;
+        if (screen_ == Screen::Details && detail_.productId == productId) dirty_ = true;
+    }
+}
+
+std::string AppUi::gfnStoreUrl(const std::string& productId, const std::string& storePlatform) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string tok = gfnStoreTokenLower(storePlatform);
+    if (!tok.empty()) {
+        auto it = gfnStoreUrls_.find(productId + "|" + tok);
+        if (it != gfnStoreUrls_.end()) return it->second;
+    }
+    auto it = gfnStoreUrls_.find(productId);
+    return it != gfnStoreUrls_.end() ? it->second : std::string{};
 }
 
 std::string AppUi::detailWanted(uint64_t nowMs) {
@@ -3273,8 +3382,15 @@ const AppUi::LibraryLayout& AppUi::libraryLayout() const {
     int y = 0, row = 0, index = 0;
     for (int section = 0; section < 3; ++section) {
         const auto& list = section == 0 ? owned_ : section == 1 ? purchasable_ : hiddenTiles_;
-        if (list.empty()) continue;
-        if (row > 0) y += 30;
+        if (list.empty()) {
+            if (section == 0 && masterTab_ == MasterTab::GeForceNow &&
+                (!purchasable_.empty() || !hiddenTiles_.empty())) {
+                L.headerY[0] = y;
+                y += kSectionHeaderH + 12;
+            }
+            continue;
+        }
+        if (row > 0 || y > 0) y += 30;
         L.headerY[section] = y;
         y += kSectionHeaderH;
         for (size_t i = 0; i < list.size(); ++i, ++index) {

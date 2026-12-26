@@ -140,7 +140,11 @@ void AppUi::runSearch(bool keepPosition, const std::string* focusedPidOverride,
                 if (!hitStore) continue;
             }
             if (filterFree_ && !(t.freeToPlay || t.freeInStore)) continue;
-            if (filterGfnOwned_ && !(!t.purchasable && !t.freeToPlay)) continue;
+            if (filterGfnOwned_) {
+                const bool gfnIsOwned = (!t.purchasable && !t.freeToPlay) ||
+                                        (!t.productId.empty() && gfnOwned_.count(t.productId) > 0);
+                if (!gfnIsOwned) continue;
+            }
         } else if (tab_ == Tab::GamePass && filterPlan_ != 4) {
             if (t.provider == provider::ProviderKind::GeForceNow) {
                 // An explicit Xbox plan excludes GFN. The default search
@@ -173,8 +177,17 @@ void AppUi::runSearch(bool keepPosition, const std::string* focusedPidOverride,
             if (filterLanguage_ == 1 && !(t.languages & (xcloud::kLangInterface | xcloud::kLangSubtitles))) continue;
             if (filterLanguage_ == 2 && !(t.languages & xcloud::kLangAudio)) continue;
         }
-        if (!filterGenre_.empty() && std::find(t.categories.begin(), t.categories.end(), filterGenre_) == t.categories.end())
-            continue;
+        if (!filterGenre_.empty()) {
+            const std::string wantGenre = localizeGenre(filterGenre_);
+            bool matched = false;
+            for (const auto& cat : t.categories) {
+                if (cat == filterGenre_ || localizeGenre(cat) == wantGenre) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+        }
         if (filterPublisher_ && !matchesPublisher(t.publisher, filterPublisher_))
             continue;
         auto price = prices_.find(t.productId);
@@ -232,7 +245,14 @@ void AppUi::runSearch(bool keepPosition, const std::string* focusedPidOverride,
         return fold(a.tile->name) < fold(b.tile->name);
     });
     size_t max = words.empty() ? kMaxFilterResults : kMaxResults;
-    for (size_t i = 0; i < hits.size() && i < max; ++i) results_.push_back(*hits[i].tile);
+    for (size_t i = 0; i < hits.size() && i < max; ++i) {
+        GameTile tile = *hits[i].tile;
+        if (tile.provider == provider::ProviderKind::GeForceNow &&
+            !tile.productId.empty() && gfnOwned_.count(tile.productId) > 0) {
+            tile.purchasable = false;
+        }
+        results_.push_back(std::move(tile));
+    }
     if (keepPosition && !results_.empty()) {
         int newFocus = -1;
         if (!focusedProductId.empty() || !focusedTitleId.empty()) {
@@ -364,11 +384,16 @@ std::vector<AppUi::Filter> AppUi::filterRow(int row) const {
 }
 
 std::vector<std::string> AppUi::poolGenres() const {
-    // Caller holds mutex_.
+    // Caller holds mutex_. Deduplicate by localized display name so mixed Xbox/GFN
+    // catalogs never emit duplicate entries like "RPG" + "ROLE_PLAYING".
     std::map<std::string, int> count;
     for (const auto& t : tab_ == Tab::GamePass ? gamePassPool_ : libraryPool_) {
         if (accountStatusInitialized_ && filterProvider_ == 0 && !matchesMasterTabLocked(t)) continue;
-        for (const auto& c : t.categories) ++count[c];
+        std::set<std::string> seenTile;
+        for (const auto& c : t.categories) {
+            std::string loc = localizeGenre(c);
+            if (!loc.empty() && seenTile.insert(loc).second) ++count[loc];
+        }
     }
     std::vector<std::pair<int, std::string>> order;
     for (const auto& [g, n] : count) order.push_back({-n, g});

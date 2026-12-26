@@ -4216,39 +4216,44 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
                 const int doorW = std::max(1, doorX1 - doorX);
                 const int corrH = bWH + outerPad;
                 const int jambW = std::max(4, tilePx / 5);
-                const int sillOffset = std::max(3, static_cast<int>(std::round(0.28f * effTilePx)));
-                const int sillY = bY + sillOffset;
 
-                dst.fillRect({doorX - jambW - 2, bY, doorW + jambW * 2 + 4, corrH}, wallEdge, 2);
-                {
-                    ClipGuard corrClip(dst, {doorX, bY, doorW, corrH});
-                    drawFloorRegionScaled(dst, iX0f, static_cast<float>(bY), map.width() - 2, 2,
-                                          effTilePx, iW, corrH, activeStyle);
-                    const int fadeH = std::max(1, (bY + corrH) - sillY);
-                    for (int y = sillY; y < bY + corrH; ++y) {
-                        const float t = static_cast<float>(y - sillY) / static_cast<float>(std::max(1, fadeH - 1));
-                        const uint8_t shadeA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(38.0f + t * t * 204.0f)), 0, 242));
-                        dst.fillRect({doorX, y, doorW, 1}, ui::rgba(0x14, 0x18, 0x22, shadeA));
+                if (const ui::Image* doorSpr = getEmbeddedSprite("loft_door");
+                    doorSpr && doorSpr->w > 0 && doorSpr->h > 0 && !doorSpr->px.empty()) {
+                    // Clean architectural top-down cutaway entry doorway inside [doorX, doorX + doorW],
+                    // with its woven doormat (top 1/3 of sprite) resting on the interior floor above bY
+                    // and its wooden doorframe casings sitting cleanly inside the grey wallTrim jambs.
+                    dst.fillRect({doorX - jambW - 2, bY, doorW + jambW * 2 + 4, corrH}, wallEdge, 2);
+                    const int matH = std::max(1, corrH / 2);
+                    const int drawH = corrH + matH;
+                    const int drawY = bY - matH;
+                    blitScaledSubImage(dst, *doorSpr, {0, 0, doorSpr->w, doorSpr->h},
+                                       {doorX, drawY, doorW, drawH}, 255, false);
+                    dst.fillRect({doorX - jambW, bY, jambW, corrH}, wallTrim);
+                    dst.fillRect({doorX - 1, bY, 1, corrH}, wallLip);
+                    dst.fillRect({doorX + doorW, bY, jambW, corrH}, wallTrim);
+                    dst.fillRect({doorX + doorW, bY, 1, corrH}, wallLip);
+                } else {
+                    const int sillOffset = std::max(3, static_cast<int>(std::round(0.28f * effTilePx)));
+                    const int sillY = bY + sillOffset;
+                    dst.fillRect({doorX - jambW - 2, bY, doorW + jambW * 2 + 4, corrH}, wallEdge, 2);
+                    {
+                        ClipGuard corrClip(dst, {doorX, bY, doorW, corrH});
+                        drawFloorRegionScaled(dst, iX0f, static_cast<float>(bY), map.width() - 2, 2,
+                                              effTilePx, iW, corrH, activeStyle);
+                        const int fadeH = std::max(1, (bY + corrH) - sillY);
+                        for (int y = sillY; y < bY + corrH; ++y) {
+                            const float t = static_cast<float>(y - sillY) / static_cast<float>(std::max(1, fadeH - 1));
+                            const uint8_t shadeA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(38.0f + t * t * 204.0f)), 0, 242));
+                            dst.fillRect({doorX, y, doorW, 1}, ui::rgba(0x14, 0x18, 0x22, shadeA));
+                        }
                     }
-                }
-
-                dst.fillRect({doorX - jambW, bY, jambW, corrH}, wallTrim);
-                dst.fillRect({doorX - 1, bY, 1, corrH}, wallLip);
-                dst.fillRect({doorX + doorW, bY, jambW, corrH}, wallTrim);
-                dst.fillRect({doorX + doorW, bY, 1, corrH}, wallLip);
-                const int sillThick = std::max(2, tilePx / 10);
-                dst.fillRect({doorX, sillY, doorW, sillThick}, ui::rgba(0x3b, 0x1e, 0x0e));
-                dst.fillRect({doorX, sillY + sillThick, doorW, std::max(1, tilePx / 20)}, ui::rgba(0x7c, 0x48, 0x28, 195));
-
-                if (const ui::Image* doorSpr = getEmbeddedSprite("loft_door")) {
-                    if (doorSpr->w > 0 && doorSpr->h > 0 && !doorSpr->px.empty()) {
-                        const int drawW = doorW + jambW;
-                        const int drawH = std::max(1, std::min(corrH, (drawW * doorSpr->h) / doorSpr->w));
-                        const int drawX = doorX - jambW / 2;
-                        const int drawY = bY + std::max(0, (corrH - drawH) / 2);
-                        blitScaledSubImage(dst, *doorSpr, {0, 0, doorSpr->w, doorSpr->h},
-                                           {drawX, drawY, drawW, drawH}, 255, false);
-                    }
+                    dst.fillRect({doorX - jambW, bY, jambW, corrH}, wallTrim);
+                    dst.fillRect({doorX - 1, bY, 1, corrH}, wallLip);
+                    dst.fillRect({doorX + doorW, bY, jambW, corrH}, wallTrim);
+                    dst.fillRect({doorX + doorW, bY, 1, corrH}, wallLip);
+                    const int sillThick = std::max(2, tilePx / 10);
+                    dst.fillRect({doorX, sillY, doorW, sillThick}, ui::rgba(0x3b, 0x1e, 0x0e));
+                    dst.fillRect({doorX, sillY + sillThick, doorW, std::max(1, tilePx / 20)}, ui::rgba(0x7c, 0x48, 0x28, 195));
                 }
             }
         }

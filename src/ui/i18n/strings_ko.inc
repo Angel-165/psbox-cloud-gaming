@@ -775,4 +775,8 @@ constexpr Column kKorean = {
     "계정 연결", // GfnStoreLinkAccount
     "연결됨", // GfnStoreLinked
     "연결되지 않음", // GfnStoreNotLinked
+    "GeForce NOW에서 스토어를 동기화하거나 이미 보유한 게임을 표시하세요.", // GfnOwnedEmptyHint
+    "이미 보유함 • 실행", // GfnAlreadyOwnLaunch
+    "+ 내 게임", // GfnMarkOwned
+    "내 게임에 포함됨 ✓", // GfnUnmarkOwned
 };

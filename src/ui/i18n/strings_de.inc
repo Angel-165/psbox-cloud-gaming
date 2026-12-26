@@ -775,4 +775,8 @@ constexpr Column kGerman = {
     "Konto verknüpfen", // GfnStoreLinkAccount
     "Verknüpft", // GfnStoreLinked
     "Nicht verknüpft", // GfnStoreNotLinked
+    "Synchronisiere deine Stores in GeForce NOW oder markiere Spiele, die du bereits besitzt.", // GfnOwnedEmptyHint
+    "Bereits im Besitz • Starten", // GfnAlreadyOwnLaunch
+    "+ Meine Spiele", // GfnMarkOwned
+    "In meinen Spielen ✓", // GfnUnmarkOwned
 };

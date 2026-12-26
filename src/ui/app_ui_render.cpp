@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "ui/app_ui_internal.h"
+#include "gfn/gfn_client.h"
 #include "ui/cloud_time.h"
 #include "ui/image_cache.h"
 #include "ui/loft_multiplayer_compatibility.h"
@@ -122,6 +123,29 @@ bool drawPixelGearIcon(Canvas& c, float cx, float cy, int sizePx, Color tint) {
     return drawTintedUiIcon(c, cx, cy, sizePx, tint, "gear.png",
                             ::xc_icon_gear_png, ::xc_icon_gear_png_size, s_loaded, s_src, s_cache);
 }
+
+// Localize raw UPPER_SNAKE_CASE shelf titles (e.g. ROLE_PLAYING, FIRST_PERSON_SHOOTER, FREE_TO_PLAY)
+// even when coming from an older cache or after a live language change.
+std::string displayRowTitle(const std::string& raw) {
+    if (raw.empty()) return raw;
+    bool allUpperToken = true;
+    bool hasAlpha = false;
+    for (unsigned char ch : raw) {
+        if (ch >= 'A' && ch <= 'Z') {
+            hasAlpha = true;
+        } else if (ch == '_' || (ch >= '0' && ch <= '9')) {
+            // valid enum char
+        } else {
+            allUpperToken = false;
+            break;
+        }
+    }
+    if (allUpperToken && hasAlpha) {
+        std::string loc = localizeGenre(raw);
+        if (!loc.empty()) return loc;
+    }
+    return raw;
+}
 }  // namespace
 
 void AppUi::drawPads(Canvas& c) {
@@ -222,60 +246,19 @@ void AppUi::drawGfnLogo(Canvas& c, float cx, float cy, float r) {
 
 int AppUi::drawStoreBadge(Canvas& c, int rightOrLeftX, int y, int h, const std::string& storePlatform, bool alignLeft, int alpha) {
     const std::string tok = gfnStoreTokenLower(storePlatform);
-    const char* name = gfnStoreDisplayName(tok);
-    Color bg = rgba(30, 38, 48, (235 * alpha) / 255);
-    Color border = rgba(148, 163, 184, (170 * alpha) / 255);
-    Color fg = rgba(241, 245, 249, alpha);
-    const char* monogram = "PC";
-    if (tok == "steam") {
-        bg = rgba(23, 38, 62, (238 * alpha) / 255);
-        border = rgba(102, 192, 244, (205 * alpha) / 255);
-        fg = rgba(206, 238, 255, alpha);
-        monogram = "S";
-    } else if (tok == "epic") {
-        bg = rgba(28, 28, 32, (238 * alpha) / 255);
-        border = rgba(226, 232, 240, (195 * alpha) / 255);
-        fg = rgba(248, 250, 252, alpha);
-        monogram = "E";
-    } else if (tok == "ubisoft") {
-        bg = rgba(18, 40, 74, (238 * alpha) / 255);
-        border = rgba(96, 165, 250, (205 * alpha) / 255);
-        fg = rgba(219, 234, 254, alpha);
-        monogram = "U";
-    } else if (tok == "xbox") {
-        bg = rgba(12, 42, 20, (238 * alpha) / 255);
-        border = rgba(74, 222, 128, (205 * alpha) / 255);
-        fg = rgba(220, 252, 231, alpha);
-        monogram = "X";
-    } else if (tok == "ea") {
-        bg = rgba(68, 20, 24, (238 * alpha) / 255);
-        border = rgba(248, 113, 113, (205 * alpha) / 255);
-        fg = rgba(254, 226, 226, alpha);
-        monogram = "EA";
-    } else if (tok == "gog") {
-        bg = rgba(58, 24, 72, (238 * alpha) / 255);
-        border = rgba(192, 132, 252, (205 * alpha) / 255);
-        fg = rgba(243, 232, 255, alpha);
-        monogram = "G";
-    } else if (tok == "battlenet") {
-        bg = rgba(14, 48, 78, (238 * alpha) / 255);
-        border = rgba(56, 189, 248, (205 * alpha) / 255);
-        fg = rgba(224, 242, 254, alpha);
-        monogram = "B";
-    } else if (tok == "f2p" || tok == "nvidia" || tok == "gfn") {
-        bg = rgba(22, 38, 12, (238 * alpha) / 255);
-        border = rgba(118, 185, 0, (210 * alpha) / 255);
-        fg = rgba(217, 249, 157, alpha);
-        monogram = "N";
+    const int iconSz = std::max(20, h);
+    const int bx = alignLeft ? rightOrLeftX : (rightOrLeftX - iconSz);
+
+    // NVIDIA / F2P / GFN: crisp geometric emblem directly without any blocky box or text.
+    if (tok == "f2p" || tok == "nvidia" || tok == "gfn") {
+        drawGfnLogo(c, bx + iconSz * 0.5f, y + iconSz * 0.5f, iconSz * 0.46f);
+        return iconSz;
     }
 
-    // Optional PixelLab PNG icon (assets/icons/store_<slug>.png, populated in Onda 5).
+    // Crisp vector-rendered PNG store icon (assets/icons/store_<slug>.png), icon-only, no box, no text.
     static std::mutex s_storeIconMu;
     static std::map<std::string, Image> s_storeIcons;
     static std::map<std::pair<std::string, int>, Image> s_storeIconsScaled;
-    const int fontPx = std::max(10, std::min(14, h - 12));
-    const int labelW = fonts_.bold.measure(name, fontPx);
-    const int iconSz = std::max(14, h - 8);
     const Image* customIconScaled = nullptr;
     {
         std::lock_guard<std::mutex> lock(s_storeIconMu);
@@ -317,25 +300,30 @@ int AppUi::drawStoreBadge(Canvas& c, int rightOrLeftX, int y, int h, const std::
         }
     }
 
-    const int pw = 8 + iconSz + 6 + labelW + 10;
-    const int bx = alignLeft ? rightOrLeftX : (rightOrLeftX - pw);
-    Rect badge{bx, y, pw, h};
-    c.fillRect(badge, bg, 5);
-    c.strokeRect(badge, border, 1, 5);
-
-    const int ix = bx + 6;
-    const int iy = y + (h - iconSz) / 2;
     if (customIconScaled) {
-        c.drawImage(*customIconScaled, ix + (iconSz - customIconScaled->w) / 2, iy + (iconSz - customIconScaled->h) / 2);
-    } else {
-        Rect chip{ix, iy, iconSz, iconSz};
-        c.fillRect(chip, withAlpha(border, static_cast<uint8_t>((65 * alpha) / 255)), 4);
-        const int mp = std::max(9, iconSz - 6);
-        const int mw = fonts_.bold.measure(monogram, mp);
-        fonts_.bold.draw(c, monogram, chip.x + (chip.w - mw) / 2, fonts_.bold.centeredY(chip.y, chip.h, mp), mp, fg);
+        c.drawImage(*customIconScaled,
+                    bx + (iconSz - customIconScaled->w) / 2,
+                    y + (iconSz - customIconScaled->h) / 2,
+                    static_cast<uint8_t>(std::clamp(alpha, 0, 255)));
+        return iconSz;
     }
-    fonts_.bold.draw(c, name, ix + iconSz + 6, fonts_.bold.centeredY(y, h, fontPx), fontPx, fg);
-    return pw;
+
+    // Minimal circular monogram fallback if a store has no dedicated icon.
+    const char* monogram = "PC";
+    if (tok == "steam") monogram = "S";
+    else if (tok == "epic") monogram = "E";
+    else if (tok == "ubisoft") monogram = "U";
+    else if (tok == "xbox") monogram = "X";
+    else if (tok == "ea") monogram = "EA";
+    else if (tok == "gog") monogram = "G";
+    else if (tok == "battlenet") monogram = "B";
+    const float r = iconSz * 0.45f;
+    c.fillCircle(bx + iconSz * 0.5f, y + iconSz * 0.5f, r, rgba(28, 36, 48, (230 * alpha) / 255));
+    c.strokeCircle(bx + iconSz * 0.5f, y + iconSz * 0.5f, r, 1.5f, rgba(226, 232, 240, (180 * alpha) / 255));
+    const int mp = std::max(10, iconSz / 2 - 2);
+    const int mw = fonts_.bold.measure(monogram, mp);
+    fonts_.bold.draw(c, monogram, bx + (iconSz - mw) / 2, fonts_.bold.centeredY(y, iconSz, mp), mp, rgba(248, 250, 252, alpha));
+    return iconSz;
 }
 
 int AppUi::drawProviderPill(Canvas& c, int x, int y, const GameTile& t, int height, int alpha) {
@@ -611,17 +599,28 @@ void AppUi::drawHints(Canvas& c, const std::vector<std::pair<int, const char*>>&
     // Right-aligned PlayStation button glyphs with labels.
     int kPx = 22, kGap = 36;
     constexpr int kR = 14;
-    if (fonts_.scale() > 1.0f && hints.size() >= 4) {
-        kGap = hints.size() >= 6 ? 18 : 24;
-        auto totalHintsW = [&](int px) {
+    if (hints.size() >= 4) {
+        auto totalHintsW = [&](int px, int gap) {
             int total = 0;
             for (const auto& h : hints) {
-                total += fonts_.semibold.measure(h.second, px) + 46 + kGap;
+                int glyphW = 46;
+                if (g_keyboardHints) {
+                    glyphW = fonts_.bold.measure(keyLabel(h.first), 15) + 28;
+                } else if (h.first == kIconL2R2 || h.first == kIconL1R1) {
+                    glyphW = 92;
+                } else if (h.first == kIconTouchpad) {
+                    glyphW = 54;
+                }
+                total += fonts_.semibold.measure(h.second, px) + glyphW + gap;
             }
             return total;
         };
-        const int maxBudget = compact43_ ? (1368 - 220) : (kW - 2 * kMargin - 260);
-        while (kPx > 16 && totalHintsW(kPx) > maxBudget) --kPx;
+        // Reserve space for the 4 controller slot icons on the bottom-left (kMargin .. ~330).
+        const int maxBudget = compact43_ ? (1368 - 220) : (kW - kMargin - 350);
+        if (totalHintsW(kPx, kGap) > maxBudget) {
+            kGap = hints.size() >= 7 ? 14 : (hints.size() >= 6 ? 18 : 24);
+            while (kPx > 14 && totalHintsW(kPx, kGap) > maxBudget) --kPx;
+        }
     }
     int x = compact43_ ? 1644 : (kW - kMargin);
     const int y = kH - 64;
@@ -992,35 +991,11 @@ void AppUi::drawTabs(Canvas& c) {
         sx += sWidths[i] + sGap;
     }
     shoulder(g_keyboardHints ? "E" : buttonName(g_glyphStyle, PadButton::R1), sx - sGap + 28, sY, sH);
-
-    // Subtle "Support" pill centered cleanly below the tab bar (never crowding master tabs).
-    drawHomeSupportCta(c);
+    homeSupportRect_ = {};
 }
 
-void AppUi::drawHomeSupportCta(Canvas& c) {
+void AppUi::drawHomeSupportCta(Canvas&) {
     homeSupportRect_ = {};
-    if (screen_ != Screen::Home || compact43_) return;
-    const std::string lbl = std::string("★ ") + tr(Str::SupportProject);
-    const int supPx = 15;
-    const bool hasShortcut = input::hasGamepad() || g_keyboardHints;
-    const char* sc = g_keyboardHints ? "Tab"
-                   : (g_glyphStyle.load() == GlyphStyle::Xbox ? "View" : "Touchpad");
-    const int scW = hasShortcut ? (fonts_.bold.measure(sc, 11) + 12) : 0;
-    const int txtW = std::min(220, fonts_.semibold.measure(lbl, supPx));
-    const int sw = 14 + txtW + (hasShortcut ? (8 + scW) : 0) + 14;
-    const int supY = 114;
-    const int supH = 30;
-    homeSupportRect_ = {(kW - sw) / 2, supY, sw, supH};
-    c.fillRect(homeSupportRect_, rgba(56, 42, 12, 195), supH / 2);
-    c.strokeRect(homeSupportRect_, rgba(250, 204, 21, 175), 1, supH / 2);
-    fonts_.semibold.drawTruncated(c, lbl, homeSupportRect_.x + 14,
-                                  fonts_.semibold.centeredY(homeSupportRect_.y, homeSupportRect_.h, supPx),
-                                  supPx, txtW, rgba(254, 240, 199));
-    if (hasShortcut) {
-        Rect badge{homeSupportRect_.x + 14 + txtW + 8, supY + 5, scW, supH - 10};
-        c.fillRect(badge, rgba(255, 255, 255, 36), 6);
-        fonts_.bold.draw(c, sc, badge.x + 6, fonts_.bold.centeredY(badge.y, badge.h, 11), 11, rgba(254, 249, 195));
-    }
 }
 
 void AppUi::drawCard(Canvas& c, const GameTile& t, int x, int y, bool focused, bool gamePassBadge) {
@@ -1052,6 +1027,22 @@ void AppUi::drawCard(Canvas& c, const GameTile& t, int x, int y, bool focused, b
         fonts_.bold.draw(c, ptLabel, ptBadge.x + (ptBadge.w - fonts_.bold.measure(ptLabel, 11)) / 2,
                          fonts_.bold.centeredY(ptBadge.y, ptBadge.h, 11), 11, kWhite);
     }
+    const char* planBadge = planBadgeLabel(t.plan);
+    uint8_t myPlan = xcloud::planTier(subscription_);
+    bool otherPlan = planBadge && (!t.playable || (myPlan > 0 && !xcloud::planIncludes(myPlan, t.plan, isFreeGameLocked(t))));
+    bool showPlan = otherPlan || (planBadge && searching_ && tab_ == Tab::GamePass && filterPlan_ > 0 && t.friends.empty());
+    bool isF2P = isFreeGameLocked(t);
+    bool effectivePlayable = isEffectivePlayableLocked(t);
+    const bool isGfnBuyable = (t.provider == provider::ProviderKind::GeForceNow) && t.purchasable && !isF2P &&
+                              !gfnOwned_.count(t.productId);
+    const bool showBuyOverlay = (!effectivePlayable && !t.playable && (isF2P || t.purchasable)) || isGfnBuyable;
+    // Apply cover dimming BEFORE badges/icons so store logos, KBM/gamepad icons, and price tags remain crisp!
+    if (showBuyOverlay) {
+        c.fillRect({x, y, kCard, kCard}, rgba(0, 0, 0, 70), 10);
+    } else if (!effectivePlayable) {
+        c.fillRect({x, y, kCard, kCard}, rgba(0, 0, 0, 150), 10);
+    }
+
     // Top-right: Wishlist blue star when marked (or lock if unplayable and not wishlisted)
     bool isWishlisted = !t.productId.empty() && wishlist_.count(t.productId) > 0;
     if (isWishlisted) {
@@ -1062,14 +1053,14 @@ void AppUi::drawCard(Canvas& c, const GameTile& t, int x, int y, bool focused, b
         }
     }
 
-    // Bottom-right: provider badge (GFN / Xbox platform) and input badge.
+    // Bottom-right: clean icon-only store badge (GFN) or Xbox platform badge + input icon.
     // Calculate rightBadgeLeft so bottom-left badges never overlap them.
-    int rightEdge = x + kCard - 10;
+    int rightEdge = x + kCard - 8;
     int rightBadgeLeft = rightEdge;
     if (t.provider == provider::ProviderKind::GeForceNow) {
         const std::string storeTok = t.storePlatform.empty() ? "NVIDIA" : t.storePlatform;
-        const int bw = drawStoreBadge(c, rightBadgeLeft, y + kCard - 34, 24, storeTok, false, 255);
-        rightBadgeLeft -= bw + 4;
+        const int bw = drawStoreBadge(c, rightBadgeLeft, y + kCard - 42, 34, storeTok, false, 255);
+        rightBadgeLeft -= bw + 6;
     } else if (const char* p = platformLabel(t.platform)) {
         const bool dual = accountStatus_.gfnConnected;
         int pTextW = fonts_.bold.measure(p, 11);
@@ -1085,62 +1076,44 @@ void AppUi::drawCard(Canvas& c, const GameTile& t, int x, int y, bool focused, b
             fonts_.bold.draw(c, p, badge.x + (badge.w - pTextW) / 2,
                              fonts_.bold.centeredY(badge.y, badge.h, 11), 11, kWhite);
         }
-        rightBadgeLeft = badge.x - 4;
+        rightBadgeLeft = badge.x - 6;
     } else if (accountStatus_.gfnConnected) {
-        const char* p = "XBOX";
-        int pTextW = fonts_.bold.measure(p, 11);
-        int pBadgeW = pTextW + 16;
-        Rect badge{rightBadgeLeft - pBadgeW, y + kCard - 34, pBadgeW, 24};
-        c.fillRect(badge, rgba(12, 38, 18, 235), 5);
-        c.strokeRect(badge, rgba(22, 163, 74, 190), 1, 5);
-        fonts_.bold.draw(c, p, badge.x + (badge.w - pTextW) / 2,
-                         fonts_.bold.centeredY(badge.y, badge.h, 11), 11, rgba(187, 247, 208));
-        rightBadgeLeft = badge.x - 4;
+        const int bw = drawStoreBadge(c, rightBadgeLeft, y + kCard - 42, 34, "xbox", false, 255);
+        rightBadgeLeft -= bw + 6;
     }
     if (t.mouseKeyboard) {
         ensureKbmIconLoaded();
         if (kbmIconBadge_.w > 0 && kbmIconBadge_.h > 0) {
-            const int kInputW = kbmIconBadge_.w + 8;
-            Rect k{rightBadgeLeft - kInputW, y + kCard - 34, kInputW, 24};
-            c.fillRect(k, rgba(0, 0, 0, 220), 4);
-            c.drawImage(kbmIconBadge_, k.x + (k.w - kbmIconBadge_.w) / 2, k.y + (k.h - kbmIconBadge_.h) / 2);
-            rightBadgeLeft = k.x - 6;
+            const int kx = rightBadgeLeft - kbmIconBadge_.w;
+            const int ky = y + kCard - 8 - kbmIconBadge_.h - 5;
+            c.drawImage(kbmIconBadge_, kx, ky);
+            rightBadgeLeft = kx - 6;
+        } else if (fonts_.hasIcons) {
+            int gw = fonts_.icons.measure(kIconKeyboardMouse, 22);
+            int gx = rightBadgeLeft - gw;
+            int gy = y + kCard - 36;
+            fonts_.icons.draw(c, kIconKeyboardMouse, gx + 1, gy + 1, 22, rgba(0, 0, 0, 200));
+            fonts_.icons.draw(c, kIconKeyboardMouse, gx, gy, 22, kWhite);
+            rightBadgeLeft = gx - 6;
         } else {
-            constexpr int kInputW = 28;
-            Rect k{rightBadgeLeft - kInputW, y + kCard - 34, kInputW, 24};
-            c.fillRect(k, rgba(0, 0, 0, 220), 4);
-            if (fonts_.hasIcons) {
-                int gw = fonts_.icons.measure(kIconKeyboardMouse, 18);
-                int gx = k.x + (k.w - gw) / 2;
-                fonts_.icons.draw(c, kIconKeyboardMouse, gx, k.y + 3, 18, kWhite);
-            } else {
-                int kw = 16, kh = kw * 10 / 24;
-                int kx = k.x + (k.w - kw) / 2;
-                int ky = k.y + (k.h - kh) / 2;
-                drawKeyboardGlyph(c, kx, ky, kw, kWhite);
-            }
-            rightBadgeLeft = k.x - 6;
+            int kw = 22, kh = kw * 10 / 24;
+            int kx = rightBadgeLeft - kw;
+            int ky = y + kCard - 16 - kh;
+            drawKeyboardGlyph(c, kx, ky, kw, kWhite);
+            rightBadgeLeft = kx - 6;
         }
     } else if (fonts_.hasIcons) {
-        constexpr int kInputW = 28;
-        Rect k{rightBadgeLeft - kInputW, y + kCard - 34, kInputW, 24};
-        c.fillRect(k, rgba(0, 0, 0, 220), 4);
-        int gw = fonts_.icons.measure(kIconGamepad, 18);
-        int gx = k.x + (k.w - gw) / 2;
-        fonts_.icons.draw(c, kIconGamepad, gx, k.y + 3, 18, kWhite);
-        rightBadgeLeft = k.x - 6;
+        int gw = fonts_.icons.measure(kIconGamepad, 22);
+        int gx = rightBadgeLeft - gw;
+        int gy = y + kCard - 36;
+        fonts_.icons.draw(c, kIconGamepad, gx + 1, gy + 1, 22, rgba(0, 0, 0, 200));
+        fonts_.icons.draw(c, kIconGamepad, gx, gy, 22, kWhite);
+        rightBadgeLeft = gx - 6;
     }
 
     // Bottom-left: price badge, plan badge, or friends playing; bounded by rightBadgeLeft.
     int maxLeftW = std::max(40, rightBadgeLeft - (x + 10) - 4);
-    const char* planBadge = planBadgeLabel(t.plan);
-    uint8_t myPlan = xcloud::planTier(subscription_);
-    bool otherPlan = planBadge && (!t.playable || (myPlan > 0 && !xcloud::planIncludes(myPlan, t.plan, isFreeGameLocked(t))));
-    bool showPlan = otherPlan || (planBadge && searching_ && tab_ == Tab::GamePass && filterPlan_ > 0 && t.friends.empty());
-    bool isF2P = isFreeGameLocked(t);
-    bool effectivePlayable = isEffectivePlayableLocked(t);
-    if (!effectivePlayable && !t.playable && (isF2P || t.purchasable)) {
-        c.fillRect({x, y, kCard, kCard}, rgba(0, 0, 0, 70), 10);
+    if (showBuyOverlay) {
         auto price = prices_.find(t.productId);
         bool free = isFreeGameLocked(t);
         std::string label = free                               ? tr(Str::Free)
@@ -1156,7 +1129,6 @@ void AppUi::drawCard(Canvas& c, const GameTile& t, int x, int y, bool focused, b
         drawBag(c, badge.x + 10, badge.y + badge.h / 2, kWhite, 0.52f);
         fonts_.bold.draw(c, label, badge.x + 18, fonts_.bold.centeredY(badge.y, badge.h, 11), 11, kWhite);
     } else if (!effectivePlayable) {
-        c.fillRect({x, y, kCard, kCard}, rgba(0, 0, 0, 150), 10);
         drawLock(c, isWishlisted ? x + kCard - 54 : x + kCard - 34, isWishlisted ? y + 24 : y + 30);
         if (planBadge) {
             std::string pb = planBadge;
@@ -1308,7 +1280,11 @@ void AppUi::drawLibrary(Canvas& c, uint64_t nowMs) {
         fonts_.semibold.draw(c, gamesCount(count), x + w + 20, hy + 20, 22, kDim);
         if (line) fonts_.regular.draw(c, line, x, hy + 52, 22, kGray);
     };
-    if (!owned_.empty()) heading(0, tr(Str::YourGames), owned_.size(), nullptr, false);
+    if (!owned_.empty()) {
+        heading(0, tr(Str::YourGames), owned_.size(), nullptr, false);
+    } else if (masterTab_ == MasterTab::GeForceNow && (!purchasable_.empty() || !hiddenTiles_.empty())) {
+        heading(0, tr(Str::YourGames), 0, tr(Str::GfnOwnedEmptyHint), false);
+    }
     if (!purchasable_.empty()) heading(1, tr(Str::AvailableToBuy), purchasable_.size(), tr(Str::BuyToPlay), true);
     if (!hiddenTiles_.empty()) heading(2, tr(Str::HiddenSection), hiddenTiles_.size(), tr(Str::HiddenHint), false);
     int minRowY = clipTop - kLibraryTop + offset - kCard - 40;
@@ -1369,6 +1345,7 @@ void AppUi::drawLibrary(Canvas& c, uint64_t nowMs) {
                       {kIconL3, tr(Str::RefreshLibrary)},
                       {kIconR3, tr(Str::SortHint)},
                       {kIconL2R2, tr(Str::Sections)},
+                      {kIconTouchpad, tr(Str::SupportProject)},
                       {kIconOptions, tr(Str::Settings)}});
     }
     drawPads(c);
@@ -1789,8 +1766,9 @@ void AppUi::drawHome(Canvas& c, uint64_t nowMs) {
         const int curCol = std::clamp(focusCol_[rIdx], 0, std::max(0, static_cast<int>(row.tiles.size()) - 1));
 
         // Category header + (current / total) indicator
-        fonts_.bold.draw(c, row.title, kLeft, 456, 34, kWhite);
-        const int titleW = fonts_.bold.measure(row.title, 34);
+        const std::string rowTitle = displayRowTitle(row.title);
+        fonts_.bold.draw(c, rowTitle, kLeft, 456, 34, kWhite);
+        const int titleW = fonts_.bold.measure(rowTitle, 34);
         const std::string counter = std::to_string(rIdx + 1) + "/" + std::to_string(rows_.size());
         fonts_.semibold.draw(c, counter, kLeft + titleW + 20, 466, 24, kDim);
 
@@ -1819,19 +1797,26 @@ void AppUi::drawHome(Canvas& c, uint64_t nowMs) {
                 for (size_t li = 0; li < wrapped.size(); ++li)
                     fonts_.semibold.draw(c, wrapped[li], x + 12, kCardY + 24 + static_cast<int>(li) * 30, 22, kGray);
             }
+            const bool isGfnBuy43 = (t.provider == provider::ProviderKind::GeForceNow) && t.purchasable &&
+                                    !isFreeGameLocked(t) && !gfnOwned_.count(t.productId);
+            if (isGfnBuy43) c.fillRect({x, kCardY, kCard43, kCard43}, rgba(0, 0, 0, 65), 16);
             if (hidden_.count(t.productId)) c.fillRect({x, kCardY, kCard43, kCard43}, rgba(0, 0, 0, 120), 16);
             if (t.provider == provider::ProviderKind::GeForceNow) {
-                drawStoreBadge(c, x + kCard43 - 10, kCardY + kCard43 - 36, 26,
+                drawStoreBadge(c, x + kCard43 - 10, kCardY + kCard43 - 50, 40,
                                t.storePlatform.empty() ? "NVIDIA" : t.storePlatform, false, 255);
             } else if (accountStatus_.gfnConnected) {
-                const char* p = "XBOX";
-                int ptw = fonts_.bold.measure(p, 13);
-                int pbw = ptw + 18;
-                Rect badge{x + kCard43 - 10 - pbw, kCardY + kCard43 - 36, pbw, 26};
-                c.fillRect(badge, rgba(12, 38, 18, 235), 6);
-                c.strokeRect(badge, rgba(22, 163, 74, 190), 1, 6);
-                fonts_.bold.draw(c, p, badge.x + (badge.w - ptw) / 2, fonts_.bold.centeredY(badge.y, badge.h, 13), 13,
-                                 rgba(187, 247, 208));
+                drawStoreBadge(c, x + kCard43 - 10, kCardY + kCard43 - 50, 40, "xbox", false, 255);
+            }
+            if (isGfnBuy43) {
+                auto price = prices_.find(t.productId);
+                std::string label = price != prices_.end() ? price->second.now : std::string(tr(Str::BuyBadge));
+                int tw = fonts_.bold.measure(label, 14);
+                int bw = std::min(kCard43 - 76, 26 + tw + 12);
+                if (bw < 26 + tw + 12) label = fonts_.bold.fit(label, 14, bw - 30);
+                Rect pBadge{x + 12, kCardY + kCard43 - 42, bw, 30};
+                c.fillRect(pBadge, rgba(16, 124, 16, 235), 6);
+                drawBag(c, pBadge.x + 13, pBadge.y + pBadge.h / 2, kWhite, 0.62f);
+                fonts_.bold.draw(c, label, pBadge.x + 24, fonts_.bold.centeredY(pBadge.y, pBadge.h, 14), 14, kWhite);
             }
             if (isFocused) c.strokeRect({x - 8, kCardY - 8, kCard43 + 16, kCard43 + 16}, kWhite, 6, 20);
             auto lbl = fonts_.semibold.wrap(t.name, 22, kCard43, 1);
@@ -1906,8 +1891,9 @@ void AppUi::drawHome(Canvas& c, uint64_t nowMs) {
             int cardY = hy + 48;
 
             if (hy > 80 && hy < kH) {
-                fonts_.bold.draw(c, row.title, gridLeft, hy + 8, 34, kWhite);
-                int w = fonts_.bold.measure(row.title, 34);
+                const std::string rowTitle = displayRowTitle(row.title);
+                fonts_.bold.draw(c, rowTitle, gridLeft, hy + 8, 34, kWhite);
+                int w = fonts_.bold.measure(rowTitle, 34);
                 fonts_.semibold.draw(c, gamesCount(row.tiles.size()), gridLeft + w + 20, hy + 20, 22, kDim);
             }
 
@@ -1932,7 +1918,7 @@ void AppUi::drawHome(Canvas& c, uint64_t nowMs) {
         } else {
             if (rel < -0.7f && afterGridOffset == 0) continue;
             if (y > kH && afterGridOffset == 0) break;
-            fonts_.semibold.draw(c, row.title, kMargin, y, 30, kWhite);
+            fonts_.semibold.draw(c, displayRowTitle(row.title), kMargin, y, 30, kWhite);
             int cardY = y + 48;
             int scroll = static_cast<int>(std::lround(rowScroll_[r].value));
             int firstCol = std::max(0, scroll / kCardPitch - 1);
@@ -1967,6 +1953,7 @@ void AppUi::drawHome(Canvas& c, uint64_t nowMs) {
                   {kIconTriangle, tr(Str::TabSearch)},
                   {kIconL3, tr(Str::RefreshLibrary)},
                   {kIconL2R2, tr(Str::Sections)},
+                  {kIconTouchpad, tr(Str::SupportProject)},
                   {kIconOptions, tr(Str::Settings)}});
     drawPads(c);
     drawToast(c, nowMs);
@@ -1978,6 +1965,7 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
     achRect_ = {};
     claimRect_ = {};
     detailStoreRect_ = {};
+    detailOwnRect_ = {};
     detailFavRect_ = {};
     detailSettingsRect_ = {};
     c.clear(kBg);
@@ -1989,11 +1977,13 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
     const int descMaxW = compact43_ ? 880 : 880;
     // Without its hero art (games to buy, search results, or not downloaded
     // yet): the cover on the right, never another game's backdrop.
+    const bool isGfnBuyableCover = (g->provider == provider::ProviderKind::GeForceNow) && g->purchasable &&
+                                   !isFreeGameLocked(*g) && !gfnOwned_.count(g->productId);
     const Rect cover{rightEdge - kCover, 170, kCover, kCover};
     if (!drawHero(c, nowMs, g->heroUrl, true)) {
         // No hero art (yet): the cover, until the art arrives and fades in.
         drawBackground(c);
-        if (g->playable || !g->purchasable || isFreeGameLocked(*g)) {  // paid games show their QR code there instead
+        if (!isGfnBuyableCover && (g->playable || !g->purchasable || isFreeGameLocked(*g))) {  // paid games show their QR code there instead
             if (auto img = images_.get(g->tileUrl, kCover, kCover)) c.drawImage(*img, cover.x, cover.y, 255, 16);
             else c.fillRect(cover, kPlaceholder, 16);
         }
@@ -2117,8 +2107,10 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
     bool isFreePlayer = isFreeAccountLocked();
     bool isF2P = isFreeGameLocked(*g);
     bool effectivePlayable = isEffectivePlayableLocked(*g);
+    const bool isGfnBuyable = (g->provider == provider::ProviderKind::GeForceNow) && g->purchasable && !isF2P &&
+                              !gfnOwned_.count(g->productId);
     // Shorter for a free or purchasable game, whose page also has the hint and Play/price below.
-    int descLines = !effectivePlayable && !g->playable && (isF2P || g->purchasable) ? 4 : 6;
+    int descLines = ((!effectivePlayable && !g->playable && (isF2P || g->purchasable)) || isGfnBuyable) ? 3 : 6;
     if (settings_.uiScale > 0) descLines = std::max(2, descLines - 1);
     if (loftLabel) descLines = std::max(2, descLines - 1);
     const int descStep = fonts_.scaleMetric(34);
@@ -2260,36 +2252,109 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
         return;
     }
     const bool isGfnDetail = (g->provider == provider::ProviderKind::GeForceNow);
+    const bool gfnManuallyOwned = isGfnDetail && !g->productId.empty() && gfnOwned_.count(g->productId) > 0;
+    const bool showGfnOwnToggle = isGfnDetail && (isGfnBuyable || gfnManuallyOwned);
     const bool hasAchievements = !isGfnDetail && !g->xboxTitleId.empty();
     const bool hasMultiStore = isGfnDetail && g->storeVariants.size() > 1;
     const bool playFocused = (detailButtonFocus_ == 0);
     const bool achFocused = (detailButtonFocus_ == 1 && hasAchievements);
     const bool storeFocused = (detailButtonFocus_ == 1 && hasMultiStore);
+    const int ownFocusIdx = (hasAchievements || hasMultiStore) ? 2 : 1;
+    const bool ownFocused = showGfnOwnToggle && (detailButtonFocus_ == ownFocusIdx);
+    const int favFocusIdx = ownFocusIdx + (showGfnOwnToggle ? 1 : 0);
+    const int setFocusIdx = favFocusIdx + 1;
     const Color playAccent = isGfnDetail ? rgba(118, 185, 0) : kGreen;
     const Color playDim = isGfnDetail ? rgba(82, 130, 0, 175) : rgba(16, 124, 65, 140);
 
+    // For unowned purchasable GFN titles: show regional price, "Buy to play" + store name,
+    // and store QR code so the user is never misled into thinking an unowned game is already owned.
+    if (isGfnBuyable) {
+        int ty = y + 18;
+        if (auto price = prices_.find(g->productId); price != prices_.end() && !price->second.now.empty()) {
+            int px = margin;
+            fonts_.bold.draw(c, price->second.now, px, ty, 48, kWhite);
+            px += fonts_.bold.measure(price->second.now, 48) + 22;
+            if (!price->second.was.empty()) {
+                int w = fonts_.semibold.measure(price->second.was, 28);
+                fonts_.semibold.draw(c, price->second.was, px, ty + 14, 28, kDim);
+                c.line(static_cast<float>(px), static_cast<float>(ty + 30), static_cast<float>(px + w),
+                       static_cast<float>(ty + 30), 2, kDim);
+            }
+            ty += 66;
+        }
+        drawBag(c, margin + 12, ty + 15, rgba(118, 185, 0));
+        std::string buyLine = std::string(tr(Str::BuyToPlay));
+        if (!g->storePlatform.empty()) {
+            buyLine += "  \xE2\x80\xA2  ";
+            buyLine += gfnStoreDisplayName(g->storePlatform);
+        }
+        fonts_.semibold.draw(c, buyLine, margin + 36, ty, 26, kWhite);
+        y = ty + 42;
+
+        std::string storeUrl;
+        const std::string storeTok = gfnStoreTokenLower(g->storePlatform);
+        if (!storeTok.empty()) {
+            if (auto it = gfnStoreUrls_.find(g->productId + "|" + storeTok);
+                it != gfnStoreUrls_.end() && !it->second.empty()) {
+                storeUrl = it->second;
+            }
+        }
+        if (storeUrl.empty()) {
+            if (auto it = gfnStoreUrls_.find(g->productId); it != gfnStoreUrls_.end() && !it->second.empty()) {
+                storeUrl = it->second;
+            } else {
+                storeUrl = gfn::buildGfnStorePurchaseUrl(g->name, g->storePlatform, settings_.storeCountry);
+            }
+        }
+        Rect box = drawQr(c, storeUrl, rightEdge, 190, compact43_ ? 320 : 400);
+        if (box.w > 0) {
+            const char* scan = tr(Str::ScanToBuy);
+            int sw = fonts_.semibold.measure(scan, 24);
+            fonts_.semibold.draw(c, scan, box.x + (box.w - sw) / 2, box.y + box.h + 18, 24, kWhite);
+        }
+    }
+
     const bool opensLauncher = g->titleId == "CALLOFDUTYHQ";
-    const auto playLabel = opensLauncher ? Str::OpenCallOfDutyLauncher : Str::Play;
+    const auto playLabel = isGfnBuyable ? Str::GfnAlreadyOwnLaunch
+                                        : (opensLauncher ? Str::OpenCallOfDutyLauncher : Str::Play);
     if (opensLauncher) {
         for (const auto& line : fonts_.regular.wrap(tr(Str::CallOfDutyLauncherAccess), 24, textMaxW, 2)) {
             fonts_.regular.draw(c, line, margin, y + 12, 24, kGray);
             y += fonts_.scaleMetric(30);
         }
     }
-    int playW = std::max(300, 108 + fonts_.semibold.measure(tr(playLabel), 32) + 36);
-    Rect play{margin, std::max(y + 48, 620), playW, 76};
+    const int playTextPx = isGfnBuyable ? 24 : 32;
+    const int playIconPad = isGfnBuyable ? 36 : 108;
+    int playW = std::max(isGfnBuyable ? 270 : 300, playIconPad + fonts_.semibold.measure(tr(playLabel), playTextPx) + 36);
+    const int playH = isGfnBuyable ? 64 : 76;
+    const int playY = std::min(std::max(y + 24, isGfnBuyable ? 680 : 620), kH - 108 - playH);
+    Rect play{margin, playY, playW, playH};
     playRect_ = play;
-    if (playFocused) {
-        c.strokeRect({play.x - 7, play.y - 7, play.w + 14, play.h + 14}, kWhite, 4, 45);
-        c.fillRect(play, playAccent, 38);
+    if (isGfnBuyable) {
+        // Muted neutral button (NOT bright green "Play") for users who already own it on an unsynced PC store.
+        if (playFocused) {
+            c.strokeRect({play.x - 6, play.y - 6, play.w + 12, play.h + 12}, kWhite, 3, 38);
+            c.fillRect(play, rgba(55, 62, 72, 235), 32);
+        } else {
+            c.fillRect(play, rgba(36, 40, 48, 210), 32);
+            c.strokeRect(play, rgba(255, 255, 255, 75), 1, 32);
+        }
+        int tw = fonts_.semibold.measure(tr(playLabel), playTextPx);
+        fonts_.semibold.draw(c, tr(playLabel), play.x + (play.w - tw) / 2,
+                             fonts_.semibold.centeredY(play.y, play.h, playTextPx), playTextPx, kWhite);
     } else {
-        c.fillRect(play, playDim, 38);
+        if (playFocused) {
+            c.strokeRect({play.x - 7, play.y - 7, play.w + 14, play.h + 14}, kWhite, 4, 45);
+            c.fillRect(play, playAccent, 38);
+        } else {
+            c.fillRect(play, playDim, 38);
+        }
+        float tx = play.x + 70, ty = play.y + play.h / 2.0f;
+        c.line(tx - 8, ty - 13, tx - 8, ty + 13, 4, kWhite);
+        c.line(tx - 8, ty - 13, tx + 13, ty, 4, kWhite);
+        c.line(tx - 8, ty + 13, tx + 13, ty, 4, kWhite);
+        fonts_.semibold.draw(c, tr(playLabel), play.x + 108, fonts_.semibold.centeredY(play.y, play.h, 32), 32, kWhite);
     }
-    float tx = play.x + 70, ty = play.y + play.h / 2.0f;
-    c.line(tx - 8, ty - 13, tx - 8, ty + 13, 4, kWhite);
-    c.line(tx - 8, ty - 13, tx + 13, ty, 4, kWhite);
-    c.line(tx - 8, ty + 13, tx + 13, ty, 4, kWhite);
-    fonts_.semibold.draw(c, tr(playLabel), play.x + 108, fonts_.semibold.centeredY(play.y, play.h, 32), 32, kWhite);
 
     int nextBadgeX = play.x + play.w + 20;
 
@@ -2298,7 +2363,7 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
         std::string curStore = g->storePlatform.empty() ? std::string("STEAM") : g->storePlatform;
         std::string selectorText = "\xE2\x80\xB9  " + curStore + "  \xE2\x80\xBA";
         int sw = std::max(176, fonts_.semibold.measure(selectorText, 24) + 52);
-        Rect sBtn{nextBadgeX, play.y + 8, sw, 60};
+        Rect sBtn{nextBadgeX, play.y + (play.h - 60) / 2, sw, 60};
         detailStoreRect_ = sBtn;
         c.fillRect(sBtn, storeFocused ? rgba(118, 185, 0, 55) : rgba(255, 255, 255, 24), 30);
         if (storeFocused) {
@@ -2310,16 +2375,6 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
         fonts_.semibold.draw(c, selectorText, sBtn.x + (sBtn.w - tw) / 2,
                              fonts_.semibold.centeredY(sBtn.y, sBtn.h, 24), 24, kWhite);
         nextBadgeX += sBtn.w + 16;
-    } else if (isGfnDetail && g->purchasable && !g->storePlatform.empty()) {
-        std::string storeNote = g->storePlatform;
-        int sw = fonts_.semibold.measure(storeNote, 24);
-        Rect pill{nextBadgeX, play.y + 14, sw + 44, 48};
-        if (pill.x + pill.w <= rightEdge) {
-            c.fillRect(pill, rgba(0, 0, 0, 150), 24);
-            c.strokeRect(pill, rgba(255, 255, 255, 50), 1, 24);
-            fonts_.semibold.draw(c, storeNote, pill.x + 22, fonts_.semibold.centeredY(pill.y, pill.h, 24), 24, kWhite);
-            nextBadgeX += pill.w + 16;
-        }
     }
 
     // Achievements button beside Play (Xbox only)
@@ -2346,12 +2401,27 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
         nextBadgeX += achBtn.w + 18;
     }
 
+    // GFN "+ My games" / "In my games ✓" ownership toggle button
+    if (showGfnOwnToggle) {
+        const char* ownLabel = tr(gfnManuallyOwned ? Str::GfnUnmarkOwned : Str::GfnMarkOwned);
+        int ow = std::max(180, fonts_.semibold.measure(ownLabel, 22) + 44);
+        Rect ownBtn{nextBadgeX, play.y + (play.h - 60) / 2, ow, 60};
+        if (ownBtn.x + ownBtn.w <= rightEdge) {
+            detailOwnRect_ = ownBtn;
+            c.fillRect(ownBtn, gfnManuallyOwned ? rgba(22, 101, 52, 210) : rgba(255, 255, 255, 24), 30);
+            if (ownFocused) c.strokeRect({ownBtn.x - 5, ownBtn.y - 5, ownBtn.w + 10, ownBtn.h + 10}, kWhite, 3, 35);
+            else c.strokeRect(ownBtn, gfnManuallyOwned ? rgba(74, 222, 128, 200) : rgba(255, 255, 255, 65), 1, 30);
+            int tw = fonts_.semibold.measure(ownLabel, 22);
+            fonts_.semibold.draw(c, ownLabel, ownBtn.x + (ownBtn.w - tw) / 2,
+                                 fonts_.semibold.centeredY(ownBtn.y, ownBtn.h, 22), 22, kWhite);
+            nextBadgeX += ownBtn.w + 16;
+        }
+    }
+
     // Clean accessible Favorite & Per-Game Settings circular action pills beside Play
     {
         const bool isFav = favorites_.count(g->productId) > 0;
-        const int favFocusIdx = (hasAchievements || hasMultiStore) ? 2 : 1;
-        const int setFocusIdx = favFocusIdx + 1;
-        Rect favBtn{nextBadgeX, play.y + 8, 60, 60};
+        Rect favBtn{nextBadgeX, play.y + (play.h - 60) / 2, 60, 60};
         if (favBtn.x + favBtn.w <= rightEdge) {
             detailFavRect_ = favBtn;
             const bool fOn = (detailButtonFocus_ == favFocusIdx);
@@ -2363,7 +2433,7 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
             }
             nextBadgeX += 72;
         }
-        Rect setBtn{nextBadgeX, play.y + 8, 60, 60};
+        Rect setBtn{nextBadgeX, play.y + (play.h - 60) / 2, 60, 60};
         if (setBtn.x + setBtn.w <= rightEdge) {
             detailSettingsRect_ = setBtn;
             const bool sOn = (detailButtonFocus_ == setFocusIdx);
@@ -2411,8 +2481,12 @@ void AppUi::drawDetails(Canvas& c, uint64_t nowMs) {
         fonts_.semibold.draw(c, playedText, pill.x + 22, pill.y + 12, 24, kWhite);
         nextBadgeX += pill.w + 16;
     }
+    const Str crossHint = achFocused   ? Str::Achievements
+                        : storeFocused ? Str::Select
+                        : ownFocused   ? (gfnManuallyOwned ? Str::GfnUnmarkOwned : Str::GfnMarkOwned)
+                                       : playLabel;
     std::vector<Hint> hints = {
-        {kIconCross, tr(achFocused ? Str::Achievements : playLabel)},
+        {kIconCross, tr(crossHint)},
         {kIconOptions, tr(Str::GameSettings)},
     };
     if (!compact43_) {
@@ -3335,8 +3409,8 @@ void AppUi::ensureKbmIconLoaded() const {
         ok = decodeImage(bytes, decoded) && decoded.w > 0 && decoded.h > 0;
     }
     if (ok) {
-        kbmIconBadge_ = scaleImageBilinear(decoded, 16);
-        kbmIconDetail_ = scaleImageBilinear(decoded, 20);
+        kbmIconBadge_ = scaleImageBilinear(decoded, 22);
+        kbmIconDetail_ = scaleImageBilinear(decoded, 22);
     }
 }
 

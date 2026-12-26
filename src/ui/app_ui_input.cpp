@@ -778,6 +778,14 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     if (y >= kH - 90) {
         for (const auto& [hintIcon, r] : hintRects_) {
             if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                if (hintIcon == kIconTouchpad && screen_ == Screen::Home &&
+                    !updatePrompt_ && !quitPrompt_ && !reportOpen_ && !searching_) {
+                    std::function<void()> nudge;
+                    openSupportFromHomeLocked(nudge);
+                    lock.unlock();
+                    if (nudge) nudge();
+                    return ev;
+                }
                 NavInput nav{};
                 if (hintIcon == kIconCross) nav.accept = true;
                 else if (hintIcon == kIconCircle) nav.back = true;
@@ -1086,28 +1094,6 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             ev.settings = settings_;
             return ev;
         }
-    }
-
-    // Support CTA pill (centered below tabs, so hit-test outside the y<=110 tab bar gate)
-    if (screen_ == Screen::Home && !updatePrompt_ && !quitPrompt_ && !reportOpen_ &&
-        homeSupportRect_.w > 0 && homeSupportRect_.h > 0 &&
-        x >= homeSupportRect_.x && x < homeSupportRect_.x + homeSupportRect_.w &&
-        y >= homeSupportRect_.y && y < homeSupportRect_.y + homeSupportRect_.h) {
-        const bool stripeCheckout = settings_.loftEnabled && !loftSnapshot_.isNull() &&
-                                    (loftSnapshot_["stripeLiveCheckout"].asBool() ||
-                                     loftSnapshot_["stripeTestCheckout"].asBool());
-        if (stripeCheckout) {
-            std::function<void()> nudge;
-            openLoftLocked("", nudge);
-            if (loft_) loft_->openSupportProject();
-            lock.unlock();
-            if (nudge) nudge();
-        } else {
-            screen_ = Screen::Settings;
-            openTester(Tester::Donation);
-            dirty_ = true;
-        }
-        return ev;
     }
 
     // Check top bar tabs
@@ -1428,9 +1414,13 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             }
         } else if (effectivePlayable) {
             const bool isGfnDetail = (detail_.provider == provider::ProviderKind::GeForceNow);
+            const bool gfnManuallyOwned = isGfnDetail && !detail_.productId.empty() && gfnOwned_.count(detail_.productId) > 0;
+            const bool isGfnBuyable = isGfnDetail && detail_.purchasable && !isF2P && !gfnManuallyOwned;
+            const bool showGfnOwnToggle = isGfnDetail && (isGfnBuyable || gfnManuallyOwned);
             const bool hasAchievements = !isGfnDetail && !detail_.xboxTitleId.empty();
             const bool hasMultiStore = isGfnDetail && detail_.storeVariants.size() > 1;
-            const int favFocusIdx = (hasAchievements || hasMultiStore) ? 2 : 1;
+            const int ownFocusIdx = (hasAchievements || hasMultiStore) ? 2 : 1;
+            const int favFocusIdx = ownFocusIdx + (showGfnOwnToggle ? 1 : 0);
             const int setFocusIdx = favFocusIdx + 1;
             Rect play = playRect_.w > 0 ? playRect_ : Rect{kMargin, 620, 300, 76};
             if (inRect(play)) {
@@ -1447,6 +1437,11 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             if (hasAchievements && inRect(achRect_)) {
                 detailButtonFocus_ = 1;
                 openAchievements();
+                return ev;
+            }
+            if (showGfnOwnToggle && inRect(detailOwnRect_)) {
+                detailButtonFocus_ = ownFocusIdx;
+                toggleGfnOwned(detail_, ev);
                 return ev;
             }
             if (inRect(detailFavRect_)) {
@@ -2516,10 +2511,14 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                 const bool isF2P = isFreeGameLocked(detail_);
                 const bool effectivePlayable = isEffectivePlayableLocked(detail_);
                 const bool isGfnDetail = (detail_.provider == provider::ProviderKind::GeForceNow);
+                const bool gfnManuallyOwned = isGfnDetail && !detail_.productId.empty() && gfnOwned_.count(detail_.productId) > 0;
+                const bool isGfnBuyable = isGfnDetail && detail_.purchasable && !isF2P && !gfnManuallyOwned;
+                const bool showGfnOwnToggle = effectivePlayable && isGfnDetail && (isGfnBuyable || gfnManuallyOwned);
                 const bool hasAchievements = effectivePlayable && !isGfnDetail && !detail_.xboxTitleId.empty();
                 const bool hasMultiStore = effectivePlayable && isGfnDetail && detail_.storeVariants.size() > 1;
                 const bool hasMiddle = hasAchievements || hasMultiStore;
-                const int favFocusIdx = hasMiddle ? 2 : 1;
+                const int ownFocusIdx = hasMiddle ? 2 : 1;
+                const int favFocusIdx = ownFocusIdx + (showGfnOwnToggle ? 1 : 0);
                 const int setFocusIdx = favFocusIdx + 1;
                 const int maxFocus = effectivePlayable ? setFocusIdx : 0;
                 detailButtonFocus_ = std::clamp(detailButtonFocus_, 0, maxFocus);
@@ -2535,6 +2534,8 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                         cycleDetailStoreVariantLocked(1);
                     } else if (effectivePlayable && detailButtonFocus_ == 1 && hasAchievements) {
                         openAchievements();
+                    } else if (showGfnOwnToggle && detailButtonFocus_ == ownFocusIdx) {
+                        toggleGfnOwned(detail_, ev);
                     } else if (effectivePlayable && detailButtonFocus_ == favFocusIdx) {
                         toggleFavorite(detail_, ev);
                     } else if (effectivePlayable && detailButtonFocus_ == setFocusIdx) {
@@ -2644,17 +2645,8 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
             const uint64_t heldMs = (in.nowMs >= signOutHoldStart_) ? (in.nowMs - signOutHoldStart_) : 0;
             if (!in.touchpad && !signOutLatched_ && screen_ == Screen::Home &&
                 !updatePrompt_ && !quitPrompt_ && !reportOpen_ && !searching_ &&
-                heldMs > 0 && heldMs < 500) {
-                const bool stripeCheckout = settings_.loftEnabled && !loftSnapshot_.isNull() &&
-                                            (loftSnapshot_["stripeLiveCheckout"].asBool() ||
-                                             loftSnapshot_["stripeTestCheckout"].asBool());
-                if (stripeCheckout) {
-                    openLoftLocked("", outNudge);
-                    if (loft_) loft_->openSupportProject();
-                } else {
-                    screen_ = Screen::Settings;
-                    openTester(Tester::Donation);
-                }
+                heldMs < 500) {
+                openSupportFromHomeLocked(outNudge);
             }
             dirty_ = true;
         }
@@ -2671,6 +2663,20 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
         }
     }
     return ev;
+}
+
+void AppUi::openSupportFromHomeLocked(std::function<void()>& outNudge) {
+    const bool stripeCheckout = settings_.loftEnabled && !loftSnapshot_.isNull() &&
+                                (loftSnapshot_["stripeLiveCheckout"].asBool() ||
+                                 loftSnapshot_["stripeTestCheckout"].asBool());
+    if (stripeCheckout) {
+        openLoftLocked("", outNudge);
+        if (loft_) loft_->openSupportProject();
+    } else {
+        screen_ = Screen::Settings;
+        openTester(Tester::Donation);
+    }
+    dirty_ = true;
 }
 
 bool AppUi::wantsModalTextInput() const {

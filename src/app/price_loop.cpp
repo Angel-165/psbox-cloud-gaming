@@ -12,6 +12,7 @@
 #include "util/fs.h"
 #include "util/json.h"
 #include "util/log.h"
+#include "gfn/gfn_client.h"
 #include "xcloud/achievements.h"
 #include "xcloud/catalog.h"
 #include "xcloud/prices.h"
@@ -98,6 +99,15 @@ void setPriceMarket(const std::string& market, const std::string& language) {
     ++g_priceGeneration;
     g_notifiedSale.clear();
     if (g_ui) g_ui->resetStorePrices();
+}
+
+void setPriceMarketIfUnset(const std::string& market, const std::string& language) {
+    std::lock_guard<std::mutex> lock(g_priceMutex);
+    if (!g_priceMarket.empty() || market.empty()) return;
+    g_priceMarket = market;
+    g_priceLanguage = language;
+    ++g_priceGeneration;
+    g_notifiedSale.clear();
 }
 
 void setPriceAuth(const std::string& xblAuth, const std::string& xuid) {
@@ -299,6 +309,54 @@ void priceLoop() {
             flushCache();
             platform::sleepMs(200);
             continue;
+        }
+        // GeForce NOW regional store prices (Steam / GOG) for visible Library, Search, or Details cards.
+        {
+            std::vector<ui::AppUi::GfnPriceRequest> gfnReqs;
+            {
+                std::lock_guard<std::mutex> lock(g_priceMutex);
+                if (generation != g_priceGeneration) continue;
+                gfnReqs = g_ui->gfnPricesWanted(platform::isPS4() ? 2 : 4);
+            }
+            if (!gfnReqs.empty()) {
+                std::map<std::string, ui::PriceInfo> gfnTexts;
+                std::vector<std::string> gfnNone, gfnFail;
+                now = static_cast<int64_t>(std::time(nullptr));
+                for (const auto& req : gfnReqs) {
+                    if (g_stopPrices) break;
+                    if (auto cit = cache.find(req.productId); cit != cache.end()) {
+                        gfnTexts[req.productId] = priceTexts({cit->second.list, cit->second.msrp, cit->second.cur});
+                        continue;
+                    }
+                    gfn::GfnPriceResult pr;
+                    bool found = false;
+                    std::string gErr;
+                    const bool ok = gfn::fetchGfnPrice(req.name, req.storePlatform, market, pr, found, gErr);
+                    if (!ok) {
+                        gfnFail.push_back(req.productId);
+                    } else if (found && !pr.currency.empty()) {
+                        gfnTexts[req.productId] = priceTexts({pr.list, pr.msrp, pr.currency});
+                        cache[req.productId] = {pr.list, pr.msrp, pr.currency, now};
+                        if (!pr.storeUrl.empty()) g_ui->setGfnStoreUrl(req.productId, req.storePlatform, pr.storeUrl);
+                    } else {
+                        gfnNone.push_back(req.productId);
+                    }
+                    if (!g_stopPrices) platform::sleepMs(80);
+                }
+                std::lock_guard<std::mutex> lock(g_priceMutex);
+                if (generation == g_priceGeneration) {
+                    if (!gfnNone.empty()) g_ui->pricesNone(gfnNone);
+                    if (!gfnFail.empty()) g_ui->pricesFailed(gfnFail);
+                    if (!gfnTexts.empty()) {
+                        g_ui->setPrices(gfnTexts);
+                        cacheDirty = true;
+                        ++dirtyBatches;
+                        if (dirtyBatches >= 3 || platform::nowMs() - lastSaveMs >= 15000) {
+                            flushCache();
+                        }
+                    }
+                }
+            }
         }
         std::vector<std::string> ids;
         {

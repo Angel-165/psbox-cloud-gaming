@@ -2752,6 +2752,108 @@ static void testCatalogComposer() {
     }
 }
 
+static void testGfnInLibraryGenresCrossOwnedAndPrices() {
+    using namespace xc::gfn;
+    using namespace xc::app;
+    using namespace xc::provider;
+
+    struct TransportGuard {
+        ~TransportGuard() { net::setTestTransport({}); }
+    } guard;
+
+    // 1. IN_LIBRARY / SYNCED / ADDED statuses must be recognized as owned, NOT_IN_LIBRARY must not.
+    {
+        const std::string page = R"({
+            "data": {"apps": {
+                "pageInfo": {"hasNextPage": false, "endCursor": ""},
+                "items": [
+                    {"id":"301","title":"Synced Game","genres":["FIRST_PERSON_SHOOTER","FREE_TO_PLAY"],"variants":[
+                        {"id":"3001","appStore":"STEAM","gfn":{"library":{"status":"IN_LIBRARY","selected":false}}}
+                    ]},
+                    {"id":"302","title":"Not Owned Game","genres":["ROLE_PLAYING","MASSIVELY_MULTIPLAYER_ONLINE"],"variants":[
+                        {"id":"3002","appStore":"STEAM","gfn":{"library":{"status":"NOT_IN_LIBRARY","selected":false}}}
+                    ]}
+                ]
+            }}
+        })";
+        std::vector<GfnGame> games;
+        bool hasNext = false;
+        std::string cursor, err;
+        CHECK(GfnClient::parseCatalogPage(page, games, hasNext, cursor, err));
+        CHECK(games.size() == 2);
+        CHECK(games[0].owned);
+        CHECK(!games[1].owned);
+
+        GfnCatalog gfn;
+        gfn.setGames(games);
+        CHECK(gfn.owned().size() == 1 && gfn.owned()[0].productId == "gfn:301");
+        CHECK(gfn.purchasable().size() == 1 && gfn.purchasable()[0].productId == "gfn:302");
+
+        // CatalogComposer must localize genre row titles (no raw FIRST_PERSON_SHOOTER / ROLE_PLAYING / FREE_TO_PLAY)
+        const auto savedLang = ui::language();
+        ui::setLanguage(ui::Language::PortugueseBR);
+        CatalogComposer comp(nullptr, &gfn, false, true);
+        const auto rows = comp.rows();
+        bool hasFpsPt = false, hasRpgPt = false, hasRaw = false;
+        for (const auto& r : rows) {
+            if (r.title == "Tiro em primeira pessoa") hasFpsPt = true;
+            if (r.title == "RPG") hasRpgPt = true;
+            if (r.title == "FIRST_PERSON_SHOOTER" || r.title == "ROLE_PLAYING" || r.title == "FREE_TO_PLAY") hasRaw = true;
+        }
+        CHECK(hasFpsPt && hasRpgPt && !hasRaw);
+        ui::setLanguage(savedLang);
+    }
+
+    // 2. fetchGfnPrice: Steam exact match + sale price, GOG match, and strict rejection of unrelated DLC
+    {
+        net::setTestTransport([](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url.find("store.steampowered.com") != std::string::npos) {
+                if (req.url.find("Cyberpunk") != std::string::npos) {
+                    r.body = R"({"items":[{"id":1091500,"name":"Cyberpunk 2077","price":{"currency":"BRL","initial":19990,"final":5997}}]})";
+                } else {
+                    // Unrelated Beat Saber DLC returned for an Epic-only game must be rejected!
+                    r.body = R"({"items":[{"id":3274290,"name":"Beat Saber - Alan Walker","price":{"currency":"BRL","initial":1099,"final":1099}}]})";
+                }
+            } else if (req.url.find("catalog.gog.com") != std::string::npos) {
+                r.body = R"({"products":[{"title":"The Witcher 3: Wild Hunt","slug":"the_witcher_3_wild_hunt","price":{"finalMoney":{"amount":"63.99","currency":"BRL"},"baseMoney":{"amount":"159.99","currency":"BRL"}}}]})";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        });
+
+        GfnPriceResult pr;
+        bool found = false;
+        std::string err;
+        CHECK(fetchGfnPrice("Cyberpunk 2077", "STEAM", "BR", pr, found, err));
+        CHECK(found && pr.currency == "BRL" && std::abs(pr.list - 59.97) < 0.01 && std::abs(pr.msrp - 199.90) < 0.01);
+        CHECK(pr.storeUrl == "https://store.steampowered.com/app/1091500/");
+
+        // Non-Steam storefront must NOT receive a Steam storeUrl in QR fallback
+        CHECK(fetchGfnPrice("Cyberpunk 2077", "EPIC", "BR", pr, found, err));
+        CHECK(found && pr.currency == "BRL" && pr.storeUrl.empty());
+
+        CHECK(fetchGfnPrice("Alan Wake 2", "EPIC", "BR", pr, found, err));
+        CHECK(!found);
+
+        CHECK(fetchGfnPrice("The Witcher 3: Wild Hunt", "GOG", "BR", pr, found, err));
+        CHECK(found && pr.currency == "BRL" && std::abs(pr.list - 63.99) < 0.01 && std::abs(pr.msrp - 159.99) < 0.01);
+        CHECK(pr.storeUrl == "https://www.gog.com/en/game/the_witcher_3_wild_hunt");
+
+        CHECK(xcloud::formatPrice(49000.0, "KRW") == "\xE2\x82\xA9" "49,000");
+
+        // Stale v1 gfn_library.json caches must be invalidated so IN_LIBRARY statuses are refreshed.
+        const std::string stalePath = "/tmp/xcloud-gfn-v1-stale-" + std::to_string(platform::currentProcessId()) + ".json";
+        CHECK(fs::writeFileAtomic(stalePath, R"({"version":1,"games":[{"cmsId":"1","title":"Old"}]})"));
+        GfnCatalog staleCat;
+        staleCat.setCachePath(stalePath);
+        CHECK(!staleCat.loadCache());
+        fs::removeFile(stalePath);
+    }
+}
+
 void runXcloudTests() {
     testRegions();
     testPrices();
@@ -2776,4 +2878,5 @@ void runXcloudTests() {
     testGfnClientCatalogAndTile();
     testGfnCatalogAndCache();
     testCatalogComposer();
+    testGfnInLibraryGenresCrossOwnedAndPrices();
 }

@@ -1437,7 +1437,7 @@ bool coreStartup() {
         g_ui->setPrefs(g_settings.hidden, g_settings.librarySort == "az"        ? ui::LibrarySort::AZ
                                           : g_settings.librarySort == "console" ? ui::LibrarySort::Console
                                                                                 : ui::LibrarySort::Recent,
-                       g_settings.favorites, g_settings.wishlist);
+                       g_settings.favorites, g_settings.wishlist, g_settings.gfnOwned);
         g_ui->setGfnSettings(g_settings.gfnRegion, g_settings.gfnPreferredStore);
         {
             const AccountStatusSnapshot snap = accountStatusSnapshot();
@@ -1661,6 +1661,7 @@ void Core::dispatchUiAction(const ui::UiEvent& ev) {
             g_settings.hidden = ev.hidden;
             g_settings.favorites = ev.favorites;
             g_settings.wishlist = ev.wishlist;
+            g_settings.gfnOwned = ev.gfnOwned;
             g_settings.librarySort = ev.librarySort == ui::LibrarySort::AZ        ? "az"
                                      : ev.librarySort == ui::LibrarySort::Console ? "console"
                                                                                    : "recent";

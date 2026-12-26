@@ -133,7 +133,7 @@ void keyboardToPad(const std::vector<uint8_t>& held, ControllerState& pad) {
     pad.btnB |= down({0x1B, 0x08});    // escape, backspace
     pad.btnOptions |= down({0x09});    // tab
     pad.btnY |= down({'F', 0xBF});     // f, slash
-    pad.btnX |= down({'H', 'X'});
+    pad.btnX |= down({'H'});
     pad.btnL1 |= down({'Q'});
     pad.btnR1 |= down({'E'});
     pad.btnR3 |= down({'R'});

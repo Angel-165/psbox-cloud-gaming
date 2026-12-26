@@ -775,4 +775,8 @@ constexpr Column kFrench = {
     "Lier le compte", // GfnStoreLinkAccount
     "Liée", // GfnStoreLinked
     "Non liée", // GfnStoreNotLinked
+    "Synchronisez vos boutiques dans GeForce NOW ou marquez les jeux que vous possédez.", // GfnOwnedEmptyHint
+    "Déjà acheté • Lancer", // GfnAlreadyOwnLaunch
+    "+ Mes jeux", // GfnMarkOwned
+    "Dans mes jeux ✓", // GfnUnmarkOwned
 };

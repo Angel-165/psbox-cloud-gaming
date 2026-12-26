@@ -784,6 +784,10 @@ enum class Str {
     GfnStoreLinkAccount,
     GfnStoreLinked,
     GfnStoreNotLinked,
+    GfnOwnedEmptyHint,
+    GfnAlreadyOwnLaunch,
+    GfnMarkOwned,
+    GfnUnmarkOwned,
     Count
 };
 

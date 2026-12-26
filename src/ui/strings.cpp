@@ -249,6 +249,18 @@ std::string localizeGenre(std::string_view raw) {
         {"ROGUELIKE", {"Roguelike", "Roguelike", "Roguelike", "Roguelike", "Roguelike", "Roguelike", "로그라이크"}},
         {"ROGUELITE", {"Roguelite", "Roguelite", "Roguelite", "Roguelite", "Roguelite", "Roguelite", "로그라이트"}},
         {"HACK_AND_SLASH", {"Hack and Slash", "Hack and Slash", "Hack and Slash", "Hack and Slash", "Hack and Slash", "Hack and Slash", "핵 앤 슬래시"}},
+        {"MASSIVELY_MULTIPLAYER_ONLINE", {"MMO", "MMO", "MMO", "MMO", "MMO", "MMO", "MMO"}},
+        {"MULTIPLAYER_ONLINE_BATTLE_ARENA", {"MOBA", "MOBA", "MOBA", "MOBA", "MOBA", "MOBA", "MOBA"}},
+        {"DEMO", {"Demos", "Demos", "Demos", "Démos", "Demos", "Demo", "데모"}},
+        {"TECH_DEMO", {"Tech Demos", "Demos técnicas", "Demos técnicas", "Démos techniques", "Tech-Demos", "Demo tecniche", "테크 데모"}},
+        {"SINGLE_PLAYER", {"Single-Player", "Um jogador", "Un jugador", "Solo", "Einzelspieler", "Giocatore singolo", "싱글 플레이어"}},
+        {"TACTICAL", {"Tactical", "Tático", "Táctico", "Tactique", "Taktik", "Tattico", "전술"}},
+        {"DRIVING", {"Driving", "Direção", "Conducción", "Conduite", "Fahren", "Guida", "드라이빙"}},
+        {"PARTY", {"Party", "Festa", "Fiesta", "Fête", "Party", "Party", "파티"}},
+        {"KIDS", {"Kids", "Infantil", "Infantil", "Enfants", "Kinder", "Bambini", "어린이"}},
+        {"EDUCATION", {"Education", "Educativo", "Educación", "Éducation", "Bildung", "Educativo", "교육"}},
+        {"VISUAL_NOVEL", {"Visual Novel", "Visual Novel", "Novela visual", "Visual Novel", "Visual Novel", "Visual Novel", "비주얼 노벨"}},
+        {"VR", {"VR", "RV", "RV", "VR", "VR", "VR", "VR"}},
     };
 
     const size_t langIdx = std::min(static_cast<size_t>(language()), kLangs - 1);

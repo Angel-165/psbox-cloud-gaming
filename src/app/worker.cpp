@@ -208,9 +208,17 @@ bool loadGfnCatalog(auth::GfnAuthManager& gfnAm, bool forceRefresh, bool silentO
     updateGfnStatusFromAuth(gfnAm, true, false);
     next->setTier(gfnAm.profile().tier);
     std::string vpc = gfnAm.profile().vpcId;
+    std::string gfnPriceMarket;
     {
         std::lock_guard<std::mutex> lock(g_settingsMutex);
         next->setStoreFilter(g_settings.gfnPreferredStore);
+        gfnPriceMarket = !g_settings.storeCountry.empty() ? g_settings.storeCountry
+                       : !g_settings.loginCountry.empty() ? g_settings.loginCountry
+                       : (ui::language() == ui::Language::PortugueseBR ? "BR" : "US");
+        for (char& ch : gfnPriceMarket) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    if (!gfnPriceMarket.empty()) {
+        setPriceMarketIfUnset(gfnPriceMarket, ui::catalogLanguage());
     }
     bool fetched = false;
     if (fresh && !g_cancel) {
@@ -354,7 +362,7 @@ void signOutXbox(auth::AuthManager& am, xcloud::GssvClient& gssv, xcloud::GssvCl
         g_ui->setPrefs(g_settings.hidden, g_settings.librarySort == "az"        ? ui::LibrarySort::AZ
                                           : g_settings.librarySort == "console" ? ui::LibrarySort::Console
                                                                                 : ui::LibrarySort::Recent,
-                       g_settings.favorites, g_settings.wishlist);
+                       g_settings.favorites, g_settings.wishlist, g_settings.gfnOwned);
     }
     fs::removeFile(platform::dataDir() + "/library.json");
     fs::removeFile(libraryCachePath());
@@ -765,7 +773,7 @@ void signInAndLoad(auth::AuthManager& am, xcloud::GssvClient& gssv) {
                 g_ui->setPrefs(g_settings.hidden, g_settings.librarySort == "az"        ? ui::LibrarySort::AZ
                                                   : g_settings.librarySort == "console" ? ui::LibrarySort::Console
                                                                                         : ui::LibrarySort::Recent,
-                               g_settings.favorites, g_settings.wishlist);
+                               g_settings.favorites, g_settings.wishlist, g_settings.gfnOwned);
             }
         }
         if (changed) updateLibraryFavorites(favorites);
