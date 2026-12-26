@@ -210,6 +210,8 @@ public:
     void render(ui::Canvas& canvas, uint64_t nowMs);
 
     bool showsHomeOnTv() const;
+    void setLaunchWaitingOnTv(bool on) { launchWaitingOnTv_ = on; }
+    bool launchWaitingOnTv() const { return launchWaitingOnTv_; }
     json::Value loftTvState() const;
     bool guestBroadcastActive() const { return guestBroadcastActive_; }
     void endGuestBroadcast();
@@ -618,6 +620,7 @@ private:
     bool isOpened_ = false;
     bool wantsClose_ = false;
     bool wantsHostTv_ = false;
+    bool launchWaitingOnTv_ = false;
 
     uint64_t lastUpdateMs_ = 0;
     uint64_t lastMoveMs_ = 0;

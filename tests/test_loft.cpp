@@ -12992,6 +12992,108 @@ static void testKartVersusEmptyModalAndOnlineLobbyRedesign() {
     ui::setLanguage(prevLang);
 }
 
+static void testLoftTvQueuePreviewAndReturn() {
+    const auto prevLang = ui::language();
+    ui::setLanguage(ui::Language::PortugueseBR);
+
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+    const std::string profPath = "/tmp/psbox_test_loft_tv_queue.json";
+    std::remove(profPath.c_str());
+    app.setLoftProfilePath(profPath);
+    auto settings = app.settings();
+    settings.loftEnabled = true;
+    app.setSettings(settings);
+
+    ui::GameTile game;
+    game.titleId = "theforest";
+    game.name = "The Forest";
+
+    // Flow A: Home/Details -> Launching (queued) -> Wait in Loft -> TV shows waiting screen -> interact TV -> returns to Launching
+    app.showLaunching(game, "Conectando...");
+    app.setLaunchQueueStatus("Aguardando servidor GeForce NOW (posição 404)...");
+    CHECK(app.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+    CHECK(app.screen() == ui::Screen::Loft);
+    CHECK(app.isWaitingInLoft());
+    CHECK(app.loftScreen() != nullptr);
+    if (!app.loftScreen()) { ui::setLanguage(prevLang); return; }
+    auto* loft = app.loftScreen();
+    loft->setMode(loft::LoftScreen::Mode::Explore);
+    CHECK(loft->launchWaitingOnTv());
+    CHECK(loft->showsHomeOnTv());
+
+    ui::Canvas canvas(1920, 1080);
+    app.render(canvas, 1000);
+    CHECK(canvasVaried(canvas));
+    if (const char* dir = std::getenv("PSBOX_DUMP_TV_QUEUE"); dir && dir[0]) {
+        writeCanvasPpmForTest(canvas, std::string(dir) + "/loft_tv_queue_room.ppm");
+    }
+
+    // Focus the wall TV from the sofa and check focused label / screenshot
+    const auto* sofa = loft->map().findPlacedByUid("sofa");
+    CHECK(sofa != nullptr);
+    if (!sofa) { ui::setLanguage(prevLang); return; }
+    CHECK(loft->avatar().sitOnSofa(*sofa));
+    loft->avatar().setFacing(loft::Facing::Up);
+    CHECK(loft->interactNearest());
+    for (int i = 0; i < 40; ++i) app.render(canvas, 1020 + static_cast<uint64_t>(i) * 16);
+    if (const char* dir = std::getenv("PSBOX_DUMP_TV_QUEUE"); dir && dir[0]) {
+        writeCanvasPpmForTest(canvas, std::string(dir) + "/loft_tv_queue_focused.ppm");
+    }
+
+    // Confirm on the focused TV -> MUST return to Screen::Launching (and clear waiting flags)
+    CHECK(app.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+    CHECK(app.screen() == ui::Screen::Launching);
+    CHECK(!app.isWaitingInLoft());
+    CHECK(!app.isLoftTvActive());
+
+    // Can re-enter the Loft from Launching again while still queued!
+    CHECK(app.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+    CHECK(app.screen() == ui::Screen::Loft);
+    CHECK(app.isWaitingInLoft());
+    CHECK(loft->launchWaitingOnTv());
+
+    // Flow B: Already in Loft TV (`loftTvActive_ == true`) -> Launching (queued) -> Wait in Loft -> interact TV -> returns to Launching keeping Loft TV session active
+    app.closeLoft();
+    app.openLoft(profPath);
+    loft = app.loftScreen();
+    loft->setMode(loft::LoftScreen::Mode::Explore);
+    sofa = loft->map().findPlacedByUid("sofa");
+    CHECK(sofa != nullptr);
+    if (!sofa) { ui::setLanguage(prevLang); return; }
+    CHECK(loft->avatar().sitOnSofa(*sofa));
+    loft->avatar().setFacing(loft::Facing::Up);
+    CHECK(loft->interactNearest());
+    CHECK(app.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+    CHECK(app.isLoftTvActive());
+    CHECK(app.screen() == ui::Screen::Home);
+
+    app.showLaunching(game, "Conectando...");
+    app.setLaunchQueueStatus("Aguardando servidor GeForce NOW (posição 12)...");
+    CHECK(app.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+    CHECK(app.screen() == ui::Screen::Loft);
+    CHECK(app.isWaitingInLoft());
+    CHECK(app.isLoftTvActive());
+    CHECK(loft->launchWaitingOnTv());
+
+    CHECK(loft->avatar().sitOnSofa(*sofa));
+    loft->avatar().setFacing(loft::Facing::Up);
+    CHECK(loft->interactNearest());
+    CHECK(app.handle(ui::NavInput{.accept = true}).action == ui::Action::None);
+    CHECK(app.screen() == ui::Screen::Launching);
+    CHECK(!app.isWaitingInLoft());
+    CHECK(app.isLoftTvActive());
+    CHECK(!loft->launchWaitingOnTv());
+
+    // Clean up
+    app.showStreaming();
+    CHECK(app.screen() == ui::Screen::Streaming);
+    std::remove(profPath.c_str());
+    ui::setLanguage(prevLang);
+}
+
 void runLoftTests() {
     testCardGameLocalization();
     testPokerEconomyStakesAndDualScreen();
@@ -13078,4 +13180,5 @@ void runLoftTests() {
     testKartLoftRoomEightPlayersAndSpectators();
     testTcgLoftRoomVersusAndSpectators();
     testKartVersusEmptyModalAndOnlineLobbyRedesign();
+    testLoftTvQueuePreviewAndReturn();
 }

@@ -2213,6 +2213,8 @@ void AppUi::enterQueueLoftLocked(std::function<void()>& outNudge) {
         openLoftLocked("", outNudge);
     }
     loftDuringLaunch_ = true;
+    lastLoftTvFrame_ = 0;
+    if (loft_) loft_->setLaunchWaitingOnTv(true);
 }
 
 void AppUi::openLoftLocked(const std::string& profilePath, std::function<void()>& outNudge) {
@@ -2294,6 +2296,8 @@ void AppUi::leaveLoftIfOpenLocked() {
     loftTvActive_ = false;
     loftDuringLaunch_ = false;
     queuedLoftFadeStart_ = 0;
+    lastLoftTvFrame_ = 0;
+    if (loft_) loft_->setLaunchWaitingOnTv(false);
     if (loft_ && loft_->isOpened()) {
         loft_->saveProfile();
         loft_->close();
@@ -2314,6 +2318,8 @@ bool AppUi::returnFromLoftTvLocked() {
     loftTvActive_ = false;
     loftDuringLaunch_ = false;
     queuedLoftFadeStart_ = 0;
+    lastLoftTvFrame_ = 0;
+    if (loft_) loft_->setLaunchWaitingOnTv(false);
     launchQueued_ = false;
     searching_ = false;
     searchOnKeys_ = false;
@@ -2324,10 +2330,23 @@ bool AppUi::returnFromLoftTvLocked() {
 }
 
 void AppUi::finishLoftInputLocked() {
-    if (loft_->takeHostTvRequest() && !loftDuringLaunch_) {
-        loftTvActive_ = true;
-        screen_ = Screen::Home;
-        dirty_ = true;
+    if (loft_->takeHostTvRequest()) {
+        if (loftDuringLaunch_) {
+            if (loftTvActive_) {
+                loftDuringLaunch_ = false;
+                queuedLoftFadeStart_ = 0;
+                lastLoftTvFrame_ = 0;
+                loft_->setLaunchWaitingOnTv(false);
+                screen_ = Screen::Launching;
+                dirty_ = true;
+            } else {
+                closeLoftLocked();
+            }
+        } else {
+            loftTvActive_ = true;
+            screen_ = Screen::Home;
+            dirty_ = true;
+        }
     } else if (loft_->wantsClose()) {
         closeLoftLocked();
     }
@@ -2733,6 +2752,7 @@ void AppUi::showLaunching(const GameTile& game, const std::string& status) {
     if (loftDuringLaunch_) {
         launching_ = game;
         status_ = status;
+        lastLoftTvFrame_ = 0;
         dirty_ = true;
         return;
     }
@@ -2753,6 +2773,7 @@ void AppUi::setLaunchStatus(const std::string& status) {
     std::lock_guard<std::mutex> lock(mutex_);
     launchQueued_ = false;
     status_ = status;
+    if (loftDuringLaunch_) lastLoftTvFrame_ = 0;
     dirty_ = true;
 }
 
@@ -2760,6 +2781,7 @@ void AppUi::setLaunchQueueStatus(const std::string& status) {
     std::lock_guard<std::mutex> lock(mutex_);
     launchQueued_ = true;
     status_ = status;
+    if (loftDuringLaunch_) lastLoftTvFrame_ = 0;
     dirty_ = true;
 }
 
@@ -2779,6 +2801,8 @@ bool AppUi::beginQueuedLoftFade(uint64_t nowMs) {
 
 void AppUi::showStreaming() {
     std::lock_guard<std::mutex> lock(mutex_);
+    lastLoftTvFrame_ = 0;
+    if (loft_) loft_->setLaunchWaitingOnTv(false);
     if (loftTvActive_) {
         loftDuringLaunch_ = false;
         queuedLoftFadeStart_ = 0;

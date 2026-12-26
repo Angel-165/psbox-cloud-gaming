@@ -818,7 +818,7 @@ private:
     void openDetails(const GameTile& tile);
     void refreshDetail();
     void drawDetails(Canvas& c, uint64_t nowMs);
-    void drawLaunching(Canvas& c, uint64_t nowMs);
+    void drawLaunching(Canvas& c, uint64_t nowMs, bool forTvPreview = false);
     void drawError(Canvas& c);
     void drawSettings(Canvas& c);
     void drawUpdatePrompt(Canvas& c);

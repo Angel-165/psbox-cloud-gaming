@@ -1896,6 +1896,7 @@ void LoftScreen::open(const std::string& profilePath, const std::string& gamerta
     isOpened_ = true;
     wantsClose_ = false;
     wantsHostTv_ = false;
+    launchWaitingOnTv_ = false;
     pendingGuestRoom_.reset();
     guestEntryFadeAt_ = 0;
     resetRoomTvFocus();
@@ -2377,6 +2378,7 @@ void LoftScreen::close() {
     isOpened_ = false;
     wantsClose_ = false;
     wantsHostTv_ = false;
+    launchWaitingOnTv_ = false;
     pendingGuestRoom_.reset();
     guestEntryFadeAt_ = 0;
     resetRoomTvFocus();
@@ -3550,8 +3552,9 @@ const PlacedItem* LoftScreen::rackConsoleForTv(const PlacedItem& tv) const {
 
 bool LoftScreen::showsHomeOnTv() const {
     if (loftGuestMap_ || roomTvGameChannel_) return false;
-    return std::any_of(map_.placedItems().begin(), map_.placedItems().end(), [](const PlacedItem& tv) {
-        return ObjectBehavior::of(tv).powered(tv);
+    return std::any_of(map_.placedItems().begin(), map_.placedItems().end(), [this](const PlacedItem& tv) {
+        const auto& b = ObjectBehavior::of(tv);
+        return b.powered(tv) || (launchWaitingOnTv_ && b.television());
     });
 }
 
@@ -9550,7 +9553,10 @@ void LoftScreen::render(ui::Canvas& canvas, uint64_t nowMs) {
             if (atMultiplayerDoor(map_, avatar_)) action = loftText("Sair da sala");
             else if (sofaTv(map_, avatar_)) action = loftText("Assistir ou jogar");
         }
-        const char* channel = focusedRoomTv() ? loftText(roomTvGameChannel_ ? "Videogame" : "Cloud Gaming") : nullptr;
+        const char* channel = focusedRoomTv()
+            ? loftText(roomTvGameChannel_ ? "Videogame"
+                                          : (launchWaitingOnTv_ ? "Fila de espera" : "Cloud Gaming"))
+            : nullptr;
         bool informational = false;
         auto prompt = unoPrompt(informational);
         if (prompt.empty()) prompt = pokerObjects_.prompt(*this, informational);

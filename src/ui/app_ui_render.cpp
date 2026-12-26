@@ -2561,11 +2561,18 @@ void AppUi::ensureLaunchingAvatarLoaded() const {
     launchingAvatarImg_ = loft::LoftRenderer::renderAvatarSprite(cfg, loft::Facing::Down, 76, /*sitting=*/true);
 }
 
-void AppUi::drawLaunching(Canvas& c, uint64_t nowMs) {
-    launchingLoftRect_ = {};
+void AppUi::drawLaunching(Canvas& c, uint64_t nowMs, bool forTvPreview) {
+    if (!forTvPreview) launchingLoftRect_ = {};
     c.clear(kBg);
     if (auto hero = images_.get(launching_.heroUrl, kW, kH)) c.drawImage(*hero, 0, 0);
-    c.fillRect({0, 0, kW, kH}, rgba(0, 0, 0, 175));
+    c.fillRect({0, 0, kW, kH}, rgba(0, 0, 0, forTvPreview ? 185 : 175));
+    if (forTvPreview) {
+        drawSpinner(c, kW / 2.0f, 326, 52, nowMs);
+        drawCentered(c, fonts_.bold, launching_.name, 434, 68, kWhite);
+        drawCentered(c, fonts_.semibold, tr(Str::GettingReady), 532, 42, kGray);
+        drawCentered(c, fonts_.semibold, status_, 612, 42, rgba(187, 247, 208, 255));
+        return;
+    }
     drawSpinner(c, kW / 2.0f, 396, 40, nowMs);
     drawCentered(c, fonts_.bold, launching_.name, 474, 48, kWhite);
     drawCentered(c, fonts_.semibold, tr(Str::GettingReady), 548, 30, kGray);
@@ -3125,10 +3132,15 @@ void AppUi::render(Canvas& c, uint64_t nowMs) {
         case Screen::Loft:
             if (loft_) {
                 loft_->update(nowMs);
-                if (loft_->showsHomeOnTv() && (!lastLoftTvFrame_ || nowMs - lastLoftTvFrame_ >= 1000)) {
-                    Canvas preview(kW, kH, kBg, 8);
-                    drawHome(preview, nowMs);
-                    hintRects_.clear();
+                const uint64_t tvRefreshMs = loftDuringLaunch_ ? 500 : 1000;
+                if (loft_->showsHomeOnTv() && (!lastLoftTvFrame_ || nowMs - lastLoftTvFrame_ >= tvRefreshMs)) {
+                    Canvas preview(kW, kH, kBg, loftDuringLaunch_ ? 2 : 8);
+                    if (loftDuringLaunch_) {
+                        drawLaunching(preview, nowMs, /*forTvPreview=*/true);
+                    } else {
+                        drawHome(preview, nowMs);
+                        hintRects_.clear();
+                    }
                     Image frame;
                     frame.w = preview.bufferWidth();
                     frame.h = preview.bufferHeight();

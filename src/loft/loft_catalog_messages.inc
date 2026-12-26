@@ -505,6 +505,7 @@
         {"Fichas permanentes · Mín. 1.000", {"Persistent chips · Min 1,000", "Fichas permanentes · Mín. 1.000", "Jetons permanents · Min 1 000", "Dauerhafte Chips · Min. 1.000", "Fiche permanenti · Min 1.000", "영구 칩 · 최소 1,000"}},
         {"Fichas recompradas entram apenas na próxima mão.", {"Rebuy chips enter play on the next hand only.", "Las fichas recompradas entran solo en la próxima mano.", "Les jetons recavés entrent en jeu à la main suivante uniquement.", "Nachgekaufte Chips gelten erst ab der nächsten Hand.", "Le fiche riacquistate entrano solo nella prossima mano.", "Rebuy 칩은 다음 핸드에만 플레이됩니다."}},
         {"Fichas → Gold", {"Chips → Gold", "Fichas → Gold", "Jetons → Gold", "Chips → Gold", "Fiche → Gold", "칩 → 골드"}},
+        {"Fila de espera", {"Waiting queue", "Cola de espera", "File d’attente", "Warteschlange", "Coda di attesa", "대기열"}},
         {"Fim de jogo", {"Game Over", "Fin de la partida", "Fin de partie", "Spiel vorbei", "Fine partita", "게임 오버"}},
         {"Fliperama Kart", {"Arcade Kart", "Kart recreativo", "Kart d'Arcade", "Arcade-Kart", "Kart arcade", "아케이드 Kart"}},
         {"Flush", {"Flush", "Color", "Couleur", "Flush", "Colore", "플러시"}},
