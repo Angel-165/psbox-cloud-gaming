@@ -274,6 +274,19 @@ struct LoftFriendVisit {
     AvatarConfig avatar;
     bool online = false;
     bool joinable = false;
+    int64_t lastSeenSec = 0;
+    bool pendingIncoming = false;
+    bool invitedYou = false;
+    bool inRoom = false;
+};
+
+struct LoftPlayerSearchResult {
+    std::string xuid;
+    std::string name;
+    AvatarConfig avatar;
+    bool online = false;
+    int64_t lastSeenSec = 0;
+    std::string relation;  // "none" | "pending" | "outgoing" | "incoming" | "friend"
 };
 
 

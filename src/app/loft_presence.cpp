@@ -543,7 +543,8 @@ json::Value requestLoftRtc(const json::Value& payload) {
     const auto action = payload["action"].asString();
     const bool needsXbox = action == "friends" || action == "join_friend" ||
                            (action == "visit_preference" && payload["allow"].asBool());
-    if (needsXbox && xuid.rfind("gfn-", 0) == 0) return {};
+    const bool isGfnOnly = xuid.rfind("gfn-", 0) == 0;
+    if (action == "visit_preference" && payload["allow"].asBool() && isGfnOnly) return {};
     if (xuid.empty() || providerAuth.empty() || !*PSBOX_LOFT_ECONOMY_ORIGIN) return {};
 
     std::string bearer;
@@ -567,7 +568,7 @@ json::Value requestLoftRtc(const json::Value& payload) {
                            {"User-Agent", loftUserAgent(effectiveLoftPlatformHeader(meta))},
                            {"X-PSBox-Platform", effectiveLoftPlatformHeader(meta)},
                            {"X-PSBox-RTC-Metrics", "1"}};
-        if (needsXbox) {
+        if (needsXbox && !isGfnOnly) {
             request.headers.emplace_back("X-PSBox-Xbox-Authorization", providerAuth);
         }
         return net::perform(request);

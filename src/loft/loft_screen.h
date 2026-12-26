@@ -161,13 +161,22 @@ public:
     std::function<void()> onWatchLoftTv;
     std::function<void()> onRefreshLoftFriends;
     std::function<void(std::string)> onJoinLoftFriend;
+    std::function<void(std::string, std::string)> onInviteLoftFriend;
+    std::function<void(std::string)> onSearchLoftPlayers;
+    std::function<void(std::string)> onAddLoftFriend;
+    std::function<void(std::string, bool)> onRespondLoftFriend;
     std::function<void(bool)> onAllowLoftFriendsChanged;
     void setLoftFriends(std::vector<LoftFriendVisit> friends);
+    void setLoftPlayerSearchResults(std::vector<LoftPlayerSearchResult> results, std::string error = {});
+    void notifyLoftFriendActionResult(bool ok, const std::string& message);
     void setAllowLoftFriends(bool allowed);
     bool showMatchIndicators() const { return map_.wallet().showMatchIndicators; }
     bool allowsLoftFriends() const { return allowLoftFriends_; }
+    bool isAddFriendModalOpen() const { return addFriendModalOpen_; }
+    const std::string& friendFilterQuery() const { return friendFilterQuery_; }
+    int visibleFilteredFriendCount() const;
     bool loftFriendsVisible() const {
-        return mode_ == Mode::Multiplayer && loftRoomForm_ == LoftRoomForm::None && loftRoomCode_.empty();
+        return mode_ == Mode::Multiplayer && loftRoomForm_ == LoftRoomForm::None;
     }
     enum class RoomNotice { Joining, Joined, Failed, Left, Interrupted };
     void notifyLoftRoom(RoomNotice notice, const std::string& name);
@@ -376,6 +385,7 @@ private:
     void renderMiniConsoleModal(ui::Canvas& canvas);
     void renderRackTvModal(ui::Canvas& canvas);
     void renderMultiplayerModal(ui::Canvas& canvas);
+    void renderAddFriendModal(ui::Canvas& canvas);
     void renderSettingsModal(ui::Canvas& canvas);
     void renderFeedbackModal(ui::Canvas& canvas, float nowSec);
     void renderFaqModal(ui::Canvas& canvas, float nowSec);
@@ -669,8 +679,24 @@ private:
     std::vector<ui::Image> loftFriendPortraits_;
     int loftFriendsFirst_ = 0;
     bool allowLoftFriends_ = false;
+    std::string friendFilterQuery_;
+    bool friendFilterImeOpen_ = false;
+    int friendRowSubFocus_ = 0;
+    bool addFriendModalOpen_ = false;
+    std::string addFriendQuery_;
+    bool addFriendImeOpen_ = false;
+    bool addFriendSearching_ = false;
+    std::string addFriendStatus_;
+    int addFriendFocus_ = 0;
+    int addFriendFirst_ = 0;
+    std::vector<LoftPlayerSearchResult> addFriendResults_;
+    std::vector<ui::Image> addFriendPortraits_;
     void submitLoftRoomForm();
     void activateLoftFriend(int index);
+    std::vector<int> filteredLoftFriendIndices() const;
+    void openAddFriendModal();
+    void submitAddFriendSearch();
+    void typeFriendText(std::string& target, std::string_view utf8, size_t maxLen);
     void handleGuestRoomInput(const ui::NavInput& nav);
     void renderGuestRoom(ui::Canvas& canvas, float nowSec);
     void focusRoomTv(const PlacedItem& tv);

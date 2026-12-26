@@ -1120,19 +1120,90 @@ ui::Rect loftRoomLandingActionRect(ui::Rect box, int option) {
     return button;
 }
 
-constexpr int kLoftFriendRowHeight = 56;
+constexpr int kLoftFriendRowHeight = 64;
+constexpr int kAddFriendRowHeight = 62;
+
+ui::Rect friendSearchRect(ui::Rect box) {
+    const int addW = box.w <= 960 ? 176 : 210;
+    return {box.x + 28, box.y + 198, box.w - 56 - addW - 14, 48};
+}
+
+ui::Rect friendSearchClearRect(ui::Rect box) {
+    const auto s = friendSearchRect(box);
+    return {s.x + s.w - 42, s.y + 6, 36, 36};
+}
+
+ui::Rect friendAddBtnRect(ui::Rect box) {
+    const int addW = box.w <= 960 ? 176 : 210;
+    return {box.x + box.w - 28 - addW, box.y + 198, addW, 48};
+}
 
 ui::Rect loftFriendViewport(ui::Rect box) {
-    return {box.x + 28, box.y + 194, box.w - 56, box.h - 238};
+    return {box.x + 28, box.y + 260, box.w - 56, box.h - 308};
 }
 
 int loftFriendVisibleRows(ui::Rect box) {
-    return std::max(1, loftFriendViewport(box).h / kLoftFriendRowHeight);
+    return std::max(1, (loftFriendViewport(box).h - 16) / kLoftFriendRowHeight);
 }
 
 ui::Rect loftFriendRow(ui::Rect box, int row) {
     const auto list = loftFriendViewport(box);
-    return {list.x, list.y + row * kLoftFriendRowHeight, list.w - 12, kLoftFriendRowHeight - 5};
+    return {list.x + 8, list.y + 8 + row * kLoftFriendRowHeight, list.w - 16, kLoftFriendRowHeight - 6};
+}
+
+ui::Rect loftFriendAcceptBtn(ui::Rect rowRect) {
+    return {rowRect.x + rowRect.w - 244, rowRect.y + (rowRect.h - 38) / 2, 112, 38};
+}
+
+ui::Rect loftFriendRejectBtn(ui::Rect rowRect) {
+    return {rowRect.x + rowRect.w - 122, rowRect.y + (rowRect.h - 38) / 2, 112, 38};
+}
+
+ui::Rect loftFriendActionBtn(ui::Rect rowRect) {
+    return {rowRect.x + rowRect.w - 144, rowRect.y + (rowRect.h - 38) / 2, 132, 38};
+}
+
+ui::Rect addFriendModalRect(int cw, int ch) {
+    const bool secondary = cw <= 1280;
+    const int w = std::min(760, cw - (secondary ? 48 : 96));
+    const int h = std::min(560, ch - (secondary ? 110 : 160));
+    return {(cw - w) / 2, (ch - h) / 2, w, h};
+}
+
+ui::Rect addFriendInputRect(ui::Rect modal) {
+    return {modal.x + 28, modal.y + 104, modal.w - 56 - 156 - 14, 48};
+}
+
+ui::Rect addFriendSearchBtnRect(ui::Rect modal) {
+    return {modal.x + modal.w - 28 - 156, modal.y + 104, 156, 48};
+}
+
+ui::Rect addFriendResultsViewport(ui::Rect modal) {
+    return {modal.x + 28, modal.y + 168, modal.w - 56, modal.h - 224};
+}
+
+int addFriendVisibleRows(ui::Rect modal) {
+    return std::max(1, (addFriendResultsViewport(modal).h - 16) / kAddFriendRowHeight);
+}
+
+ui::Rect addFriendResultRow(ui::Rect modal, int row) {
+    const auto list = addFriendResultsViewport(modal);
+    return {list.x + 8, list.y + 8 + row * kAddFriendRowHeight, list.w - 16, kAddFriendRowHeight - 6};
+}
+
+ui::Rect addFriendResultActionBtn(ui::Rect rowRect) {
+    return {rowRect.x + rowRect.w - 148, rowRect.y + (rowRect.h - 36) / 2, 136, 36};
+}
+
+std::string formatLastSeenText(bool online, int64_t lastSeenSec) {
+    if (online) return loftText("Online agora");
+    if (lastSeenSec <= 0) return loftText("Offline");
+    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    const int64_t diff = std::max<int64_t>(0, nowSec - lastSeenSec);
+    if (diff < 60) return loftText("Visto agora há pouco");
+    if (diff < 3600) return loftFormatText("Visto há %1 min", std::to_string(diff / 60));
+    if (diff < 86400) return loftFormatText("Visto há %1 h", std::to_string(diff / 3600));
+    return loftFormatText("Visto há %1 d", std::to_string(diff / 86400));
 }
 
 ui::Rect allowLoftFriendsRow(ui::Rect box) {
@@ -2990,9 +3061,11 @@ void LoftScreen::setMode(Mode m) {
     } else if (m == Mode::Multiplayer) {
         settingsFocusIdx_ = 0;
         loftFriendsFirst_ = 0;
+        friendRowSubFocus_ = 0;
+        addFriendModalOpen_ = false;
         loftRoomForm_ = LoftRoomForm::None;
         loftRoomPin_.clear();
-        if (loftRoomCode_.empty() && onRefreshLoftFriends) onRefreshLoftFriends();
+        if (onRefreshLoftFriends) onRefreshLoftFriends();
     } else if (m == Mode::Settings) {
         settingsFocusIdx_ = 0;
     } else if (m == Mode::Faq) {
@@ -5641,6 +5714,30 @@ void LoftScreen::update(uint64_t nowMs) {
             feedbackSystemImeOpen_ = false;
         }
     }
+    if (friendFilterImeOpen_) {
+        std::string sysText;
+        const auto st = platform::pollSystemKeyboard(sysText);
+        if (st == platform::KeyboardStatus::Accepted) {
+            friendFilterImeOpen_ = false;
+            friendFilterQuery_.clear();
+            typeFriendText(friendFilterQuery_, sysText, 24);
+            loftFriendsFirst_ = 0;
+        } else if (st == platform::KeyboardStatus::Cancelled || st == platform::KeyboardStatus::Closed) {
+            friendFilterImeOpen_ = false;
+        }
+    }
+    if (addFriendImeOpen_) {
+        std::string sysText;
+        const auto st = platform::pollSystemKeyboard(sysText);
+        if (st == platform::KeyboardStatus::Accepted) {
+            addFriendImeOpen_ = false;
+            addFriendQuery_.clear();
+            typeFriendText(addFriendQuery_, sysText, 24);
+            submitAddFriendSearch();
+        } else if (st == platform::KeyboardStatus::Cancelled || st == platform::KeyboardStatus::Closed) {
+            addFriendImeOpen_ = false;
+        }
+    }
     if (mode_ == Mode::Feedback && dualScreen_ && !pendingFeedback_) {
         std::string imeText;
         bool imeSubmitted = false;
@@ -7082,6 +7179,53 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
         }
 
         case Mode::Multiplayer: {
+            if (addFriendModalOpen_) {
+                if (nav.back || nav.esc) {
+                    addFriendModalOpen_ = false;
+                    addFriendSearching_ = false;
+                    break;
+                }
+                const int resCount = static_cast<int>(addFriendResults_.size());
+                if (nav.left || nav.right) {
+                    if (addFriendFocus_ < 2) addFriendFocus_ = 1 - addFriendFocus_;
+                } else if (nav.up || nav.down) {
+                    if (addFriendFocus_ < 2) {
+                        if (resCount > 0) addFriendFocus_ = nav.down ? 2 : (resCount + 1);
+                    } else {
+                        const int idx = addFriendFocus_ - 2 + (nav.down ? 1 : -1);
+                        addFriendFocus_ = (idx >= 0 && idx < resCount) ? (idx + 2) : 0;
+                    }
+                    const int rIdx = addFriendFocus_ - 2;
+                    if (rIdx >= 0) {
+                        const auto modal = dualScreen_ ? addFriendModalRect(1280, 960)
+                                                       : addFriendModalRect(kVirtualW, kVirtualH);
+                        const int rows = addFriendVisibleRows(modal);
+                        addFriendFirst_ = std::clamp(addFriendFirst_, std::max(0, rIdx - rows + 1),
+                                                     std::min(rIdx, std::max(0, resCount - rows)));
+                    }
+                } else if (nav.square && addFriendFocus_ == 0 && platform::systemKeyboardAvailable() && !addFriendImeOpen_) {
+                    addFriendImeOpen_ = platform::openSystemKeyboard(loftText("Adicionar amigo"), addFriendQuery_, 24);
+                } else if (nav.accept) {
+                    if (addFriendFocus_ == 0) {
+                        if (!addFriendQuery_.empty()) submitAddFriendSearch();
+                        else if (platform::systemKeyboardAvailable() && !addFriendImeOpen_) {
+                            addFriendImeOpen_ = platform::openSystemKeyboard(loftText("Adicionar amigo"), addFriendQuery_, 24);
+                        }
+                    } else if (addFriendFocus_ == 1) {
+                        submitAddFriendSearch();
+                    } else if (addFriendFocus_ - 2 >= 0 && addFriendFocus_ - 2 < resCount) {
+                        auto& p = addFriendResults_[static_cast<size_t>(addFriendFocus_ - 2)];
+                        if (p.relation == "none" && onAddLoftFriend) {
+                            p.relation = "outgoing";
+                            onAddLoftFriend(p.xuid);
+                        } else if (p.relation == "incoming" && onRespondLoftFriend) {
+                            p.relation = "friend";
+                            onRespondLoftFriend(p.xuid, true);
+                        }
+                    }
+                }
+                break;
+            }
             if (nav.back || nav.esc) {
                 if (loftRoomForm_ != LoftRoomForm::None && !loftRoomWaiting_) {
                     loftRoomForm_ = LoftRoomForm::None;
@@ -7137,34 +7281,72 @@ bool LoftScreen::handleInput(const ui::NavInput& nav) {
                 }
                 break;
             }
-            const int friendCount = static_cast<int>(loftFriends_.size());
-            if (loftRoomCode_.empty() && (nav.up || nav.down) && friendCount > 0) {
-                const int selected = settingsFocusIdx_ - 2;
-                if (selected < 0) {
-                    settingsFocusIdx_ = nav.down ? 2 : friendCount + 1;
-                } else {
-                    const int next = selected + (nav.down ? 1 : -1);
-                    settingsFocusIdx_ = (next >= 0 && next < friendCount) ? next + 2 : 0;
+            const bool active = !loftRoomCode_.empty();
+            const auto filtered = filteredLoftFriendIndices();
+            const int friendCount = static_cast<int>(filtered.size());
+            // Focus layout:
+            //   0, 1: Top buttons (active: 0 = End/Leave room; idle: 0 = Create, 1 = Join)
+            //   2: Friend search filter input
+            //   3: "+ Adicionar" button
+            //   4..: Filtered friend rows (pending incoming rows use friendRowSubFocus_ 0=Accept, 1=Reject)
+            if (nav.left || nav.right) {
+                if (settingsFocusIdx_ < 2) {
+                    if (!active) settingsFocusIdx_ = 1 - settingsFocusIdx_;
+                } else if (settingsFocusIdx_ == 2 || settingsFocusIdx_ == 3) {
+                    settingsFocusIdx_ = (settingsFocusIdx_ == 2) ? 3 : 2;
+                } else if (settingsFocusIdx_ >= 4 && settingsFocusIdx_ - 4 < friendCount) {
+                    const int fIdx = filtered[static_cast<size_t>(settingsFocusIdx_ - 4)];
+                    if (loftFriends_[static_cast<size_t>(fIdx)].pendingIncoming) {
+                        friendRowSubFocus_ = 1 - friendRowSubFocus_;
+                    }
                 }
-                const int friendIndex = settingsFocusIdx_ - 2;
-                if (friendIndex >= 0) {
+            } else if (nav.up || nav.down) {
+                friendRowSubFocus_ = 0;
+                if (settingsFocusIdx_ < 2) {
+                    settingsFocusIdx_ = nav.down ? 2 : (friendCount > 0 ? friendCount + 3 : 2);
+                } else if (settingsFocusIdx_ == 2 || settingsFocusIdx_ == 3) {
+                    if (nav.up) {
+                        settingsFocusIdx_ = 0;
+                    } else {
+                        settingsFocusIdx_ = (friendCount > 0) ? 4 : 0;
+                    }
+                } else {
+                    const int cur = settingsFocusIdx_ - 4;
+                    const int next = cur + (nav.down ? 1 : -1);
+                    if (next < 0) settingsFocusIdx_ = 2;
+                    else if (next >= friendCount) settingsFocusIdx_ = 0;
+                    else settingsFocusIdx_ = next + 4;
+                }
+                const int fPos = settingsFocusIdx_ - 4;
+                if (fPos >= 0 && friendCount > 0) {
                     const auto box = dualScreen_ ? multiplayerModalRect(1280, 960)
                                                  : multiplayerModalRect(kVirtualW, kVirtualH);
                     const int rows = loftFriendVisibleRows(box);
-                    loftFriendsFirst_ = std::clamp(loftFriendsFirst_, std::max(0, friendIndex - rows + 1),
-                                                  std::min(friendIndex, std::max(0, friendCount - rows)));
+                    loftFriendsFirst_ = std::clamp(loftFriendsFirst_, std::max(0, fPos - rows + 1),
+                                                  std::min(fPos, std::max(0, friendCount - rows)));
                 }
-            } else if (loftRoomCode_.empty() && settingsFocusIdx_ < 2 &&
-                       (nav.up || nav.down || nav.left || nav.right)) {
-                settingsFocusIdx_ = 1 - settingsFocusIdx_;
+            } else if (nav.square && settingsFocusIdx_ == 2 && platform::systemKeyboardAvailable() && !friendFilterImeOpen_) {
+                friendFilterImeOpen_ = platform::openSystemKeyboard(loftText("Procurar amigo..."), friendFilterQuery_, 24);
             } else if (nav.accept) {
                 loftRoomError_.clear();
-                if (!loftRoomCode_.empty() && onLeaveLoftRoom) {
+                if (settingsFocusIdx_ == 0 && active && onLeaveLoftRoom) {
                     loftRoomWaiting_ = true;
                     onLeaveLoftRoom();
-                } else if (loftRoomCode_.empty() && settingsFocusIdx_ >= 2) {
-                    activateLoftFriend(settingsFocusIdx_ - 2);
-                } else if (loftRoomCode_.empty()) {
+                } else if (settingsFocusIdx_ == 2) {
+                    if (platform::systemKeyboardAvailable() && !friendFilterImeOpen_) {
+                        friendFilterImeOpen_ = platform::openSystemKeyboard(loftText("Procurar amigo..."), friendFilterQuery_, 24);
+                    }
+                } else if (settingsFocusIdx_ == 3) {
+                    openAddFriendModal();
+                } else if (settingsFocusIdx_ >= 4 && settingsFocusIdx_ - 4 < friendCount) {
+                    const int fIdx = filtered[static_cast<size_t>(settingsFocusIdx_ - 4)];
+                    const auto& fv = loftFriends_[static_cast<size_t>(fIdx)];
+                    if (fv.pendingIncoming) {
+                        if (onRespondLoftFriend) onRespondLoftFriend(fv.xuid, friendRowSubFocus_ == 0);
+                    } else {
+                        activateLoftFriend(fIdx);
+                    }
+                } else if (!active) {
                     const bool creating = settingsFocusIdx_ == 0;
                     if ((creating && onCreateLoftRoom) || (!creating && onJoinLoftRoom)) {
                         loftRoomForm_ = creating ? LoftRoomForm::Create : LoftRoomForm::Join;
@@ -7650,27 +7832,133 @@ void LoftScreen::handlePointerUp(int x, int y) {
     }
 }
 
+void LoftScreen::typeFriendText(std::string& target, std::string_view utf8, size_t maxLen) {
+    size_t i = 0;
+    while (i < utf8.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+        if (b0 == '\b' || b0 == 0x7Fu) {
+            popLastUtf8Codepoint(target);
+            ++i;
+            continue;
+        }
+        if (b0 == '\r' || b0 == '\n') {
+            ++i;
+            continue;
+        }
+        size_t cpLen = 1;
+        if ((b0 & 0xE0u) == 0xC0u) cpLen = 2;
+        else if ((b0 & 0xF0u) == 0xE0u) cpLen = 3;
+        else if ((b0 & 0xF8u) == 0xF0u) cpLen = 4;
+        if (i + cpLen > utf8.size()) break;
+        if (target.size() + cpLen <= maxLen) {
+            target.append(utf8.data() + i, cpLen);
+        }
+        i += cpLen;
+    }
+    secondaryDirty_ = true;
+}
+
+std::vector<int> LoftScreen::filteredLoftFriendIndices() const {
+    std::vector<int> out;
+    out.reserve(loftFriends_.size());
+    const std::string q = toLowerAsciiSimple(friendFilterQuery_);
+    for (int i = 0; i < static_cast<int>(loftFriends_.size()); ++i) {
+        if (!q.empty() && toLowerAsciiSimple(loftFriends_[static_cast<size_t>(i)].gamertag).find(q) == std::string::npos) {
+            continue;
+        }
+        out.push_back(i);
+    }
+    return out;
+}
+
+int LoftScreen::visibleFilteredFriendCount() const {
+    return static_cast<int>(filteredLoftFriendIndices().size());
+}
+
+void LoftScreen::openAddFriendModal() {
+    addFriendModalOpen_ = true;
+    addFriendQuery_.clear();
+    addFriendResults_.clear();
+    addFriendPortraits_.clear();
+    addFriendStatus_ = loftText("Busque pelo nome do jogador no Loft.");
+    addFriendSearching_ = false;
+    addFriendFocus_ = 0;
+    addFriendFirst_ = 0;
+    secondaryDirty_ = true;
+}
+
+void LoftScreen::submitAddFriendSearch() {
+    if (addFriendQuery_.empty()) {
+        addFriendStatus_ = loftText("Digite um nome para buscar jogadores.");
+        return;
+    }
+    addFriendSearching_ = true;
+    addFriendStatus_ = loftText("Buscando...");
+    if (onSearchLoftPlayers) onSearchLoftPlayers(addFriendQuery_);
+    secondaryDirty_ = true;
+}
+
+void LoftScreen::setLoftPlayerSearchResults(std::vector<LoftPlayerSearchResult> results, std::string error) {
+    addFriendSearching_ = false;
+    addFriendResults_ = std::move(results);
+    addFriendPortraits_.clear();
+    addFriendPortraits_.reserve(addFriendResults_.size());
+    for (const auto& p : addFriendResults_) {
+        addFriendPortraits_.push_back(LoftRenderer::renderAvatarSprite(p.avatar, Facing::Down, 42));
+    }
+    addFriendFirst_ = 0;
+    if (!error.empty()) {
+        addFriendStatus_ = std::move(error);
+    } else if (addFriendResults_.empty()) {
+        addFriendStatus_ = loftText("Nenhum jogador encontrado.");
+    } else {
+        addFriendStatus_.clear();
+    }
+    secondaryDirty_ = true;
+}
+
+void LoftScreen::notifyLoftFriendActionResult(bool ok, const std::string& message) {
+    if (!message.empty()) showToast(message, 4000);
+    if (addFriendModalOpen_ && !message.empty()) addFriendStatus_ = message;
+    if (!ok && onRefreshLoftFriends) onRefreshLoftFriends();
+    secondaryDirty_ = true;
+}
+
 void LoftScreen::setLoftFriends(std::vector<LoftFriendVisit> friends) {
-    const bool focused = loftFriendsVisible() && settingsFocusIdx_ >= 2 &&
-                         settingsFocusIdx_ - 2 < static_cast<int>(loftFriends_.size());
-    const std::string selected = focused ? loftFriends_[settingsFocusIdx_ - 2].xuid : "";
+    const auto prevFiltered = filteredLoftFriendIndices();
+    const bool focused = loftFriendsVisible() && settingsFocusIdx_ >= 4 &&
+                         settingsFocusIdx_ - 4 < static_cast<int>(prevFiltered.size());
+    const std::string selected = focused ? loftFriends_[static_cast<size_t>(prevFiltered[static_cast<size_t>(settingsFocusIdx_ - 4)])].xuid : "";
+    std::stable_sort(friends.begin(), friends.end(), [](const LoftFriendVisit& a, const LoftFriendVisit& b) {
+        if (a.pendingIncoming != b.pendingIncoming) return a.pendingIncoming;
+        if (a.invitedYou != b.invitedYou) return a.invitedYou;
+        if (a.joinable != b.joinable) return a.joinable;
+        if (a.online != b.online) return a.online;
+        return a.lastSeenSec > b.lastSeenSec;
+    });
     loftFriends_ = std::move(friends);
     loftFriendPortraits_.clear();
     loftFriendPortraits_.reserve(loftFriends_.size());
     for (const auto& friendVisit : loftFriends_) {
         loftFriendPortraits_.push_back(LoftRenderer::renderAvatarSprite(friendVisit.avatar, Facing::Down, 42));
     }
+    const auto newFiltered = filteredLoftFriendIndices();
     if (focused) {
-        const auto it = std::find_if(loftFriends_.begin(), loftFriends_.end(),
-            [&](const auto& friendVisit) { return friendVisit.xuid == selected; });
-        settingsFocusIdx_ = it == loftFriends_.end() ? 0 : static_cast<int>(it - loftFriends_.begin()) + 2;
+        int foundPos = -1;
+        for (int i = 0; i < static_cast<int>(newFiltered.size()); ++i) {
+            if (loftFriends_[static_cast<size_t>(newFiltered[static_cast<size_t>(i)])].xuid == selected) {
+                foundPos = i;
+                break;
+            }
+        }
+        settingsFocusIdx_ = foundPos < 0 ? 0 : foundPos + 4;
     }
     const auto box = dualScreen_ ? multiplayerModalRect(1280, 960) : multiplayerModalRect(kVirtualW, kVirtualH);
     const int rows = loftFriendVisibleRows(box);
-    const int last = std::max(0, static_cast<int>(loftFriends_.size()) - rows);
+    const int last = std::max(0, static_cast<int>(newFiltered.size()) - rows);
     loftFriendsFirst_ = std::min(loftFriendsFirst_, last);
-    if (loftFriendsVisible() && settingsFocusIdx_ >= 2) {
-        const int index = settingsFocusIdx_ - 2;
+    if (loftFriendsVisible() && settingsFocusIdx_ >= 4) {
+        const int index = settingsFocusIdx_ - 4;
         loftFriendsFirst_ = std::clamp(loftFriendsFirst_, std::max(0, index - rows + 1), std::min(index, last));
     }
     secondaryDirty_ = true;
@@ -7683,14 +7971,18 @@ void LoftScreen::setAllowLoftFriends(bool allowed) {
 
 void LoftScreen::activateLoftFriend(int index) {
     if (index < 0 || index >= static_cast<int>(loftFriends_.size()) || loftRoomWaiting_) return;
-    const auto& friendVisit = loftFriends_[index];
-    if (!friendVisit.online) return;
-    if (!friendVisit.joinable || !onJoinLoftFriend) {
-        loftRoomError_ = loftText("O Loft deste amigo está indisponível.");
+    const auto& friendVisit = loftFriends_[static_cast<size_t>(index)];
+    if (friendVisit.pendingIncoming) return;
+    if (friendVisit.joinable && onJoinLoftFriend) {
+        setLoftRoomConnecting(friendVisit.gamertag);
+        onJoinLoftFriend(friendVisit.xuid);
         return;
     }
-    setLoftRoomConnecting(friendVisit.gamertag);
-    onJoinLoftFriend(friendVisit.xuid);
+    if (onInviteLoftFriend) {
+        onInviteLoftFriend(friendVisit.xuid, friendVisit.gamertag);
+        return;
+    }
+    loftRoomError_ = loftText("O Loft deste amigo está indisponível.");
 }
 
 void LoftScreen::notifyLoftRoom(RoomNotice notice, const std::string& name) {
@@ -8113,7 +8405,9 @@ void LoftScreen::submitLoftRoomForm() {
 bool LoftScreen::wantsTextInput() const {
     return (mode_ == Mode::Feedback && !pendingFeedback_) ||
            (mode_ == Mode::Settings && avatarNameEditOpen_ && !pendingAvatarName_) ||
-           (mode_ == Mode::Multiplayer && loftRoomForm_ != LoftRoomForm::None && !loftRoomWaiting_) ||
+           (mode_ == Mode::Multiplayer && (addFriendModalOpen_ ||
+                                           (loftFriendsVisible() && settingsFocusIdx_ == 2) ||
+                                           (loftRoomForm_ != LoftRoomForm::None && !loftRoomWaiting_))) ||
            (mode_ == Mode::TcgGame && tcgUi_.wantsTextInput());
 }
 
@@ -8122,6 +8416,16 @@ void LoftScreen::typeText(std::string_view utf8) {
         typeFeedbackText(utf8);
     } else if (mode_ == Mode::Settings && avatarNameEditOpen_ && !pendingAvatarName_) {
         typeAvatarNameText(utf8);
+    } else if (mode_ == Mode::Multiplayer && addFriendModalOpen_) {
+        if (utf8.find('\n') != std::string_view::npos || utf8.find('\r') != std::string_view::npos) {
+            typeFriendText(addFriendQuery_, utf8, 24);
+            submitAddFriendSearch();
+        } else {
+            typeFriendText(addFriendQuery_, utf8, 24);
+        }
+    } else if (mode_ == Mode::Multiplayer && loftFriendsVisible() && settingsFocusIdx_ == 2) {
+        typeFriendText(friendFilterQuery_, utf8, 24);
+        loftFriendsFirst_ = 0;
     } else if (mode_ == Mode::Multiplayer && loftRoomForm_ != LoftRoomForm::None && !loftRoomWaiting_) {
         loftRoomError_.clear();
         auto& text = loftRoomEditingPin_ ? loftRoomPin_ : loftRoomDraft_;
@@ -8233,11 +8537,11 @@ bool LoftScreen::handlePointerInCanvas(int x, int y, bool clicked, int cw, int c
             const auto box = multiplayerModalRect(cw, ch);
             if (!pointInRect(x, y, loftFriendViewport(box))) return false;
             const int rows = loftFriendVisibleRows(box);
-            const int count = static_cast<int>(loftFriends_.size());
+            const int count = visibleFilteredFriendCount();
             loftFriendsFirst_ = std::clamp(loftFriendsFirst_ - wheelDelta, 0, std::max(0, count - rows));
-            if (settingsFocusIdx_ >= 2 && count > 0) {
-                settingsFocusIdx_ = std::clamp(settingsFocusIdx_, loftFriendsFirst_ + 2,
-                                               std::min(count, loftFriendsFirst_ + rows) + 1);
+            if (settingsFocusIdx_ >= 4 && count > 0) {
+                settingsFocusIdx_ = std::clamp(settingsFocusIdx_, loftFriendsFirst_ + 4,
+                                               std::min(count, loftFriendsFirst_ + rows) + 3);
             }
             return true;
         }
@@ -9052,10 +9356,48 @@ bool LoftScreen::handlePointerInCanvas(int x, int y, bool clicked, int cw, int c
         }
 
         case Mode::Multiplayer: {
+            if (addFriendModalOpen_) {
+                const ui::Rect modal = addFriendModalRect(cw, ch);
+                if (!pointInRect(x, y, modal)) {
+                    addFriendModalOpen_ = false;
+                    return true;
+                }
+                if (pointInRect(x, y, addFriendInputRect(modal))) {
+                    addFriendFocus_ = 0;
+                    if (platform::systemKeyboardAvailable() && !addFriendImeOpen_) {
+                        addFriendImeOpen_ = platform::openSystemKeyboard(loftText("Adicionar amigo"), addFriendQuery_, 24);
+                    }
+                    return true;
+                }
+                if (pointInRect(x, y, addFriendSearchBtnRect(modal))) {
+                    addFriendFocus_ = 1;
+                    submitAddFriendSearch();
+                    return true;
+                }
+                const int rows = addFriendVisibleRows(modal);
+                const int count = static_cast<int>(addFriendResults_.size());
+                const int first = std::min(addFriendFirst_, std::max(0, count - rows));
+                for (int row = 0; row < rows && first + row < count; ++row) {
+                    const ui::Rect rr = addFriendResultRow(modal, row);
+                    if (pointInRect(x, y, rr)) {
+                        addFriendFocus_ = first + row + 2;
+                        auto& p = addFriendResults_[static_cast<size_t>(first + row)];
+                        if (p.relation == "none" && onAddLoftFriend) {
+                            p.relation = "outgoing";
+                            onAddLoftFriend(p.xuid);
+                        } else if (p.relation == "incoming" && onRespondLoftFriend) {
+                            p.relation = "friend";
+                            onRespondLoftFriend(p.xuid, true);
+                        }
+                        return true;
+                    }
+                }
+                return true;
+            }
             const bool form = loftRoomForm_ != LoftRoomForm::None;
             const bool active = !loftRoomCode_.empty();
             const ui::Rect box = multiplayerModalRect(cw, ch, form ? MultiplayerLayout::RoomForm
-                : active ? MultiplayerLayout::ActiveRoom : MultiplayerLayout::Friends);
+                                                                   : MultiplayerLayout::Friends);
             if (!pointInRect(x, y, box)) {
                 handleInput(ui::NavInput{.back = true});
                 return true;
@@ -9078,22 +9420,61 @@ bool LoftScreen::handlePointerInCanvas(int x, int y, bool clicked, int cw, int c
                 if (pointInRect(x, y, loftRoomActionRect(box, 1))) submitLoftRoomForm();
                 return true;
             }
-            for (int option = 0; option < (active ? 1 : 2); ++option) {
-                const auto button = active ? loftRoomActionRect(box, option)
-                                           : loftRoomLandingActionRect(box, option);
-                if (pointInRect(x, y, button)) {
-                    settingsFocusIdx_ = option;
+            if (active) {
+                const auto leaveBtn = loftRoomLandingActionRect(box, 1);
+                if (pointInRect(x, y, leaveBtn)) {
+                    settingsFocusIdx_ = 0;
                     handleInput(ui::NavInput{.accept = true});
                     return true;
                 }
-            }
-            if (!active) {
-                const int rows = loftFriendVisibleRows(box);
-                const int first = std::min(loftFriendsFirst_, std::max(0, static_cast<int>(loftFriends_.size()) - rows));
-                for (int row = 0; row < rows && first + row < static_cast<int>(loftFriends_.size()); ++row) {
-                    if (pointInRect(x, y, loftFriendRow(box, row))) {
-                        settingsFocusIdx_ = first + row + 2;
+            } else {
+                for (int option = 0; option < 2; ++option) {
+                    if (pointInRect(x, y, loftRoomLandingActionRect(box, option))) {
+                        settingsFocusIdx_ = option;
                         handleInput(ui::NavInput{.accept = true});
+                        return true;
+                    }
+                }
+            }
+            if (!friendFilterQuery_.empty() && pointInRect(x, y, friendSearchClearRect(box))) {
+                friendFilterQuery_.clear();
+                loftFriendsFirst_ = 0;
+                settingsFocusIdx_ = 2;
+                return true;
+            }
+            if (pointInRect(x, y, friendSearchRect(box))) {
+                settingsFocusIdx_ = 2;
+                if (platform::systemKeyboardAvailable() && !friendFilterImeOpen_) {
+                    friendFilterImeOpen_ = platform::openSystemKeyboard(loftText("Procurar amigo..."), friendFilterQuery_, 24);
+                }
+                return true;
+            }
+            if (pointInRect(x, y, friendAddBtnRect(box))) {
+                settingsFocusIdx_ = 3;
+                openAddFriendModal();
+                return true;
+            }
+            {
+                const auto filtered = filteredLoftFriendIndices();
+                const int rows = loftFriendVisibleRows(box);
+                const int first = std::min(loftFriendsFirst_, std::max(0, static_cast<int>(filtered.size()) - rows));
+                for (int row = 0; row < rows && first + row < static_cast<int>(filtered.size()); ++row) {
+                    const ui::Rect rr = loftFriendRow(box, row);
+                    if (pointInRect(x, y, rr)) {
+                        const int fIdx = filtered[static_cast<size_t>(first + row)];
+                        const auto& fv = loftFriends_[static_cast<size_t>(fIdx)];
+                        settingsFocusIdx_ = first + row + 4;
+                        if (fv.pendingIncoming) {
+                            if (pointInRect(x, y, loftFriendAcceptBtn(rr))) {
+                                friendRowSubFocus_ = 0;
+                                if (onRespondLoftFriend) onRespondLoftFriend(fv.xuid, true);
+                            } else if (pointInRect(x, y, loftFriendRejectBtn(rr))) {
+                                friendRowSubFocus_ = 1;
+                                if (onRespondLoftFriend) onRespondLoftFriend(fv.xuid, false);
+                            }
+                        } else {
+                            activateLoftFriend(fIdx);
+                        }
                         break;
                     }
                 }
@@ -11990,8 +12371,7 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
     const bool active = !loftRoomCode_.empty();
     const bool creating = loftRoomForm_ == LoftRoomForm::Create;
     const bool joining = loftRoomForm_ == LoftRoomForm::Join;
-    const auto layout = creating || joining ? MultiplayerLayout::RoomForm
-                      : active ? MultiplayerLayout::ActiveRoom : MultiplayerLayout::Friends;
+    const auto layout = creating || joining ? MultiplayerLayout::RoomForm : MultiplayerLayout::Friends;
     const ui::Rect box = multiplayerModalRect(canvas.width(), canvas.height(), layout);
     drawModalFrame(canvas, box);
     fonts_.bold.draw(canvas, loftText(creating ? "Criar sala" : joining ? "Entrar na sala" : "Multiplayer"),
@@ -12004,7 +12384,7 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
                        : active && loftRoomHosting_ ? loftText("Compartilhe este código com seus amigos.")
                        : active ? loftText("Você entrou em uma sala do Loft.")
                        : loftText("Crie uma sala ou entre com um código.");
-    fonts_.semibold.drawTruncated(canvas, status, box.x + 28, box.y + 62, 19, box.w - 56,
+    fonts_.semibold.drawTruncated(canvas, status, box.x + 28, box.y + 60, 18, box.w - 56,
                                   !loftRoomError_.empty() ? kDanger : !loftConnecting_.empty() ? kGold : kTextSecondary);
 
     const auto drawField = [&](bool pin, bool focused, const std::string& value) {
@@ -12021,7 +12401,6 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
         fonts_.bold.drawTruncated(canvas, value, valueX, textY, 24,
                                  field.x + field.w - 14 - valueX, kTextPrimary);
     };
-    if (active) drawField(false, false, loftRoomCode_);
 
     if (creating || joining) {
         if (joining) drawField(false, !loftRoomEditingPin_, loftRoomDraft_);
@@ -12039,7 +12418,6 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
                        loftText(creating ? "Criar sala" : "Entrar na sala"),
                        loftRoomKey_ == 11 && !loftRoomWaiting_,
                        ready ? kEmerald : kBorderFocus);
-        // Shared gamepad/keyboard shortcut bar inside the form (visible on both 1-screen and DS!)
         std::string shortcutBar;
         if (joining) {
             shortcutBar += std::string("[L1/R1] ") + loftText("Trocar campo") + "   •   ";
@@ -12051,8 +12429,17 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
         fonts_.semibold.drawTruncated(canvas, formatted, box.x + (box.w - sw) / 2, box.y + box.h - 42,
                                      15, box.w - 48, kTextSecondary);
     } else if (active) {
-        drawPillButton(canvas, fonts_, loftRoomActionRect(box, 0),
-                       loftText(loftRoomHosting_ ? "Encerrar Sessao" : "Sair da sala"), !loftRoomWaiting_, kDanger);
+        const ui::Rect codeRect = loftRoomLandingActionRect(box, 0);
+        canvas.fillRect(codeRect, kPanelSubBg, 10);
+        canvas.strokeRect(codeRect, kBorderMuted, 1, 10);
+        fonts_.semibold.draw(canvas, loftText("Código da sala"), codeRect.x + 16,
+                             fonts_.semibold.centeredY(codeRect.y, codeRect.h, 16), 16, kTextSecondary);
+        const int cwVal = fonts_.bold.measure(loftRoomCode_, 22);
+        fonts_.bold.draw(canvas, loftRoomCode_, codeRect.x + codeRect.w - 18 - cwVal,
+                         fonts_.bold.centeredY(codeRect.y, codeRect.h, 22), 22, kEmerald);
+        drawPillButton(canvas, fonts_, loftRoomLandingActionRect(box, 1),
+                       loftText(loftRoomHosting_ ? "Encerrar Sessao" : "Sair da sala"),
+                       settingsFocusIdx_ == 0 && !loftRoomWaiting_, kDanger);
     } else if (onCreateLoftRoom || onJoinLoftRoom) {
         drawPillButton(canvas, fonts_, loftRoomLandingActionRect(box, 0), loftText("Criar sala"),
                        settingsFocusIdx_ == 0 && !loftRoomWaiting_, kBorderFocus);
@@ -12061,39 +12448,94 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
     }
 
     if (loftFriendsVisible()) {
+        const auto search = friendSearchRect(box);
+        const auto addBtn = friendAddBtnRect(box);
         const auto list = loftFriendViewport(box);
-        fonts_.bold.draw(canvas, loftText("Amigos do Loft"), list.x, list.y - 42, 20, kTextPrimary);
-        fonts_.regular.drawTruncated(canvas, loftText("Seus amigos do Xbox que usam o PSBox Loft aparecerão aqui."),
-                                     list.x, list.y - 18, 15, list.w, kTextSecondary);
+        fonts_.bold.draw(canvas, loftText("Amigos do Loft"), list.x, box.y + 166, 19, kTextPrimary);
+
+        // Search input box to filter friends by Loft name
+        const bool searchFocused = (settingsFocusIdx_ == 2 && !addFriendModalOpen_);
+        canvas.fillRect(search, searchFocused ? kRowFocusBg : kPanelSubBg, 10);
+        canvas.strokeRect(search, searchFocused ? kBorderFocus : kBorderMuted, searchFocused ? 2 : 1, 10);
+        const bool emptyQuery = friendFilterQuery_.empty();
+        const std::string displayQ = emptyQuery ? std::string(loftText("Procurar amigo..."))
+                                                : (friendFilterQuery_ + (searchFocused ? "|" : ""));
+        fonts_.semibold.drawTruncated(canvas, displayQ, search.x + 16,
+                                      fonts_.semibold.centeredY(search.y, search.h, 17), 17,
+                                      search.w - (emptyQuery ? 32 : 60),
+                                      emptyQuery ? kTextDim : kTextPrimary);
+        if (!emptyQuery) {
+            const ui::Rect clr = friendSearchClearRect(box);
+            canvas.fillRect(clr, ui::rgba(255, 255, 255, 22), 8);
+            fonts_.bold.draw(canvas, "x", clr.x + (clr.w - fonts_.bold.measure("x", 16)) / 2,
+                             fonts_.bold.centeredY(clr.y, clr.h, 16), 16, kTextSecondary);
+        }
+
+        // "+ Adicionar" button right beside the search bar
+        drawPillButton(canvas, fonts_, addBtn, std::string("+ ") + loftText("Adicionar"),
+                       settingsFocusIdx_ == 3 && !addFriendModalOpen_, kEmerald);
+
         canvas.fillRect(list, kPanelSubBg, 10);
-        if (loftFriends_.empty()) {
-            fonts_.regular.drawTruncated(canvas, loftText("Nenhum amigo com Loft disponível."),
-                                         list.x + 18, list.y + 22, 16, list.w - 36, kTextSecondary);
+        const auto filtered = filteredLoftFriendIndices();
+        if (filtered.empty()) {
+            const char* emptyMsg = loftFriends_.empty()
+                ? loftText("Nenhum amigo com Loft disponível.")
+                : loftText("Nenhum amigo encontrado.");
+            fonts_.regular.drawTruncated(canvas, emptyMsg, list.x + 18, list.y + 22, 16, list.w - 36, kTextSecondary);
         }
         const int rows = loftFriendVisibleRows(box);
-        const int count = static_cast<int>(loftFriends_.size());
+        const int count = static_cast<int>(filtered.size());
         const int first = std::min(loftFriendsFirst_, std::max(0, count - rows));
         for (int row = 0; row < rows && first + row < count; ++row) {
-            const int index = first + row;
-            const auto& friendVisit = loftFriends_[index];
+            const int fIdx = filtered[static_cast<size_t>(first + row)];
+            const auto& fv = loftFriends_[static_cast<size_t>(fIdx)];
             const auto rect = loftFriendRow(box, row);
-            const bool focused = settingsFocusIdx_ == index + 2;
+            const bool focused = (settingsFocusIdx_ == first + row + 4 && !addFriendModalOpen_);
             const auto offline = ui::rgba(144, 152, 149);
             canvas.fillRect(rect, focused ? kRowFocusBg : kRowBg, 10);
-            canvas.strokeRect(rect, focused ? kBorderFocus : kBorderMuted, focused ? 2 : 1, 10);
-            canvas.drawImage(loftFriendPortraits_[index], rect.x + 9, rect.y + 4, friendVisit.online ? 255 : 150);
-            const char* presence = loftText(friendVisit.online ? "Online" : "Offline");
-            const int presenceX = rect.x + rect.w - 16 - fonts_.semibold.measure(presence, 15);
-            const auto presenceColor = friendVisit.online ? kEmerald : offline;
-            canvas.fillCircle(static_cast<float>(presenceX - 12), rect.y + rect.h * 0.5f, 4.0f, presenceColor);
-            fonts_.semibold.draw(canvas, presence, presenceX,
-                                 fonts_.semibold.centeredY(rect.y, rect.h, 15), 15, presenceColor);
-            fonts_.bold.drawTruncated(canvas, friendVisit.gamertag, rect.x + 62,
-                                      fonts_.bold.centeredY(rect.y, rect.h, 18), 18,
-                                      presenceX - rect.x - 87, friendVisit.online ? kTextPrimary : offline);
+            canvas.strokeRect(rect, focused ? kBorderFocus : (fv.pendingIncoming ? kGold : kBorderMuted),
+                              focused ? 2 : 1, 10);
+            if (static_cast<size_t>(fIdx) < loftFriendPortraits_.size()) {
+                canvas.drawImage(loftFriendPortraits_[static_cast<size_t>(fIdx)], rect.x + 10, rect.y + 8,
+                                 (fv.online || fv.pendingIncoming) ? 255 : 155);
+            }
+            if (fv.pendingIncoming) {
+                const ui::Rect accBtn = loftFriendAcceptBtn(rect);
+                const ui::Rect rejBtn = loftFriendRejectBtn(rect);
+                const int textMaxW = std::max(80, accBtn.x - rect.x - 76);
+                fonts_.bold.drawTruncated(canvas, fv.gamertag, rect.x + 62, rect.y + 10, 18, textMaxW, kTextPrimary);
+                fonts_.semibold.drawTruncated(canvas, loftText("Pedido de amizade"), rect.x + 62, rect.y + 34,
+                                              14, textMaxW, kGold);
+                drawPillButton(canvas, fonts_, accBtn, loftText("Aceitar"),
+                               focused && friendRowSubFocus_ == 0, kEmerald);
+                drawPillButton(canvas, fonts_, rejBtn, loftText("Rejeitar"),
+                               focused && friendRowSubFocus_ == 1, kDanger);
+            } else {
+                const ui::Rect actBtn = loftFriendActionBtn(rect);
+                const int textMaxW = std::max(80, actBtn.x - rect.x - 76);
+                fonts_.bold.drawTruncated(canvas, fv.gamertag, rect.x + 62, rect.y + 10, 18, textMaxW,
+                                          fv.online ? kTextPrimary : offline);
+                const ui::Color dotCol = fv.invitedYou ? kGold
+                                       : fv.joinable ? kEmerald
+                                       : fv.online ? kEmerald : offline;
+                const char* statusTag = fv.invitedYou ? loftText("Convidou você!")
+                                      : fv.joinable ? loftText("Sala aberta")
+                                      : fv.online ? loftText("Online agora")
+                                                  : loftText("Offline");
+                std::string subLine = statusTag;
+                if (!fv.online) {
+                    subLine += std::string("  •  ") + formatLastSeenText(false, fv.lastSeenSec);
+                }
+                canvas.fillCircle(static_cast<float>(rect.x + 67), static_cast<float>(rect.y + 42), 4.0f, dotCol);
+                fonts_.semibold.drawTruncated(canvas, subLine, rect.x + 78, rect.y + 34, 14, textMaxW - 16,
+                                              fv.invitedYou ? kGold : fv.online ? kEmerald : kTextSecondary);
+                drawPillButton(canvas, fonts_, actBtn,
+                               loftText(fv.joinable ? "Entrar" : "Convidar"),
+                               focused, fv.joinable ? kEmerald : kBorderFocus);
+            }
         }
         if (count > rows) {
-            const int track = rows * kLoftFriendRowHeight - 5;
+            const int track = rows * kLoftFriendRowHeight - 6;
             const int thumb = std::max(22, track * rows / count);
             const int offset = (track - thumb) * first / (count - rows);
             canvas.fillRect({list.x + list.w - 5, list.y + offset, 3, thumb}, kBorderMuted, 2);
@@ -12104,8 +12546,74 @@ void LoftScreen::renderMultiplayerModal(ui::Canvas& canvas) {
                                : !active && !onCreateLoftRoom && !onJoinLoftRoom
                                    ? loftText("Visitas online indisponíveis.") : "";
     fonts_.semibold.drawTruncated(canvas, feedback, box.x + 28,
-                                  box.y + box.h - 24, 17,
+                                  box.y + box.h - 30, 16,
                                   box.w - 56, loftRoomError_.empty() ? kTextSecondary : kDanger);
+
+    if (addFriendModalOpen_) {
+        renderAddFriendModal(canvas);
+    }
+}
+
+void LoftScreen::renderAddFriendModal(ui::Canvas& canvas) {
+    canvas.fillRect({0, 0, canvas.width(), canvas.height()}, ui::rgba(0, 0, 0, 155));
+    const ui::Rect modal = addFriendModalRect(canvas.width(), canvas.height());
+    drawModalFrame(canvas, modal, kBorderFocus);
+    fonts_.bold.draw(canvas, loftText("Adicionar amigo"), modal.x + 28, modal.y + 22, 24, kTextPrimary);
+    fonts_.regular.drawTruncated(canvas, loftText("Busque pelo nome do jogador no Loft."),
+                                 modal.x + 28, modal.y + 58, 16, modal.w - 56, kTextSecondary);
+
+    const ui::Rect inp = addFriendInputRect(modal);
+    const ui::Rect sbtn = addFriendSearchBtnRect(modal);
+    const bool inpFocus = (addFriendFocus_ == 0);
+    canvas.fillRect(inp, inpFocus ? kRowFocusBg : kPanelSubBg, 10);
+    canvas.strokeRect(inp, inpFocus ? kBorderFocus : kBorderMuted, inpFocus ? 2 : 1, 10);
+    const bool emptyQ = addFriendQuery_.empty();
+    const std::string disp = emptyQ ? std::string(loftText("Procurar amigo..."))
+                                    : (addFriendQuery_ + (inpFocus ? "|" : ""));
+    fonts_.semibold.drawTruncated(canvas, disp, inp.x + 16,
+                                  fonts_.semibold.centeredY(inp.y, inp.h, 17), 17,
+                                  inp.w - 32, emptyQ ? kTextDim : kTextPrimary);
+    drawPillButton(canvas, fonts_, sbtn, loftText("Buscar"), addFriendFocus_ == 1, kEmerald);
+
+    const ui::Rect list = addFriendResultsViewport(modal);
+    canvas.fillRect(list, kPanelSubBg, 10);
+    if (addFriendResults_.empty() && !addFriendStatus_.empty()) {
+        fonts_.regular.drawTruncated(canvas, addFriendStatus_, list.x + 18, list.y + 22, 16,
+                                     list.w - 36, kTextSecondary);
+    }
+    const int rows = addFriendVisibleRows(modal);
+    const int count = static_cast<int>(addFriendResults_.size());
+    const int first = std::min(addFriendFirst_, std::max(0, count - rows));
+    for (int row = 0; row < rows && first + row < count; ++row) {
+        const int idx = first + row;
+        const auto& p = addFriendResults_[static_cast<size_t>(idx)];
+        const ui::Rect rr = addFriendResultRow(modal, row);
+        const bool focused = (addFriendFocus_ == idx + 2);
+        canvas.fillRect(rr, focused ? kRowFocusBg : kRowBg, 10);
+        canvas.strokeRect(rr, focused ? kBorderFocus : kBorderMuted, focused ? 2 : 1, 10);
+        if (static_cast<size_t>(idx) < addFriendPortraits_.size()) {
+            canvas.drawImage(addFriendPortraits_[static_cast<size_t>(idx)], rr.x + 10, rr.y + 7,
+                             p.online ? 255 : 165);
+        }
+        const ui::Rect actBtn = addFriendResultActionBtn(rr);
+        const int textMaxW = std::max(80, actBtn.x - rr.x - 76);
+        fonts_.bold.drawTruncated(canvas, p.name, rr.x + 62, rr.y + 9, 17, textMaxW, kTextPrimary);
+        fonts_.semibold.drawTruncated(canvas, formatLastSeenText(p.online, p.lastSeenSec), rr.x + 62, rr.y + 32,
+                                      13, textMaxW, p.online ? kEmerald : kTextSecondary);
+        const char* btnLbl = p.relation == "friend" ? loftText("Já é amigo")
+                           : p.relation == "outgoing" ? loftText("Pendente")
+                           : p.relation == "incoming" ? loftText("Aceitar")
+                                                      : loftText("Adicionar");
+        const ui::Color accent = p.relation == "friend" ? kBorderMuted
+                               : p.relation == "outgoing" ? kGold
+                                                          : kEmerald;
+        drawPillButton(canvas, fonts_, actBtn, btnLbl, focused, accent);
+    }
+    const bool kb = ui::g_keyboardHints.load();
+    const std::string hint = kb ? loftText("Enter Buscar/Adicionar  •  Esc Fechar")
+                                : ui::formatPromptText(loftText("[X] Buscar/Adicionar  •  [Quadrado] Teclado  •  [O] Voltar"));
+    fonts_.semibold.drawTruncated(canvas, hint, modal.x + 28, modal.y + modal.h - 36, 14,
+                                  modal.w - 56, kTextSecondary);
 }
 
 void LoftScreen::renderSettingsModal(ui::Canvas& canvas) {

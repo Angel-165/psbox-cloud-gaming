@@ -297,6 +297,7 @@ public:
     void joinFriend(std::string xuid);
     bool idle() const { return phase_ == Phase::Idle && !request_.joinable() && closeCode_.empty(); }
     bool acceptingFriends() const { return friendsOnly_ && phase_ != Phase::Connected; }
+    bool activeOpenRoom() const { return hosting_ && !friendsOnly_ && !code_.empty() && phase_ != Phase::Idle; }
     void close();
     void watch();
     void tick();
@@ -1707,12 +1708,42 @@ void tickLoftRtc() {
         bool refresh = true;
         uint64_t retryAt = 0;
         uint64_t listenAt = 0;
+        std::set<std::string> seenPendingRequests;
+        std::set<std::string> seenInvites;
+    };
+    struct FriendActionItem {
+        std::string action;
+        std::string account;
+        std::string friendXuid;
+        std::string friendName;
+        json::Value payload;
+    };
+    struct FriendActionRunner {
+        std::mutex mutex;
+        std::deque<FriendActionItem> queue;
+        platform::Thread worker;
+        std::atomic<bool> ready{false};
+        FriendActionItem current;
+        json::Value reply;
+        std::string pendingInviteXuid;
+        std::string pendingInviteName;
+        std::string pendingInviteAccount;
     };
     // Signaling workers may still be in a bounded request when the application stops.
     static auto& friends = *new FriendRequests;
+    static auto& friendActions = *new FriendActionRunner;
     auto& rtc = room();
     auto* loft = g_ui && (g_ui->screen() == ui::Screen::Loft || g_ui->isLoftTvActive())
         ? g_ui->loftScreen() : nullptr;
+    auto enqueueFriendAction = [&](std::string action, json::Value payload,
+                                   std::string friendXuid = {}, std::string friendName = {}) {
+        const std::string acc = activeLoftAccountId();
+        if (acc.empty()) return;
+        payload.set("action", action);
+        std::lock_guard<std::mutex> lock(friendActions.mutex);
+        friendActions.queue.push_back({std::move(action), acc, std::move(friendXuid),
+                                       std::move(friendName), std::move(payload)});
+    };
     if (loft && !loft->onCreateLoftRoom) {
         loft->onCreateLoftRoom = [](std::string password) { passcode = std::move(password); command = Command::Create; };
         loft->onJoinLoftRoom = [](std::string code, std::string password) {
@@ -1726,6 +1757,35 @@ void tickLoftRtc() {
         loft->onJoinLoftFriend = [](std::string xuid) {
             invite = std::move(xuid);
             command = Command::JoinFriend;
+        };
+        loft->onInviteLoftFriend = [&rtc, enqueueFriendAction](std::string friendXuid, std::string friendName) {
+            if (rtc.activeOpenRoom()) {
+                json::Value payload = json::Value::object();
+                payload.set("friend", friendXuid);
+                enqueueFriendAction("invite_friend", std::move(payload), std::move(friendXuid), std::move(friendName));
+            } else {
+                friendActions.pendingInviteXuid = std::move(friendXuid);
+                friendActions.pendingInviteName = std::move(friendName);
+                friendActions.pendingInviteAccount = activeLoftAccountId();
+                passcode.clear();
+                command = Command::Create;
+            }
+        };
+        loft->onSearchLoftPlayers = [enqueueFriendAction](std::string query) {
+            json::Value payload = json::Value::object();
+            payload.set("query", std::move(query));
+            enqueueFriendAction("search_players", std::move(payload));
+        };
+        loft->onAddLoftFriend = [enqueueFriendAction](std::string targetXuid) {
+            json::Value payload = json::Value::object();
+            payload.set("friend", targetXuid);
+            enqueueFriendAction("add_friend", std::move(payload), std::move(targetXuid));
+        };
+        loft->onRespondLoftFriend = [enqueueFriendAction](std::string fromXuid, bool accept) {
+            json::Value payload = json::Value::object();
+            payload.set("friend", fromXuid);
+            payload.set("accept", accept);
+            enqueueFriendAction("respond_friend", std::move(payload), std::move(fromXuid));
         };
         loft->onAllowLoftFriendsChanged = [](bool allow) {
             friends.requested = allow;
@@ -1742,10 +1802,99 @@ void tickLoftRtc() {
         friends.requested.reset();
         friends.refresh = true;
         friends.retryAt = friends.listenAt = 0;
+        friends.seenPendingRequests.clear();
+        friends.seenInvites.clear();
+        friendActions.pendingInviteXuid.clear();
+        friendActions.pendingInviteName.clear();
+        friendActions.pendingInviteAccount.clear();
         if (loft) {
             loft->setAllowLoftFriends(false);
             loft->setLoftFriends({});
         }
+    }
+    if (friendActions.worker.joinable() && friendActions.ready.load(std::memory_order_acquire)) {
+        friendActions.worker.join();
+        const auto doneItem = std::move(friendActions.current);
+        auto reply = std::move(friendActions.reply);
+        friendActions.reply = {};
+        if (loft && doneItem.account == xuid) {
+            const bool ok = reply["ok"].asBool();
+            if (doneItem.action == "search_players") {
+                if (ok) {
+                    std::vector<loft::LoftPlayerSearchResult> results;
+                    for (const auto& row : reply["players"].items()) {
+                        loft::LoftPlayerSearchResult r;
+                        r.xuid = row["xuid"].str();
+                        r.name = row["name"].str();
+                        if (r.xuid.empty() || r.name.empty()) continue;
+                        r.avatar = readPeerAppearance(row["avatar"]);
+                        r.online = row["online"].asBool();
+                        r.lastSeenSec = row["lastSeenSec"].asInt(0);
+                        r.relation = row["relation"].str("none");
+                        results.push_back(std::move(r));
+                    }
+                    loft->setLoftPlayerSearchResults(std::move(results));
+                } else {
+                    loft->setLoftPlayerSearchResults({}, loft::loftText("Não foi possível buscar jogadores agora."));
+                }
+            } else if (doneItem.action == "add_friend") {
+                if (ok) {
+                    const std::string st = reply["status"].str();
+                    loft->notifyLoftFriendActionResult(true, st == "accepted"
+                        ? loft::loftText("Agora vocês são amigos!")
+                        : loft::loftText("Pedido de amizade enviado!"));
+                    friends.refresh = true;
+                    friends.retryAt = 0;
+                } else {
+                    loft->notifyLoftFriendActionResult(false, loft::loftText("Não foi possível enviar o pedido."));
+                }
+            } else if (doneItem.action == "respond_friend") {
+                if (ok) {
+                    const bool accepted = reply["accepted"].asBool();
+                    loft->notifyLoftFriendActionResult(true, accepted
+                        ? loft::loftText("Pedido de amizade aceito!")
+                        : loft::loftText("Pedido de amizade rejeitado."));
+                    friends.refresh = true;
+                    friends.retryAt = 0;
+                } else {
+                    loft->notifyLoftFriendActionResult(false, loft::loftText("Não foi possível responder ao pedido."));
+                }
+            } else if (doneItem.action == "invite_friend") {
+                if (ok) {
+                    const std::string target = doneItem.friendName.empty() ? std::string("amigo") : doneItem.friendName;
+                    loft->notifyLoftFriendActionResult(true, loft::loftFormatText("Convite enviado para %1!", target));
+                } else {
+                    loft->notifyLoftFriendActionResult(false, loft::loftText("Não foi possível enviar o convite."));
+                }
+            }
+        }
+    }
+    if (!friendActions.worker.joinable() && !xuid.empty() && loftRtcAccountReady()) {
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lock(friendActions.mutex);
+            if (!friendActions.queue.empty()) {
+                friendActions.current = std::move(friendActions.queue.front());
+                friendActions.queue.pop_front();
+                have = true;
+            }
+        }
+        if (have) {
+            auto payload = friendActions.current.payload;
+            friendActions.ready.store(false, std::memory_order_relaxed);
+            platform::startThread(friendActions.worker, [payload = std::move(payload)] {
+                friendActions.reply = requestLoftRtc(payload);
+                friendActions.ready.store(true, std::memory_order_release);
+            });
+        }
+    }
+    if (!friendActions.pendingInviteXuid.empty() && friendActions.pendingInviteAccount == xuid && rtc.activeOpenRoom()) {
+        json::Value payload = json::Value::object();
+        payload.set("friend", friendActions.pendingInviteXuid);
+        enqueueFriendAction("invite_friend", std::move(payload),
+                            std::exchange(friendActions.pendingInviteXuid, {}),
+                            std::exchange(friendActions.pendingInviteName, {}));
+        friendActions.pendingInviteAccount.clear();
     }
     if (friends.worker.joinable() && friends.ready.load(std::memory_order_acquire)) {
         friends.worker.join();
@@ -1758,8 +1907,27 @@ void tickLoftRtc() {
                 for (const auto& row : friends.reply["friends"].items()) {
                     const auto friendXuid = row["xuid"].str();
                     if (friendXuid.empty() || row["gamertag"].asString().empty()) continue;
-                    rows.push_back({friendXuid, row["gamertag"].str(), readPeerAppearance(row["avatar"]),
-                                    row["online"].asBool(), row["joinable"].asBool()});
+                    loft::LoftFriendVisit item;
+                    item.xuid = friendXuid;
+                    item.gamertag = row["gamertag"].str();
+                    item.avatar = readPeerAppearance(row["avatar"]);
+                    item.online = row["online"].asBool();
+                    item.joinable = row["joinable"].asBool();
+                    item.lastSeenSec = row["lastSeenSec"].asInt(0);
+                    item.pendingIncoming = row["pendingIncoming"].asBool();
+                    item.invitedYou = row["invitedYou"].asBool();
+                    item.inRoom = row["inRoom"].asBool();
+                    if (item.pendingIncoming && friends.seenPendingRequests.insert(item.xuid).second) {
+                        loft->notifyLoftFriendActionResult(true,
+                            loft::loftFormatText("Novo pedido de amizade de %1!", item.gamertag));
+                    }
+                    if (item.invitedYou && friends.seenInvites.insert(item.xuid).second) {
+                        loft->notifyLoftFriendActionResult(true,
+                            loft::loftFormatText("%1 convidou você para o Loft!", item.gamertag));
+                    } else if (!item.invitedYou) {
+                        friends.seenInvites.erase(item.xuid);
+                    }
+                    rows.push_back(std::move(item));
                 }
                 loft->setLoftFriends(std::move(rows));
             }
@@ -1768,19 +1936,20 @@ void tickLoftRtc() {
         }
         friends.reply = {};
     }
-    if (loft && !friends.worker.joinable() && now >= friends.retryAt && xboxFriends && loftRtcAccountReady()) {
+    if (loft && !friends.worker.joinable() && now >= friends.retryAt && !xuid.empty() && loftRtcAccountReady()) {
         json::Value payload = json::Value::object();
         std::string action;
-        if (friends.requested.has_value() || !friends.allowed.has_value()) {
+        if (xboxFriends && (friends.requested.has_value() || !friends.allowed.has_value())) {
             action = "visit_preference";
             if (friends.requested) payload.set("allow", *std::exchange(friends.requested, std::nullopt));
-        } else if (friends.refresh || *friends.allowed || loft->mode() == loft::LoftScreen::Mode::Multiplayer) {
+        } else if (friends.refresh || (xboxFriends && friends.allowed.value_or(false)) ||
+                   loft->mode() == loft::LoftScreen::Mode::Multiplayer) {
             action = "friends";
             friends.refresh = false;
         }
         if (!action.empty()) {
             friends.action = action;
-            friends.retryAt = now + (action == "friends" ? 30000 : 5000);
+            friends.retryAt = now + (action == "friends" ? (loft->mode() == loft::LoftScreen::Mode::Multiplayer ? 10000 : 30000) : 5000);
             payload.set("action", action);
             friends.ready.store(false, std::memory_order_relaxed);
             platform::startThread(friends.worker, [payload = std::move(payload)] {

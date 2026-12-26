@@ -13107,6 +13107,194 @@ static void testLoftTvQueuePreviewAndReturn() {
     ui::setLanguage(prevLang);
 }
 
+static void testLoftFriendsSystemAndAddModal() {
+    const auto prevLang = ui::language();
+    ui::setLanguage(ui::Language::PortugueseBR);
+
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    loft::LoftScreen screen(fonts);
+    const std::string profPath = "/tmp/psbox_test_loft_friends.json";
+    std::remove(profPath.c_str());
+    screen.open(profPath, "HostLoft", false);
+
+    std::string respondedXuid;
+    bool respondedAccept = false;
+    std::string joinedXuid;
+    std::string invitedXuid;
+    std::string invitedName;
+    std::string searchedQuery;
+    std::string addedXuid;
+
+    screen.onCreateLoftRoom = [](std::string) {};
+    screen.onJoinLoftRoom = [](std::string, std::string) {};
+    screen.onRespondLoftFriend = [&](std::string xuid, bool accept) {
+        respondedXuid = std::move(xuid);
+        respondedAccept = accept;
+    };
+    screen.onJoinLoftFriend = [&](std::string xuid) {
+        joinedXuid = std::move(xuid);
+    };
+    screen.onInviteLoftFriend = [&](std::string xuid, std::string name) {
+        invitedXuid = std::move(xuid);
+        invitedName = std::move(name);
+    };
+    screen.onSearchLoftPlayers = [&](std::string query) {
+        searchedQuery = std::move(query);
+    };
+    screen.onAddLoftFriend = [&](std::string xuid) {
+        addedXuid = std::move(xuid);
+    };
+
+    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    std::vector<loft::LoftFriendVisit> friends;
+    {
+        loft::LoftFriendVisit f;
+        f.xuid = "pedro1";
+        f.gamertag = "PedroOff";
+        f.online = false;
+        f.lastSeenSec = nowSec - 7200;
+        friends.push_back(f);
+    }
+    {
+        loft::LoftFriendVisit f;
+        f.xuid = "sofia1";
+        f.gamertag = "SofiaOnline";
+        f.online = true;
+        f.joinable = false;
+        f.lastSeenSec = nowSec - 15;
+        friends.push_back(f);
+    }
+    {
+        loft::LoftFriendVisit f;
+        f.xuid = "lucas1";
+        f.gamertag = "LucasKart";
+        f.online = true;
+        f.joinable = true;
+        f.invitedYou = true;
+        f.inRoom = true;
+        f.lastSeenSec = nowSec - 5;
+        friends.push_back(f);
+    }
+    {
+        loft::LoftFriendVisit f;
+        f.xuid = "req1";
+        f.gamertag = "MayaLoft";
+        f.online = true;
+        f.pendingIncoming = true;
+        f.lastSeenSec = nowSec - 60;
+        friends.push_back(f);
+    }
+    screen.setLoftFriends(friends);
+    screen.setMode(loft::LoftScreen::Mode::Multiplayer);
+
+    CHECK(screen.loftFriendsVisible());
+    CHECK(screen.visibleFilteredFriendCount() == 4);
+
+    // Render main Multiplayer friends screen (MayaLoft pending request pinned at top row 0)
+    ui::Canvas canvas(1920, 1080);
+    screen.update(1000);
+    screen.render(canvas, 1000);
+    CHECK(canvasVaried(canvas));
+    if (const char* dir = std::getenv("PSBOX_DUMP_LOFT_FRIENDS"); dir && dir[0]) {
+        writeCanvasPpmForTest(canvas, std::string(dir) + "/loft_multiplayer_friends.ppm");
+    }
+
+    // Multiplayer box @ 1920x1080: {400, 158, 1120, 770}
+    // Search: {428, 356, 840, 48}; Add: {1282, 356, 210, 48}
+    // Viewport: {428, 418, 1064, 462}; Row 0: {436, 426, 1048, 58}
+    // Accept: {1240, 436, 112, 38}; Reject: {1362, 436, 112, 38}
+    CHECK(screen.handlePointer(1296, 455, true));
+    CHECK(respondedXuid == "req1");
+    CHECK(respondedAccept);
+
+    respondedXuid.clear();
+    CHECK(screen.handlePointer(1418, 455, true));
+    CHECK(respondedXuid == "req1");
+    CHECK(!respondedAccept);
+
+    // Row 2 is SofiaOnline (online, not joinable) -> clicking row/action invites to Loft
+    CHECK(screen.handlePointer(1400, 426 + 128 + 29, true));
+    CHECK(invitedXuid == "sofia1");
+    CHECK(invitedName == "SofiaOnline");
+
+    // Row 1 is LucasKart (invitedYou + joinable) -> clicking row/action joins without PIN
+    CHECK(screen.handlePointer(1400, 426 + 64 + 29, true));
+    CHECK(joinedXuid == "lucas1");
+    // Simulate connection finishing/cancelling so modal is interactive again
+    screen.setLoftRoomStatus("", false);
+
+    // Filter friends by typing "lucas" inside search input {428, 356, 840, 48}
+    CHECK(screen.handlePointer(600, 380, true));
+    CHECK(screen.wantsTextInput());
+    screen.typeText("lucas");
+    CHECK(screen.friendFilterQuery() == "lucas");
+    CHECK(screen.visibleFilteredFriendCount() == 1);
+
+    // Clear filter via clear button {1226, 362, 36, 36}
+    CHECK(screen.handlePointer(1244, 380, true));
+    CHECK(screen.friendFilterQuery().empty());
+    CHECK(screen.visibleFilteredFriendCount() == 4);
+
+    // Open "+ Adicionar" modal via button {1282, 356, 210, 48}
+    CHECK(screen.handlePointer(1387, 380, true));
+    CHECK(screen.isAddFriendModalOpen());
+
+    // Type "Ana" in modal input {608, 364, 534, 48} and click "Buscar" {1156, 364, 156, 48}
+    CHECK(screen.wantsTextInput());
+    screen.typeText("Ana");
+    CHECK(screen.handlePointer(1234, 388, true));
+    CHECK(searchedQuery == "Ana");
+
+    // Populate search results with 3 states: none, outgoing, friend
+    std::vector<loft::LoftPlayerSearchResult> results;
+    {
+        loft::LoftPlayerSearchResult r;
+        r.xuid = "ana1";
+        r.name = "AnaRunner";
+        r.online = true;
+        r.relation = "none";
+        results.push_back(r);
+    }
+    {
+        loft::LoftPlayerSearchResult r;
+        r.xuid = "ana2";
+        r.name = "AnaPro";
+        r.online = false;
+        r.lastSeenSec = nowSec - 1800;
+        r.relation = "outgoing";
+        results.push_back(r);
+    }
+    {
+        loft::LoftPlayerSearchResult r;
+        r.xuid = "ana3";
+        r.name = "AnaFriend";
+        r.online = true;
+        r.relation = "friend";
+        results.push_back(r);
+    }
+    screen.setLoftPlayerSearchResults(results);
+
+    ui::Canvas modalCanvas(1920, 1080);
+    screen.render(modalCanvas, 1016);
+    CHECK(canvasVaried(modalCanvas));
+    if (const char* dir = std::getenv("PSBOX_DUMP_LOFT_FRIENDS"); dir && dir[0]) {
+        writeCanvasPpmForTest(modalCanvas, std::string(dir) + "/loft_add_friend_modal.ppm");
+    }
+
+    // Click row 0 ("AnaRunner", relation="none") -> triggers onAddLoftFriend("ana1")
+    CHECK(screen.handlePointer(1230, 464, true));
+    CHECK(addedXuid == "ana1");
+
+    // Esc closes Add Friend modal first (keeping Multiplayer open)
+    screen.handleInput(ui::NavInput{.back = true});
+    CHECK(!screen.isAddFriendModalOpen());
+    CHECK(screen.mode() == loft::LoftScreen::Mode::Multiplayer);
+
+    std::remove(profPath.c_str());
+    ui::setLanguage(prevLang);
+}
+
 void runLoftTests() {
     testCardGameLocalization();
     testPokerEconomyStakesAndDualScreen();
@@ -13194,4 +13382,5 @@ void runLoftTests() {
     testTcgLoftRoomVersusAndSpectators();
     testKartVersusEmptyModalAndOnlineLobbyRedesign();
     testLoftTvQueuePreviewAndReturn();
+    testLoftFriendsSystemAndAddModal();
 }
