@@ -132,6 +132,8 @@ public:
     double lastQp() const { return lastQp_; }
     // Whether hardware acceleration is currently active.
     bool isHardware() const { return isHw_; }
+    // Whether FFmpeg Vulkan Video hardware decoding is currently active.
+    bool isVulkanHw() const;
     // The hardware path's last decode() (measurements only): the decoder's
     // own decode and flush calls, and the QP parse before them (-1 when the
     // frame was not parsed).

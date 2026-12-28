@@ -317,6 +317,7 @@ void setStage(const char* stage) {
 }
 
 static std::atomic<bool> g_suspended{false};
+static std::atomic<uint64_t> g_resumeCount{0};
 static std::atomic<const char*> g_step{"init"};
 
 void setStep(const char* step) {
@@ -339,6 +340,10 @@ bool isSuspended() {
     return g_suspended.load(std::memory_order_relaxed);
 }
 
+uint64_t resumeCount() {
+    return g_resumeCount.load(std::memory_order_acquire);
+}
+
 void startWatchdog(uint32_t stallMs) {
     heartbeat();
     std::thread([stallMs] {
@@ -350,6 +355,7 @@ void startWatchdog(uint32_t stallMs) {
             if (now - last > 5000) {
                 XC_LOGI("crash guard: the app was suspended for %llu ms (rest mode)",
                         static_cast<unsigned long long>(now - last));
+                g_resumeCount.fetch_add(1, std::memory_order_release);
                 heartbeat();
                 last = now;
                 continue;

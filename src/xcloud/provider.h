@@ -100,13 +100,15 @@ struct GfnLinkedStoreInfo {
     int syncedGames = 0;           // from accountSyncingData.totalNumberOfSyncedGfnGames
     std::string syncDate;
     int64_t expiresIn = 0;         // 0 or -1 = no expiry; < -1 = expired
+    bool syncSupported = true;     // false for SSO-only storefronts (e.g. Epic Games on GFN)
 
     bool operator==(const GfnLinkedStoreInfo& o) const {
         return store == o.store && alsPlatform == o.alsPlatform && displayName == o.displayName &&
                linked == o.linked && linkingSupported == o.linkingSupported &&
                userDisplayName == o.userDisplayName && userIdentifier == o.userIdentifier &&
                syncState == o.syncState && syncedGames == o.syncedGames &&
-               syncDate == o.syncDate && expiresIn == o.expiresIn;
+               syncDate == o.syncDate && expiresIn == o.expiresIn &&
+               syncSupported == o.syncSupported;
     }
     bool operator!=(const GfnLinkedStoreInfo& o) const { return !(*this == o); }
 };

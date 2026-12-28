@@ -165,6 +165,7 @@ std::vector<provider::GfnLinkedStoreInfo> fallbackStoreDetailsFromSlugs(
         info.alsPlatform = m.als;
         info.displayName = m.label;
         info.linkingSupported = true;
+        info.syncSupported = gfn::isStoreSyncSupported(m.store);
         info.linked = std::find(linkedSlugs.begin(), linkedSlugs.end(), m.store) != linkedSlugs.end();
         out.push_back(std::move(info));
     }
@@ -404,6 +405,7 @@ bool signInGfnInteractive(auth::GfnAuthManager& gfnAm) {
     }
 
     auto onCode = [](const std::string& code, const std::string& url) {
+        if (g_cancel.load()) return;
         g_ui->showSignInProvider(provider::ProviderKind::GeForceNow, code, url);
     };
     const bool ok = gfnAm.signIn(onCode, err, &g_cancel, !shell::caps().console, preferredProvider);
@@ -725,7 +727,9 @@ std::string friendlyDeviceList(const std::vector<std::string>& kinds) {
 }
 
 const char* dnsLookupMessage() {
-    return ui::tr(platform::isPS4() ? ui::Str::DnsLookupFailedPs4 : ui::Str::DnsBlockedNanoDns);
+    if (platform::isPS5()) return ui::tr(ui::Str::DnsBlockedNanoDns);
+    if (platform::isPS4()) return ui::tr(ui::Str::DnsLookupFailedPs4);
+    return ui::tr(ui::Str::DnsLookupFailedGeneric);
 }
 
 bool isDnsOrSinkholeError(const std::string& err) {
@@ -750,6 +754,7 @@ void signInAndLoad(auth::AuthManager& am, xcloud::GssvClient& gssv) {
     }
     std::string err;
     auto onCode = [](const auth::DeviceCode& dc) {
+        if (g_cancel.load()) return;
         g_ui->showSignInProvider(provider::ProviderKind::XboxCloud, dc.userCode, dc.verificationUri);
     };
     std::string country;
@@ -1408,6 +1413,7 @@ void worker() {
                         const auto storesToSync = gfnAm.profile().linkedStores;
                         for (const auto& st : storesToSync) {
                             if (g_cancel || g_quit) break;
+                            if (!gfn::isStoreSyncSupported(st)) continue;
                             std::string syncErr;
                             client.syncStoreLibrary(gfnAm.profile().alsToken(), st, syncErr, &g_cancel, 5000);
                         }
@@ -1587,8 +1593,13 @@ void worker() {
 
                 gfn::GfnClient client(gfnAm.endpoints(), gfnAm.profile());
                 std::vector<std::string> storesToSync;
+                std::string unsupportedMsg;
                 if (!targetStore.empty()) {
-                    storesToSync.push_back(targetStore);
+                    if (!gfn::isStoreSyncSupported(targetStore)) {
+                        unsupportedMsg = ui::tr(ui::Str::GfnStoreSyncUnsupported);
+                    } else {
+                        storesToSync.push_back(targetStore);
+                    }
                 } else {
                     std::vector<std::string> fetchedStores;
                     std::vector<provider::GfnLinkedStoreInfo> fetchedDetails;
@@ -1597,7 +1608,21 @@ void worker() {
                     if (client.fetchUserAccountStores(alsTok, fetchedStores, storesErr, &syncedGames, &fetchedDetails)) {
                         gfnAm.setLinkedStoreDetails(fetchedDetails);
                     }
-                    storesToSync = gfnAm.profile().linkedStores;
+                    for (const auto& st : gfnAm.profile().linkedStores) {
+                        if (gfn::isStoreSyncSupported(st)) {
+                            storesToSync.push_back(st);
+                        }
+                    }
+                }
+
+                if (!unsupportedMsg.empty()) {
+                    updateAccountStatus([&](AccountStatusSnapshot& s) {
+                        s.gfnStoreLink = provider::GfnStoreLinkStatus{};
+                        s.gfnStoreLink.error = unsupportedMsg;
+                    });
+                    syncUiAccountStatus();
+                    platform::notify(unsupportedMsg);
+                    break;
                 }
 
                 std::string lastErr;

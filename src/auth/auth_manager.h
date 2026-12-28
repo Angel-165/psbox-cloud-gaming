@@ -84,6 +84,7 @@ public:
     using DeviceCodeCallback = std::function<void(const DeviceCode&)>;
 
     explicit AuthManager(std::string storePath, MsaConfig cfg = {});
+    ~AuthManager();
 
     bool hasStoredAccount() const { return !tokens_.refreshToken.empty(); }
     // The last signIn() went through (until signOut()).

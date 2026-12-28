@@ -337,7 +337,11 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
         gameKey_ = gameProfileKey(tile.productId, tile.titleId);
         isGfnStream_ = (tile.provider == provider::ProviderKind::GeForceNow);
         menu_.setGfnStream(isGfnStream_);
-        mouseKeyboard_ = tile.mouseKeyboard && !tile.homeConsole;
+        mouseKeyboard_ = (tile.mouseKeyboard || isGfnStream_) && !tile.homeConsole;
+        menu_.setMouseKeyboard(mouseKeyboard_);
+        virtualMouse_ = false;
+        ctrlMouse_ = {};
+        menu_.setVirtualMouse(false);
         touchMouse_ = {};
 
         std::lock_guard<std::mutex> settingsLock(g_settingsMutex);
@@ -1088,6 +1092,17 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
                 overlaySeq_ = 0;
                 break;
             }
+            case ui::MenuAction::VirtualMouseToggle:
+                virtualMouse_ = menu_.virtualMouse();
+                platform::notify(ui::tr(virtualMouse_ ? ui::Str::VirtualMouseOnToast : ui::Str::VirtualMouseOffToast),
+                                 virtualMouse_ ? "controller mouse on" : "controller mouse off");
+                if (virtualMouse_) {
+                    menu_.close();
+                    padReleased_ = false;
+                    g_player->requestKeyframe();
+                }
+                overlaySeq_ = 0;
+                break;
             case ui::MenuAction::VibrationToggle: {
                 bool vib = menu_.vibrationEnabled();
                 input::setVibrationEnabled(vib);
@@ -1123,6 +1138,12 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
         } else {
             if (touchMouse_.prevButtons != 0) touchKbm.moved = true;  // let go of any held touchpad mouse button
             touchMouse_ = {};
+        }
+        input::KbmInput ctrlKbm;
+        if (virtualMouse_ && !menu_.isOpen() && g_keyboardFor.empty() && !menuCombo) {
+            input::controllerAsMouse(pad, platform::nowMs(), ctrlMouse_, ctrlKbm);
+        } else {
+            input::releaseControllerMouse(ctrlMouse_, ctrlKbm);
         }
         // Touchpad click left / click right action resolution
         input::TouchpadAction clickAct = (touchLastX_ >= 0.5f) ? touchpadShortcuts_.clickRight : touchpadShortcuts_.clickLeft;
@@ -1167,7 +1188,7 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
         // A menu a USB controller opened is that controller's: player 1 plays on.
         if ((menu_.isOpen() && menuUsbOwner_ < 0) || !g_keyboardFor.empty()) padReleased_ = false;
         else if (!held) padReleased_ = true;
-        if (!padReleased_ || menuCombo) sent = input::ControllerState{};
+        if (!padReleased_ || menuCombo || virtualMouse_) sent = input::ControllerState{};
         else if (!menu_.isOpen() && !touchDrag) {
             if (pad.btnTouchpad && input::isTouchpadButtonAction(clickAct) && clickAct != input::TouchpadAction::View) {
                 input::applyTouchpadButtonAction(sent, clickAct);
@@ -1261,7 +1282,7 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
             if (!pad.touching) swipe_.fired = false;
             else if (pad.btnTouchpad) swipe_.fired = true;
         }
-        if (!menu_.isOpen()) {
+        if (!menu_.isOpen() && !virtualMouse_) {
             input::ControllerState vpad0;
             bool vconn0 = false;
             if (virtualGamepadState(0, vpad0, vconn0) && vconn0) {
@@ -1318,29 +1339,52 @@ void StreamScreen::update(const input::ControllerState& pad, ui::NavInput nav, b
             // Added to that player's pad in the loop below.
         }
         if (kbSlot >= 0 && !menu_.isOpen()) {
-            if (touchKbm.moved) g_player->sendKbm(touchKbm);
+            input::KbmInput combined = touchKbm;
+            combined.dx += ctrlKbm.dx;
+            combined.dy += ctrlKbm.dy;
+            combined.wheel += ctrlKbm.wheel;
+            combined.buttons |= ctrlKbm.buttons;
+            combined.moved |= ctrlKbm.moved;
+            combined.keys = ctrlKbm.keys;
+            for (const auto& k : combined.keys) {
+                auto at = std::find(keysInGame_.begin(), keysInGame_.end(), k.vk);
+                if (k.pressed && at == keysInGame_.end()) keysInGame_.push_back(k.vk);
+                if (!k.pressed && at != keysInGame_.end()) keysInGame_.erase(at);
+            }
+            if (combined.moved || !combined.keys.empty()) g_player->sendKbm(combined);
         } else if (!menu_.isOpen()) {
-        // USB keyboard and mouse (plus the touchpad mouse in MKB games):
+        // USB keyboard and mouse (plus the touchpad / virtual controller mouse):
         // straight to the game while the app's menu is closed; F12 is the app's.
             input::KbmInput toGame = kbm_;
             toGame.keys.erase(std::remove_if(toGame.keys.begin(), toGame.keys.end(),
                                              [](const input::KeyEvent& k) { return k.vk == input::kVkAppMenu || k.vk == 0x24 || k.vk == input::kVkAndroidBack; }),
                               toGame.keys.end());
+            for (const auto& k : ctrlKbm.keys) toGame.keys.push_back(k);
             for (const auto& k : toGame.keys) {
                 auto at = std::find(keysInGame_.begin(), keysInGame_.end(), k.vk);
                 if (k.pressed && at == keysInGame_.end()) keysInGame_.push_back(k.vk);
                 if (!k.pressed && at != keysInGame_.end()) keysInGame_.erase(at);
             }
-            toGame.dx += touchKbm.dx;
-            toGame.dy += touchKbm.dy;
-            toGame.wheel += touchKbm.wheel;
-            toGame.buttons |= touchKbm.buttons;
-            toGame.moved |= touchKbm.moved;
+            toGame.dx += touchKbm.dx + ctrlKbm.dx;
+            toGame.dy += touchKbm.dy + ctrlKbm.dy;
+            toGame.wheel += touchKbm.wheel + ctrlKbm.wheel;
+            toGame.buttons |= touchKbm.buttons | ctrlKbm.buttons;
+            toGame.moved |= touchKbm.moved || ctrlKbm.moved;
             g_player->sendKbm(toGame);
-        } else if (!keysInGame_.empty() || touchKbm.moved) {
-            // The menu opened with keys or a touchpad mouse button down: let go of them.
+        } else if (!keysInGame_.empty() || touchKbm.moved || ctrlKbm.moved || !ctrlKbm.keys.empty()) {
+            // The menu opened with keys or a touchpad/controller mouse button down: let go of them.
             input::KbmInput release = touchKbm;
-            for (uint8_t vk : keysInGame_) release.keys.push_back({vk, false});
+            release.dx += ctrlKbm.dx;
+            release.dy += ctrlKbm.dy;
+            release.wheel += ctrlKbm.wheel;
+            release.buttons |= ctrlKbm.buttons;
+            release.moved |= ctrlKbm.moved;
+            release.keys = ctrlKbm.keys;
+            for (uint8_t vk : keysInGame_) {
+                const bool already = std::any_of(release.keys.begin(), release.keys.end(),
+                                                 [vk](const input::KeyEvent& k) { return k.vk == vk && !k.pressed; });
+                if (!already) release.keys.push_back({vk, false});
+            }
             keysInGame_.clear();
             g_player->sendKbm(release);
         }
@@ -1765,6 +1809,11 @@ void StreamScreen::idle() {
         for (bool& a : padUsbOnly_) a = false;
         menuUsbOwner_ = pendingUsbMenu_ = -1;
         overlayPlayer_ = nullptr;
+        virtualMouse_ = false;
+        ctrlMouse_ = {};
+        menu_.setVirtualMouse(false);
+        menu_.setMouseKeyboard(false);
+        keysInGame_.clear();
         std::lock_guard<std::mutex> lock(g_settingsMutex);
         input::setDeadzone(g_settings.deadzoneLeft / 100.0f, g_settings.deadzoneRight / 100.0f);
         input::setTriggerFeel(g_settings.triggerStrength, g_settings.triggerHz, g_settings.triggerResistance, g_settings.triggerPulses, g_settings.triggerProfile);

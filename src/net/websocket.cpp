@@ -326,6 +326,9 @@ private:
             err = "ssl_config_defaults: " + mbedTlsErr(rc);
             return false;
         }
+#if defined(__SWITCH__)
+        mbedtls_ssl_conf_max_tls_version(&conf_, MBEDTLS_SSL_VERSION_TLS1_2);
+#endif
         mbedtls_ssl_conf_authmode(&conf_, verifyTls_ ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
         if (verifyTls_) {
             mbedtls_ssl_conf_ca_chain(&conf_, &ca_, nullptr);

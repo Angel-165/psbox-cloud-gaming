@@ -13295,6 +13295,91 @@ static void testLoftFriendsSystemAndAddModal() {
     ui::setLanguage(prevLang);
 }
 
+void testLaunchingQueueOnlineAvatarAndOptionA() {
+    const auto prevLang = ui::language();
+    ui::setLanguage(ui::Language::PortugueseBR);
+
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+    const std::string profPath = "/tmp/psbox_test_queue_online_avatar_" + std::to_string(getpid()) + ".json";
+    std::remove(profPath.c_str());
+    app.setLoftProfilePath(profPath);
+    auto settings = app.settings();
+    settings.loftEnabled = true;
+    app.setSettings(settings);
+    app.setProfile("AvatarTester", "", "", "2535400000000099");
+
+    auto makeSnapshot = [](int64_t rev, uint32_t hairColor, uint32_t outfitColor, const std::string& sofaKey) {
+        loft::AvatarConfig av;
+        av.hairColor = hairColor;
+        av.outfitColor = outfitColor;
+        json::Value snap = json::Value::object();
+        snap.set("xuid", "2535400000000099");
+        snap.set("revision", rev);
+        snap.set("avatarConfig", loft::LoftMap::avatarJson(av));
+        json::Value placements = json::Value::array();
+        json::Value sofa = json::Value::object();
+        sofa.set("instance", "sofa-1");
+        sofa.set("item", sofaKey);
+        sofa.set("rot", 0);
+        sofa.set("x", 10);
+        sofa.set("y", 6);
+        placements.push(std::move(sofa));
+        snap.set("placements", std::move(placements));
+        return snap;
+    };
+
+    auto regionHash = [](const ui::Canvas& c, int x0, int y0, int x1, int y1) {
+        uint64_t h = 14695981039346656037ull;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                uint32_t px = c.data()[y * c.bufferWidth() + x];
+                h ^= static_cast<uint64_t>(px);
+                h *= 1099511628211ull;
+            }
+        }
+        return h;
+    };
+
+    ui::GameTile game;
+    game.titleId = "theforest";
+    game.name = "The Forest";
+
+    // Default online snapshot (without opening LoftScreen first)
+    app.setOnlineLoftSnapshot(makeSnapshot(1, ui::rgba(40, 40, 40, 255), ui::rgba(60, 120, 220, 255), "sofa_leather"), {});
+    app.showLaunching(game, "Conectando...");
+    app.setLaunchQueueStatus("Aguardando servidor GeForce NOW (posição 41)...");
+
+    ui::Canvas cDefault(1920, 1080);
+    app.render(cDefault, 2000);
+    const uint64_t hashDefault = regionHash(cDefault, 860, 600, 1060, 725);
+
+    // Non-default avatar + sofa_cream without opening LoftScreen first
+    app.setOnlineLoftSnapshot(makeSnapshot(2, ui::rgba(255, 210, 40, 255), ui::rgba(230, 50, 150, 255), "sofa_cream"), {});
+    ui::Canvas cCustom(1920, 1080);
+    app.render(cCustom, 2000);
+    const uint64_t hashCustom = regionHash(cCustom, 860, 600, 1060, 725);
+    CHECK(hashCustom != hashDefault);
+
+    // Updated revision with a new avatar invalidates the cache and redraws differently
+    app.setOnlineLoftSnapshot(makeSnapshot(3, ui::rgba(50, 240, 180, 255), ui::rgba(255, 110, 20, 255), "sofa_cream"), {});
+    ui::Canvas cUpdated(1920, 1080);
+    app.render(cUpdated, 2000);
+    const uint64_t hashUpdated = regionHash(cUpdated, 860, 600, 1060, 725);
+    CHECK(hashUpdated != hashCustom);
+
+    // Clicking the Option A pill button (centered at x=960, y=765) enters the Loft cleanly
+    CHECK(app.onMouseDown(960.0f, 765.0f, 1).action == ui::Action::None);
+    CHECK(app.screen() == ui::Screen::Loft);
+    CHECK(app.isWaitingInLoft());
+    app.closeLoft();
+
+    std::remove(profPath.c_str());
+    ui::setLanguage(prevLang);
+}
+
 void runLoftTests() {
     testCardGameLocalization();
     testPokerEconomyStakesAndDualScreen();
@@ -13383,4 +13468,5 @@ void runLoftTests() {
     testKartVersusEmptyModalAndOnlineLobbyRedesign();
     testLoftTvQueuePreviewAndReturn();
     testLoftFriendsSystemAndAddModal();
+    testLaunchingQueueOnlineAvatarAndOptionA();
 }

@@ -139,6 +139,11 @@ bool init(bool) {
             return false;
         }
     }
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+            XC_LOGW("webos display: SDL_InitSubSystem(AUDIO) failed: %s", SDL_GetError());
+        }
+    }
     g_window = SDL_CreateWindow("PSBox",
                                 SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
                                 kWidth, kHeight,

@@ -30,6 +30,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -45,6 +46,7 @@ bool g_textOn = false;            // SDL text input started (main thread)
 std::string g_typed;              // typed since takeTextInput() (main thread)
 std::function<void(const MouseEvent&)> g_mouseHandler;
 std::function<void(const TouchEvent&)> g_touchHandler;
+SDL_Cursor* g_customCursor = nullptr;
 volatile std::sig_atomic_t g_signalled = 0;
 void onSignal(int) { g_signalled = 1; }
 
@@ -336,9 +338,20 @@ void beforeShutdown() {
 #endif
     input::kbmSetCaptured(false);
     input::sdlInputShutdown();
+    if (g_customCursor) {
+        SDL_DestroyCursor(g_customCursor);
+        g_customCursor = nullptr;
+    }
 }
 
-Caps caps() { return {false, true, canSelfUpdate(), true}; }
+Caps caps() {
+    Caps c{};
+    c.openUrl = true;
+    c.selfUpdate = canSelfUpdate();
+    c.window = true;
+    c.systemPointer = true;
+    return c;
+}
 
 void setFullscreen(bool on) { display::sdlSetFullscreen(on); }
 
@@ -422,6 +435,40 @@ void setCursorVisible(bool visible) {
     s_visible = visible;
     if (visible) SDL_ShowCursor();
     else SDL_HideCursor();
+}
+
+bool cursorMetrics(float& pointsPerUnit, float& density) {
+#if defined(__ANDROID__) || defined(XC_PLATFORM_MOBILE)
+    (void)pointsPerUnit;
+    (void)density;
+    return false;
+#else
+    SDL_Window* wnd = display::sdlWindow();
+    int w = 0, h = 0;
+    if (!wnd || !SDL_GetWindowSize(wnd, &w, &h) || w <= 0 || h <= 0) return false;
+    pointsPerUnit = std::clamp(std::min(w / 1920.0f, h / 1080.0f), 0.5f, 2.0f);
+    density = std::max(1.0f, SDL_GetWindowPixelDensity(wnd));
+    return true;
+#endif
+}
+
+void setCursorImage(const uint32_t* px, int w, int h, int hot, const uint32_t* hi, int hiW, int hiH) {
+    SDL_Surface* base = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(px), w * 4);
+    if (!base) return;
+    if (hi) {
+        if (SDL_Surface* big = SDL_CreateSurfaceFrom(hiW, hiH, SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(hi), hiW * 4)) {
+            SDL_AddSurfaceAlternateImage(base, big);
+            SDL_DestroySurface(big);  // the base keeps its own reference
+        }
+    }
+    if (SDL_Cursor* cursor = SDL_CreateColorCursor(base, hot, hot)) {
+        SDL_SetCursor(cursor);
+        if (g_customCursor) SDL_DestroyCursor(g_customCursor);
+        g_customCursor = cursor;
+    } else {
+        XC_LOGW("SDL_CreateColorCursor: %s", SDL_GetError());
+    }
+    SDL_DestroySurface(base);
 }
 
 void restartOrExit() {

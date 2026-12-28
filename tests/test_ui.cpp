@@ -859,8 +859,8 @@ static void testVisibleSettingsRows() {
     noTouch.touchpad = false;
     CHECK((ids(ui::visibleGameSettingsRows(noTouch, true, true)) == std::vector<int>{0, 4, 8, 15, 14, 18, 1, 2, 3, 5, 6, 16, 7, 12, 11, 9, 10}));
     auto game = ui::visibleGameSettingsRows(pc, false);
-    CHECK((ids(game) == std::vector<int>{0, 4, 15, 14, 18, 5, 7, 11, 9}));
-    CHECK((groups(game) == std::vector<bool>{false, true, false, false, false, true, false, false, false}));
+    CHECK((ids(game) == std::vector<int>{0, 4, 15, 14, 5, 7, 11, 9}));
+    CHECK((groups(game) == std::vector<bool>{false, true, false, false, true, false, false, false}));
     // How far down the autoplay tests walk to each row (autoplay.cpp's downsTo).
     CHECK(ui::settingsRowPosition(ps5, 28) == 1);
     CHECK(ui::settingsRowPosition(ps5, ui::kAccountCenterSetting) == 2);
@@ -896,7 +896,7 @@ static void testPadGlyphs() {
     CHECK(ui::glyphStyleFor(PadKind::DualShock4) == GlyphStyle::PlayStation);
     CHECK(ui::glyphStyleFor(PadKind::None) == GlyphStyle::PlayStation);
     CHECK(ui::glyphStyleFor(PadKind::Xbox) == GlyphStyle::Xbox);
-    CHECK(ui::glyphStyleFor(PadKind::Switch) == GlyphStyle::Xbox);
+    CHECK(ui::glyphStyleFor(PadKind::Switch) == GlyphStyle::Switch);
     CHECK(ui::glyphStyleFor(PadKind::Generic) == GlyphStyle::Xbox);
     // The PS5's pads, whatever the desktop shows.
     CHECK(ui::glyphStyleFor(input::anyPadCaps().kind) == GlyphStyle::PlayStation);  // null backend: no pad
@@ -2738,14 +2738,14 @@ static void testGfnStoresModalAndSearchFilterM3() {
     st.gfnSyncedGamesTotal = 304;
     st.gfnLinkedStores = {"steam", "epic", "ubisoft", "xbox", "gog"};
     st.gfnLinkedStoreDetails = {
-        {"steam", "STEAM", "Steam", true, true, "SteamUser", "1", "SYNC_SUCCESS", 200, "", 0},
-        {"epic", "EPIC", "Epic Games", true, true, "EpicUser", "2", "SYNC_SUCCESS", 50, "", 0},
-        {"ubisoft", "UPLAY", "Ubisoft", true, true, "UbiUser", "3", "SYNC_SUCCESS", 30, "", 0},
-        {"xbox", "XBOX", "Xbox", true, true, "XboxUser", "4", "SYNC_SUCCESS", 24, "", 0},
-        {"ea", "EA_APP", "EA", false, false, "", "", "", 0, "", 0},
-        {"gog", "GOG", "GOG", true, true, "GogUser", "5", "SYNC_SUCCESS", 0, "", 0},
-        {"battlenet", "BATTLENET", "Battle.net", false, true, "", "", "", 0, "", 0},
-        {"gaijin", "GAIJIN", "Gaijin", false, true, "", "", "", 0, "", 0},
+        {"steam", "STEAM", "Steam", true, true, "SteamUser", "1", "SYNC_SUCCESS", 200, "", 0, true},
+        {"epic", "EPIC", "Epic Games", true, true, "EpicUser", "2", "", 0, "", 0, false},
+        {"ubisoft", "UPLAY", "Ubisoft", true, true, "UbiUser", "3", "SYNC_SUCCESS", 30, "", 0, true},
+        {"xbox", "XBOX", "Xbox", true, true, "XboxUser", "4", "SYNC_SUCCESS", 24, "", 0, true},
+        {"ea", "EA_APP", "EA", false, false, "", "", "", 0, "", 0, false},
+        {"gog", "GOG", "GOG", true, true, "GogUser", "5", "SYNC_SUCCESS", 0, "", 0, true},
+        {"battlenet", "BATTLENET", "Battle.net", false, true, "", "", "", 0, "", 0, true},
+        {"gaijin", "GAIJIN", "Gaijin", false, true, "", "", "", 0, "", 0, true},
     };
     app.setAccountStatus(st);
 
@@ -2838,8 +2838,23 @@ static void testGfnStoresModalAndSearchFilterM3() {
         CHECK(evUnlink.gfnStoreTarget == "steam");
     }
 
+    // Row 1 (Epic, linked, syncSupported = false): Triangle must NOT emit SyncGfnStore,
+    // and col 1 goes directly to Unlink confirmation -> UnlinkGfnStore("epic").
+    {
+        app.handle(ui::NavInput{.down = true, .nowMs = 1019});  // row 0 -> row 1 (Epic, clamped from col 2 to col 1)
+        const auto triEv = app.handle(ui::NavInput{.triangle = true, .nowMs = 1019});
+        CHECK(triEv.action == ui::Action::None);
+        app.handle(ui::NavInput{.left = true, .nowMs = 1019});  // col 1 -> col 0
+        app.handle(ui::NavInput{.right = true, .nowMs = 1019}); // col 0 -> col 1 (Unlink directly)
+        const auto evConfirm = app.handle(ui::NavInput{.accept = true, .nowMs = 1019});
+        CHECK(evConfirm.action == ui::Action::None);
+        const auto evUnlink = app.handle(ui::NavInput{.accept = true, .nowMs = 1019});
+        CHECK(evUnlink.action == ui::Action::UnlinkGfnStore);
+        CHECK(evUnlink.gfnStoreTarget == "epic");
+    }
+
     // Navigate to EA (index 4, catalog-only): Triangle must NOT emit LinkGfnStore
-    for (int i = 0; i < 4; ++i) app.handle(ui::NavInput{.down = true, .nowMs = 1020 + static_cast<uint64_t>(i)});
+    for (int i = 0; i < 3; ++i) app.handle(ui::NavInput{.down = true, .nowMs = 1020 + static_cast<uint64_t>(i)});
     {
         const auto ev = app.handle(ui::NavInput{.triangle = true, .nowMs = 1025});
         CHECK(ev.action == ui::Action::None);
@@ -2901,6 +2916,188 @@ static void testGfnStoresModalAndSearchFilterM3() {
     app.handle(ui::NavInput{.accept = true, .nowMs = 1050});  // reopen modal
     app.render(canvas, 1051);
     app.handle(ui::NavInput{.options = true, .nowMs = 1052});
+
+    // Verify Account Center no longer includes row 7 ("PSBox Display Name") when Xbox gamertag is empty.
+    {
+        ui::AppUi acct(fonts, images);
+        ui::AccountUiStatus onlyGfn;
+        onlyGfn.gfnConnected = true;
+        onlyGfn.gfnDisplayName = "Tester";
+        acct.setAccountStatus(onlyGfn);
+        acct.showAccountCenter();
+        acct.render(canvas, 1100);
+        // Right column rows: {2, 5, 3, 4, 6}. Moving down 5 times must wrap to row 2 (NOT row 7).
+        acct.handle(ui::NavInput{.r1 = true, .nowMs = 1101});
+        for (int i = 0; i < 5; ++i) acct.handle(ui::NavInput{.down = true, .nowMs = 1102 + static_cast<uint64_t>(i)});
+        CHECK(acct.handle(ui::NavInput{.accept = true, .nowMs = 1110}).action == ui::Action::SignInGfn);
+        CHECK(!acct.wantsTextInput());
+        // Moving up from top of right column wraps to row 6 (Disconnect GFN), never opening OSK row 7.
+        acct.handle(ui::NavInput{.up = true, .nowMs = 1111});
+        CHECK(acct.handle(ui::NavInput{.accept = true, .nowMs = 1112}).action == ui::Action::SignOutGfn);
+        CHECK(!acct.wantsTextInput());
+    }
+}
+
+static void testVirtualMouseMenu() {
+    using xc::ui::MenuAction;
+    using xc::ui::StreamMenu;
+    xc::ui::Fonts fonts;
+    StreamMenu menu(fonts);
+    menu.open(0, false);
+    CHECK(!menu.itemShown(StreamMenu::VirtualMouseItem));
+
+    menu.setGfnStream(true);
+    menu.open(0, false);
+    CHECK(menu.itemShown(StreamMenu::VirtualMouseItem));
+    xc::ui::NavInput accept;
+    accept.accept = true;
+    CHECK(menu.handle(accept) == MenuAction::VirtualMouseToggle);
+    CHECK(menu.virtualMouse());
+    CHECK(menu.handle(accept) == MenuAction::VirtualMouseToggle);
+    CHECK(!menu.virtualMouse());
+
+    menu.setGfnStream(false);
+    menu.setMouseKeyboard(true);
+    CHECK(menu.itemShown(StreamMenu::VirtualMouseItem));
+}
+
+static void testMasterConnectButtonClick() {
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+    ui::Canvas canvas(1920, 1080);
+
+    // GFN disconnected while Xbox connected: click "Conectar" on GamePass and Library tabs
+    ui::AccountUiStatus st;
+    st.xboxConnected = true;
+    st.xboxGamertag = "Player";
+    st.gfnConnected = false;
+    app.setAccountStatus(st);
+    app.showHome();
+    app.setMasterTab(ui::MasterTab::GeForceNow);
+    app.showTab(ui::Tab::GamePass);
+    app.render(canvas, 1000);
+    CHECK(app.onMouseDown(960.0f, 605.0f, 1).action == ui::Action::SignInGfn);
+    CHECK(app.onMouseDown(200.0f, 605.0f, 1).action == ui::Action::None);
+
+    app.showTab(ui::Tab::Library);
+    app.render(canvas, 1016);
+    CHECK(app.onMouseDown(960.0f, 605.0f, 1).action == ui::Action::SignInGfn);
+
+    // Xbox disconnected while GFN connected: click "Conectar" on Xbox master tab
+    st.xboxConnected = false;
+    st.xboxGamertag.clear();
+    st.gfnConnected = true;
+    app.setAccountStatus(st);
+    app.setMasterTab(ui::MasterTab::Xbox);
+    app.showTab(ui::Tab::GamePass);
+    app.render(canvas, 1032);
+    CHECK(app.onMouseDown(960.0f, 605.0f, 1).action == ui::Action::SignInXbox);
+    CHECK(app.onMouseDown(200.0f, 605.0f, 1).action == ui::Action::None);
+}
+
+static void testHomeRowVerticalNavigation() {
+    ui::Fonts fonts;
+    fonts.load("assets/fonts");
+    ui::ImageCache images([] {});
+    ui::AppUi app(fonts, images);
+
+    auto makeGfnTile = [](const std::string& id, const std::string& name) {
+        ui::GameTile t;
+        t.productId = id;
+        t.titleId = id;
+        t.name = name;
+        t.playable = true;
+        t.provider = provider::ProviderKind::GeForceNow;
+        return t;
+    };
+    auto makeShelf = [&](const std::string& title, int count, const std::string& prefix, bool isGrid = false) {
+        ui::GameRow r;
+        r.title = title;
+        r.isGrid = isGrid;
+        for (int i = 0; i < count; ++i) {
+            r.tiles.push_back(makeGfnTile(prefix + "_" + std::to_string(i), prefix + " " + std::to_string(i)));
+        }
+        return r;
+    };
+
+    ui::AccountUiStatus st;
+    st.gfnConnected = true;
+    st.gfnDisplayName = "Tester";
+    app.setAccountStatus(st);
+    app.showHome();
+    app.setMasterTab(ui::MasterTab::GeForceNow);
+    app.showTab(ui::Tab::GamePass);
+
+    // 1. Unscrolled carousel -> carousel (row 0 card 2 -> Down -> row 1 card 2).
+    const auto row0 = makeShelf("RPG", 10, "RPG");
+    const auto row1 = makeShelf("Action", 10, "ACT");
+    const auto row2 = makeShelf("Indie", 2, "IND");
+    app.setCatalogState({row0, row1, row2}, {}, {}, true, true, {}, {}, false, 0, 0);
+
+    app.handle(ui::NavInput{.right = true});
+    app.handle(ui::NavInput{.right = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 2");
+
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 2");
+
+    // 2. Move horizontally in row 1 to card 0, then Up -> lands on row 0 card 0 (not stale card 2).
+    app.handle(ui::NavInput{.left = true});
+    app.handle(ui::NavInput{.left = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 0");
+    app.handle(ui::NavInput{.up = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 0");
+
+    // 3. Short-row clamping: row 0 card 4 -> row 1 card 4 -> row 2 (2 tiles) card 1 -> Up -> row 1 card 1.
+    for (int i = 0; i < 4; ++i) app.handle(ui::NavInput{.right = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 4");
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 4");
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 2 card 1");
+    app.handle(ui::NavInput{.up = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 1");
+
+    // 4. Horizontally scrolled carousel -> unscrolled carousel aligns visually and returns cleanly.
+    app.handle(ui::NavInput{.up = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 1");
+    for (int i = 0; i < 7; ++i) app.handle(ui::NavInput{.right = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 8");
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 6");
+    app.handle(ui::NavInput{.up = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 8");
+
+    // 5. Carousel <-> Grid (isGrid = true) transitions.
+    const auto gTop = makeShelf("Top Shelf", 6, "TOP", false);
+    const auto gMid = makeShelf("All Games", 9, "GRD", true);
+    const auto gBot = makeShelf("Bottom Shelf", 6, "BOT", false);
+    app.setCatalogState({gTop, gMid, gBot}, {}, {}, true, true, {}, {}, false, 0, 0);
+
+    app.handle(ui::NavInput{.right = true});
+    app.handle(ui::NavInput{.right = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 2");
+
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 2");
+
+    app.handle(ui::NavInput{.left = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 1");
+    app.handle(ui::NavInput{.up = true});
+    CHECK(app.focusDescription() == "Game Pass row 0 card 1");
+
+    // Enter grid top row col 1 -> move down to grid bottom row col 7 -> down to bottom shelf col 1 ->
+    // move up from bottom shelf col 1 -> enters grid bottom row col 7.
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 1");
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 7");
+    app.handle(ui::NavInput{.down = true});
+    CHECK(app.focusDescription() == "Game Pass row 2 card 1");
+    app.handle(ui::NavInput{.up = true});
+    CHECK(app.focusDescription() == "Game Pass row 1 card 7");
 }
 
 void runUiTests() {
@@ -2930,4 +3127,7 @@ void runUiTests() {
     testKbmEmbeddedIcon();
     testGearAndStoreIconsTransparencyAndGfnLibraryUx();
     testGfnStoresModalAndSearchFilterM3();
+    testVirtualMouseMenu();
+    testMasterConnectButtonClick();
+    testHomeRowVerticalNavigation();
 }

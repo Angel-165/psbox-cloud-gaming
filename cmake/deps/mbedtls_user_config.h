@@ -11,7 +11,12 @@
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_PTHREAD
 
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__SWITCH__)
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
+#endif
+#if defined(__SWITCH__)
+#define MBEDTLS_PLATFORM_MS_TIME_ALT
+#undef MBEDTLS_TIMING_C
+#undef MBEDTLS_NET_C
 #endif

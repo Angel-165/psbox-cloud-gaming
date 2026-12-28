@@ -74,6 +74,7 @@
 #include "xcloud/titlehub.h"
 
 #include <mbedtls/base64.h>
+#include <mbedtls/gcm.h>
 #include <mbedtls/sha256.h>
 
 #include <algorithm>
@@ -623,16 +624,163 @@ static void testAccountSeal() {
     using namespace xc::auth;
     const std::string plain = R"({"version":1,"clientId":"c","refreshToken":"M.R3_secret","userId":"u","gamertag":"g","xuid":"1"})";
     const std::string sealed = sealAccount(plain);
-    CHECK(!sealed.empty() && isSealedAccount(sealed) && !isSealedAccount(plain));
+    CHECK(!sealed.empty() && isSealedAccount(sealed) && !isLegacySealedAccount(sealed) && !isSealedAccount(plain));
     CHECK(sealed.find("M.R3_secret") == std::string::npos && sealed.find("refreshToken") == std::string::npos);
+
+    auto sj = json::parse(sealed);
+    CHECK(sj && sj->isObject());
+    CHECK((*sj)["version"].asInt(0) == 3);
+    CHECK((*sj)["salt"].isString() && !(*sj)["salt"].str().empty());
+    CHECK((*sj)["nonce"].isString() && !(*sj)["nonce"].str().empty());
+
     std::string back;
     CHECK(unsealAccount(sealed, back) && back == plain);
-    CHECK(sealAccount(plain) != sealed);  // a new nonce each time
-    std::string bad = sealed;
-    const size_t at = bad.find("\"data\":\"") + 12;
-    bad[at] = bad[at] == 'A' ? 'B' : 'A';
-    CHECK(!unsealAccount(bad, back));
+    const std::string sealed2 = sealAccount(plain);
+    CHECK(sealed2 != sealed);  // fresh salt and nonce each time
+    auto sj2 = json::parse(sealed2);
+    CHECK(sj2 && (*sj2)["salt"].str() != (*sj)["salt"].str());
+    CHECK(sj2 && (*sj2)["nonce"].str() != (*sj)["nonce"].str());
+
+    // Tamper detection: data, salt, nonce, and version/cipher AAD mismatch.
+    auto flipFirst = [](std::string s) {
+        s[0] = (s[0] == 'A') ? 'B' : 'A';
+        return s;
+    };
+    {
+        auto bad = *sj;
+        bad.set("data", flipFirst(bad["data"].str()));
+        CHECK(!unsealAccount(bad.dump(), back));
+    }
+    {
+        auto bad = *sj;
+        bad.set("salt", flipFirst(bad["salt"].str()));
+        CHECK(!unsealAccount(bad.dump(), back));
+    }
+    {
+        auto bad = *sj;
+        bad.set("nonce", flipFirst(bad["nonce"].str()));
+        CHECK(!unsealAccount(bad.dump(), back));
+    }
+    {
+        auto bad = *sj;
+        bad.set("version", 2);
+        CHECK(!unsealAccount(bad.dump(), back));
+    }
+    {
+        auto bad = *sj;
+        bad.set("cipher", "dpapi");
+        CHECK(!unsealAccount(bad.dump(), back));
+    }
     CHECK(!unsealAccount(plain, back));
+
+    // Legacy v2 seal helper (mirrors pre-v3 format: SHA-256 + AES-256-GCM, no AAD).
+    auto b64Enc = [](const uint8_t* data, size_t len) {
+        std::vector<unsigned char> buf(len * 4 / 3 + 8);
+        size_t n = 0;
+        mbedtls_base64_encode(buf.data(), buf.size(), &n, data, len);
+        return std::string(reinterpret_cast<const char*>(buf.data()), n);
+    };
+    auto sealV2 = [&](const std::string& p) -> std::string {
+        std::string secret;
+        for (const char* path : {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
+            std::string id;
+            if (platform::readFile(path, id) && id.size() >= 16) {
+                secret = "machine:" + id;
+                break;
+            }
+        }
+        if (secret.empty()) {
+            std::string keyFile;
+            CHECK(platform::readFile(platform::dataDir() + "/.device_key", keyFile) && keyFile.size() == 32);
+            secret = "file:" + keyFile;
+        }
+        const std::string mat = "psbox-account-seal-v2\n" + secret;
+        uint8_t key[32]{};
+        CHECK(mbedtls_sha256(reinterpret_cast<const unsigned char*>(mat.data()), mat.size(), key, 0) == 0);
+        uint8_t nonce[12]{};
+        CHECK(platform::randomBytes(nonce, sizeof nonce));
+        std::vector<uint8_t> out(p.size() + 16);
+        mbedtls_gcm_context gcm;
+        mbedtls_gcm_init(&gcm);
+        int rc = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256);
+        if (rc == 0) {
+            rc = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, p.size(), nonce, sizeof nonce, nullptr, 0,
+                                           reinterpret_cast<const unsigned char*>(p.data()), out.data(), 16,
+                                           out.data() + p.size());
+        }
+        mbedtls_gcm_free(&gcm);
+        CHECK(rc == 0);
+        json::Value v = json::Value::object();
+        v.set("version", 2);
+        v.set("cipher", "aes-256-gcm");
+        v.set("nonce", b64Enc(nonce, sizeof nonce));
+        v.set("data", b64Enc(out.data(), out.size()));
+        return v.dump();
+    };
+
+    const std::string legacyV2 = sealV2(plain);
+    CHECK(isSealedAccount(legacyV2) && isLegacySealedAccount(legacyV2));
+    back.clear();
+    CHECK(unsealAccount(legacyV2, back) && back == plain);
+
+    // Automatic transparent v2 -> v3 upgrade on load for AuthManager and GfnAuthManager.
+    const std::string dir = "/tmp/xcloud-seal-migrate-test";
+    xc::fs::removeTree(dir);
+    xc::fs::makeDirs(dir);
+
+    {
+        const std::string xStore = dir + "/account.json";
+        json::Value xPlain = json::Value::object();
+        xPlain.set("version", 1);
+        xPlain.set("clientId", kV2ClientId);
+        xPlain.set("refreshToken", "M.R3_migrate_rt");
+        xPlain.set("userId", "u1");
+        xPlain.set("gamertag", "MigratedTag");
+        xPlain.set("xuid", "42");
+        CHECK(platform::writeFileAtomic(xStore, sealV2(xPlain.dump())));
+
+        AuthManager am(xStore);
+        CHECK(am.hasStoredAccount());
+        CHECK(am.profile().gamertag == "MigratedTag");
+
+        std::string rewritten;
+        CHECK(platform::readFile(xStore, rewritten));
+        CHECK(isSealedAccount(rewritten) && !isLegacySealedAccount(rewritten));
+        auto rj = json::parse(rewritten);
+        CHECK(rj && (*rj)["version"].asInt(0) == 3);
+        CHECK(rewritten.find("M.R3_migrate_rt") == std::string::npos);
+
+        AuthManager reloaded(xStore);
+        CHECK(reloaded.hasStoredAccount());
+        CHECK(reloaded.profile().gamertag == "MigratedTag");
+    }
+    {
+        const std::string gStore = dir + "/gfn_account.json";
+        json::Value gPlain = json::Value::object();
+        gPlain.set("version", 1);
+        gPlain.set("clientId", "test-client");
+        gPlain.set("userId", "nv-mig-1");
+        gPlain.set("displayName", "GfnMigUser");
+        gPlain.set("accessToken", "gfn_mig_at");
+        gPlain.set("refreshToken", "gfn_mig_rt");
+        CHECK(platform::writeFileAtomic(gStore, sealV2(gPlain.dump())));
+
+        GfnAuthManager gm(gStore);
+        CHECK(gm.hasStoredAccount());
+        CHECK(gm.profile().displayName == "GfnMigUser");
+
+        std::string rewritten;
+        CHECK(platform::readFile(gStore, rewritten));
+        CHECK(isSealedAccount(rewritten) && !isLegacySealedAccount(rewritten));
+        auto rj = json::parse(rewritten);
+        CHECK(rj && (*rj)["version"].asInt(0) == 3);
+        CHECK(rewritten.find("gfn_mig_rt") == std::string::npos);
+
+        GfnAuthManager reloaded(gStore);
+        CHECK(reloaded.hasStoredAccount());
+        CHECK(reloaded.profile().refreshToken == "gfn_mig_rt");
+    }
+    xc::fs::removeTree(dir);
 }
 
 // The game's stick response measured from the picture (app/gyro_calibration.h):

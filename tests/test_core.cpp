@@ -1011,6 +1011,22 @@ static void testReport() {
     CHECK(s.find("0123456789abcdef0123") == std::string::npos && s.find("<id>") != std::string::npos);
     CHECK(sanitize("v0.9.5 at 1080p, 60 fps, 9 ms", {}) == "v0.9.5 at 1080p, 60 fps, 9 ms");  // nothing private
     CHECK(sanitize("crash: SIGSEGV pc=eboot+0x1a2b3c addr=0x0", {}) == "crash: SIGSEGV pc=eboot+0x1a2b3c addr=0x0");
+    // CamelCase JSON tokens, Authorization: GFNJWT, standalone GFNJWT, psbox_token, and case-insensitive XBL3.0 x=.
+    const std::string extra = sanitize(
+        R"({"accessToken":"AT_SECRET","refreshToken":"RT_SECRET","idToken":"ID_SECRET","clientToken":"CT_SECRET","xblAuthorization":"XBL_SECRET","psbox_token":"PB_SECRET"})"
+        " Authorization: GFNJWT GFN_HEADER_TOK"
+        " scheme GFNJWT GFN_STANDALONE_TOK"
+        " header xbl3.0 x=99999;ey" "Jfake2",
+        {});
+    CHECK(extra.find("AT_SECRET") == std::string::npos);
+    CHECK(extra.find("RT_SECRET") == std::string::npos);
+    CHECK(extra.find("ID_SECRET") == std::string::npos);
+    CHECK(extra.find("CT_SECRET") == std::string::npos);
+    CHECK(extra.find("XBL_SECRET") == std::string::npos);
+    CHECK(extra.find("PB_SECRET") == std::string::npos);
+    CHECK(extra.find("GFN_HEADER_TOK") == std::string::npos && extra.find("Authorization:<redacted>") != std::string::npos);
+    CHECK(extra.find("GFN_STANDALONE_TOK") == std::string::npos && extra.find("GFNJWT <token>") != std::string::npos);
+    CHECK(extra.find("99999") == std::string::npos && extra.find("fake2") == std::string::npos);
 
     // The excerpt: the session wanted, its warnings / errors and last lines.
     std::string log = "10:00 [I] === PSBox Cloud Gaming starting ===\n10:00 [E] old error\n"

@@ -3199,19 +3199,20 @@ function renderGfnStoresSection(gfn) {
   const rawDetails = Array.isArray(gfn.storeDetails) ? gfn.storeDetails : [];
   const linkedList = Array.isArray(gfn.linkedStores) ? gfn.linkedStores : [];
   const fallbackStores = [
-    { store: 'steam', displayName: 'Steam', linkingSupported: true },
-    { store: 'epic', displayName: 'Epic Games', linkingSupported: true },
-    { store: 'ubisoft', displayName: 'Ubisoft', linkingSupported: true },
-    { store: 'xbox', displayName: 'Xbox', linkingSupported: true },
-    { store: 'gog', displayName: 'GOG', linkingSupported: true },
-    { store: 'battlenet', displayName: 'Battle.net', linkingSupported: true },
-    { store: 'gaijin', displayName: 'Gaijin', linkingSupported: true }
+    { store: 'steam', displayName: 'Steam', linkingSupported: true, syncSupported: true },
+    { store: 'epic', displayName: 'Epic Games', linkingSupported: true, syncSupported: false },
+    { store: 'ubisoft', displayName: 'Ubisoft', linkingSupported: true, syncSupported: true },
+    { store: 'xbox', displayName: 'Xbox', linkingSupported: true, syncSupported: true },
+    { store: 'gog', displayName: 'GOG', linkingSupported: true, syncSupported: true },
+    { store: 'battlenet', displayName: 'Battle.net', linkingSupported: true, syncSupported: true },
+    { store: 'gaijin', displayName: 'Gaijin', linkingSupported: true, syncSupported: true }
   ];
   const details = rawDetails.length > 0 ? rawDetails : fallbackStores.map(f => ({
     store: f.store,
     displayName: f.displayName,
     linked: linkedList.includes(f.store),
     linkingSupported: f.linkingSupported,
+    syncSupported: f.syncSupported,
     syncState: '',
     syncedGames: 0,
     userDisplayName: ''
@@ -3310,6 +3311,7 @@ function renderGfnStoresSection(gfn) {
       if (d.userDisplayName) parts.push(d.userDisplayName);
       if (d.syncState === 'SYNC_IN_PROGRESS') parts.push(sgTr('Sincronizando...'));
       else if (Number(d.syncedGames || 0) > 0) parts.push(String(d.syncedGames) + ' ' + sgTr('jogos'));
+      else if (d.syncSupported === false) parts.push(sgTr('Somente login automático'));
       metaEl.textContent = parts.join(' · ');
     } else {
       metaEl.textContent = sgTr('Não conectada');
@@ -3329,13 +3331,15 @@ function renderGfnStoresSection(gfn) {
         btnLink.onclick = () => linkGfnStoreFromWeb(d.store);
         acts.appendChild(btnLink);
       } else {
-        const btnSync = document.createElement('button');
-        btnSync.type = 'button';
-        btnSync.className = 'btn gfn-mini-btn';
-        btnSync.textContent = sgTr('Sincronizar');
-        btnSync.disabled = !connected || gfnStoreLinkActive;
-        btnSync.onclick = () => syncGfnStoreFromWeb(d.store);
-        acts.appendChild(btnSync);
+        if (d.syncSupported !== false) {
+          const btnSync = document.createElement('button');
+          btnSync.type = 'button';
+          btnSync.className = 'btn gfn-mini-btn';
+          btnSync.textContent = sgTr('Sincronizar');
+          btnSync.disabled = !connected || gfnStoreLinkActive;
+          btnSync.onclick = () => syncGfnStoreFromWeb(d.store);
+          acts.appendChild(btnSync);
+        }
 
         const btnUnlink = document.createElement('button');
         btnUnlink.type = 'button';

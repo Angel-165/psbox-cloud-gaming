@@ -163,4 +163,10 @@ void getGlobalGyroCalibration(float bias[3], float& yawScale, float& pitchScale)
 void resetGlobalGyroCalibration();
 bool pollPadRawGyro(int padIndex, float outGyro[3]);
 
+// Converts Nintendo Switch libnx HidSixAxisSensorState values (angular velocity
+// in turns/s, gravity acceleration in g, Switch axes +X right / +Y forward / +Z up)
+// into PSBox RawPad convention (rad/s and up-vector g, +X right / +Y up / +Z toward player).
+void switchSixAxisToRawPad(const float angVelTurns[3], const float accelG[3],
+                           float outGyroRad[3], float outAccelG[3]);
+
 }  // namespace xc::input

@@ -3125,8 +3125,11 @@ static void testGfnM1LibraryAndStoreReconciliation() {
         CHECK(storeToAlsPlatform("gaijin") == "GAIJIN");
         CHECK(storeToAlsPlatform("battlenet") == "BATTLENET");
         CHECK(storeToAlsPlatform("ea").empty());
-        CHECK(isStoreLinkingSupported("steam") && isStoreLinkingSupported("gaijin") && isStoreLinkingSupported("battlenet"));
+        CHECK(isStoreLinkingSupported("steam") && isStoreLinkingSupported("epic") &&
+              isStoreLinkingSupported("gaijin") && isStoreLinkingSupported("battlenet"));
         CHECK(!isStoreLinkingSupported("ea") && !isStoreLinkingSupported("nvidia"));
+        CHECK(isStoreSyncSupported("steam") && isStoreSyncSupported("ubisoft") && isStoreSyncSupported("xbox"));
+        CHECK(!isStoreSyncSupported("epic") && !isStoreSyncSupported("ea") && !isStoreSyncSupported("nvidia"));
 
         auth::GfnEndpoints ep;
         ep.catalogGraphql = "https://gfn.test/graphql";
@@ -3173,6 +3176,20 @@ static void testGfnM1LibraryAndStoreReconciliation() {
         CHECK(std::find(stores.begin(), stores.end(), "battlenet") == stores.end());
         CHECK(synced == 112);
         CHECK(details.size() == 7);
+
+        // Epic Games is SSO-only on GFN: syncStoreLibrary must refuse locally without sending HTTP POST /v1/sync/EPIC.
+        int epicHttpCalls = 0;
+        net::setTestTransport([&](const net::Request&) {
+            ++epicHttpCalls;
+            net::Response r;
+            r.status = 400;
+            return r;
+        });
+        std::string epicErr;
+        CHECK(!client.syncStoreLibrary("id-tok-als", "epic", epicErr));
+        CHECK(epicHttpCalls == 0);
+        CHECK(epicErr.find("not supported") != std::string::npos);
+        net::setTestTransport({});
     }
 }
 

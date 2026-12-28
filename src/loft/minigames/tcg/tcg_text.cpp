@@ -32,26 +32,29 @@ struct Shortcut {
     const char* keyboard;
     const char* xbox;
     const char* playStation;
+    const char* nintendo;
 };
 constexpr Shortcut shortcuts[] = {
-    {"X", "Enter", "A", "×"}, {"×", "Enter", "A", "×"},
-    {"O", "Esc", "B", "○"}, {"○", "Esc", "B", "○"}, {"O / Esc", "Esc", "B", "○"},
-    {"□", "H", "X", "□"}, {"△", "F", "Y", "△"}, {"Options", "Tab", "Menu", "Options"},
-    {"L1", "Q", "LB", "L1"}, {"R1", "E", "RB", "R1"}, {"L1/R1", "Q/E", "LB/RB", "L1/R1"},
-    {"L2", "Z", "LT", "L2"}, {"R2", "C", "RT", "R2"},
-    {"L2/R2", "Z/C", "LT/RT", "L2/R2"}, {"L3", "Shift", "LS", "L3"}, {"R3", "R", "RS", "R3"},
-    {"Setas", "↑↓←→", "D-pad", "D-pad"}, {"Esq/Dir", "← →", "← →", "← →"},
-    {"Cima/Baixo", "↑ ↓", "↑ ↓", "↑ ↓"}, {"Setas / Roda", "↑↓←→", "D-pad", "D-pad"},
-    {"Cima/Baixo ou Clique", "↑ ↓", "↑ ↓", "↑ ↓"}, {"R3 / Clique", "R", "RS", "R3"},
-    {"X / Clique", "Enter", "A", "×"}, {"△ / X", "F / Enter", "Y / A", "△ / ×"},
-    {"X / O", "Enter / Esc", "A / B", "× / ○"}, {"R3 / X", "R / Enter", "RS / A", "R3 / ×"},
-    {"R3 / ×", "R / Enter", "RS / A", "R3 / ×"}, {"X/R1", "Enter/E", "A/RB", "×/R1"},
-    {"X / R1", "Enter / E", "A / RB", "× / R1"}, {"R3 / X / O", "R / Enter / Esc", "RS / A / B", "R3 / × / ○"},
-    {"Touchpad", "Space", "View", "Touchpad"}, {"D-pad", "↑↓←→", "D-pad", "D-pad"},
+    {"X", "Enter", "A", "×", "A"}, {"×", "Enter", "A", "×", "A"},
+    {"O", "Esc", "B", "○", "B"}, {"○", "Esc", "B", "○", "B"}, {"O / Esc", "Esc", "B", "○", "B"},
+    {"□", "H", "X", "□", "Y"}, {"△", "F", "Y", "△", "X"}, {"Options", "Tab", "Menu", "Options", "+"},
+    {"L1", "Q", "LB", "L1", "L"}, {"R1", "E", "RB", "R1", "R"}, {"L1/R1", "Q/E", "LB/RB", "L1/R1", "L/R"},
+    {"L2", "Z", "LT", "L2", "ZL"}, {"R2", "C", "RT", "R2", "ZR"},
+    {"L2/R2", "Z/C", "LT/RT", "L2/R2", "ZL/ZR"}, {"L3", "Shift", "LS", "L3", "LS"}, {"R3", "R", "RS", "R3", "RS"},
+    {"Setas", "↑↓←→", "D-pad", "D-pad", "D-Pad"}, {"Esq/Dir", "← →", "← →", "← →", "← →"},
+    {"Cima/Baixo", "↑ ↓", "↑ ↓", "↑ ↓", "↑ ↓"}, {"Setas / Roda", "↑↓←→", "D-pad", "D-pad", "D-Pad"},
+    {"Cima/Baixo ou Clique", "↑ ↓", "↑ ↓", "↑ ↓", "↑ ↓"}, {"R3 / Clique", "R", "RS", "R3", "RS"},
+    {"X / Clique", "Enter", "A", "×", "A"}, {"△ / X", "F / Enter", "Y / A", "△ / ×", "X / A"},
+    {"X / O", "Enter / Esc", "A / B", "× / ○", "A / B"}, {"R3 / X", "R / Enter", "RS / A", "R3 / ×", "RS / A"},
+    {"R3 / ×", "R / Enter", "RS / A", "R3 / ×", "RS / A"}, {"X/R1", "Enter/E", "A/RB", "×/R1", "A/R"},
+    {"X / R1", "Enter / E", "A / RB", "× / R1", "A / R"}, {"R3 / X / O", "R / Enter / Esc", "RS / A / B", "R3 / × / ○", "RS / A / B"},
+    {"Touchpad", "Space", "View", "Touchpad", "-"}, {"D-pad", "↑↓←→", "D-pad", "D-pad", "D-Pad"},
 };
 int device() {
     if (ui::g_keyboardHints.load()) return 0;
-    return ui::g_glyphStyle.load() == ui::GlyphStyle::Xbox ? 1 : 2;
+    const auto st = ui::g_glyphStyle.load();
+    if (st == ui::GlyphStyle::Switch) return 3;
+    return st == ui::GlyphStyle::Xbox ? 1 : 2;
 }
 std::string formatShortcuts(std::string label, int input) {
     for (size_t start = 0; (start = label.find('[', start)) != std::string::npos;) {
@@ -61,7 +64,10 @@ std::string formatShortcuts(std::string label, int input) {
         const auto* item = std::find_if(std::begin(shortcuts), std::end(shortcuts),
                                        [&](const Shortcut& s) { return s.token == token; });
         if (item == std::end(shortcuts)) { start = end + 1; continue; }
-        const std::string_view key = input == 0 ? item->keyboard : input == 1 ? item->xbox : item->playStation;
+        const std::string_view key = input == 0 ? item->keyboard
+                                   : input == 1 ? item->xbox
+                                   : input == 3 ? item->nintendo
+                                                : item->playStation;
         label.replace(start, end - start, key);
         start += key.size() + 1;
     }

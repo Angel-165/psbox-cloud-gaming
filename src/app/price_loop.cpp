@@ -222,6 +222,9 @@ void priceLoop() {
             g_ui->setQueueTime(title, seconds);
         }
         // The open page's achievements (if it has an xboxTitleId).
+        const ui::Screen curScreen = g_ui->screen();
+        if (!g_priceSyncPaused.load(std::memory_order_acquire) &&
+            curScreen != ui::Screen::Streaming && curScreen != ui::Screen::Launching)
         if (std::string achTitle = g_ui->achievementsWanted(platform::nowMs()); !achTitle.empty()) {
             std::string xblAuth, xuid, lang;
             {

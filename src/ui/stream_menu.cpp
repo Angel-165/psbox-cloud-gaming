@@ -120,7 +120,7 @@ bool StreamMenu::itemInTab(int item, MenuTab tab) const {
         return false;
     }
     if (tab == MenuTab::General) {
-        return item == XboxButton || item == TouchOverlayItem || item == TouchInvertSticksItem ||
+        return item == XboxButton || item == VirtualMouseItem || item == TouchOverlayItem || item == TouchInvertSticksItem ||
                item == TouchLayoutStudioItem || item == MicMuteItem ||
                item == Stats || item == Upscaler || item == Sharpness || item == Deband ||
                item == Resolution || item == VideoDecoderItem || item == FpsLimiterItem ||
@@ -147,6 +147,7 @@ bool StreamMenu::itemShown(int item) const {
     case VibrationItem:
     case MicMuteItem:
         return kPolicy.showTouchItems;
+    case VirtualMouseItem: return mouseKeyboard_ || gfnStream_;
     case VideoDecoderItem: return true;
     case FpsLimiterItem: return true;
     case BitrateLimiterItem: return true;
@@ -518,6 +519,10 @@ MenuAction StreamMenu::handle(const NavInput& navIn) {
         hasCustomProfile_ = !hasCustomProfile_;
         return MenuAction::ProfileToggle;
     }
+    if (selected_ == VirtualMouseItem && (in.left || in.right || in.accept)) {
+        virtualMouse_ = !virtualMouse_;
+        return MenuAction::VirtualMouseToggle;
+    }
     if (selected_ == TouchOverlayItem && (in.left || in.right || in.accept)) {
         touchOverlayEnabled_ = !touchOverlayEnabled_;
         return MenuAction::TouchOverlayToggle;
@@ -797,6 +802,7 @@ void StreamMenu::drawGuitarPicker(Canvas& c, int rowY) const {
 const char* StreamMenu::itemDescription(int item) const {
     switch (item) {
         case XboxButton: return tr(Str::MenuDescXboxButton);
+        case VirtualMouseItem: return tr(Str::SettingDescVirtualMouse);
         case TouchOverlayItem: return tr(Str::SettingDescTouchOverlay);
         case TouchOpacityItem: return tr(Str::SettingDescTouchOpacity);
         case TouchInvertSticksItem: return tr(Str::SettingDescTouchInvertSticks);
@@ -1010,8 +1016,9 @@ Canvas StreamMenu::renderMenu(const StreamInfo& info) const {
     constexpr int kPad = 40;
 
     auto icon = [&](bool cross, int x, int hy) {
-        if (g_glyphStyle == GlyphStyle::Xbox) {  // A / B
-            drawFaceButton(c, fonts_.bold, GlyphStyle::Xbox, cross ? PadButton::Cross : PadButton::Circle, x + 13.0f,
+        const GlyphStyle st = g_glyphStyle;
+        if (st == GlyphStyle::Xbox || st == GlyphStyle::Switch) {  // A / B
+            drawFaceButton(c, fonts_.bold, st, cross ? PadButton::Cross : PadButton::Circle, x + 13.0f,
                            hy + 12.0f, 13);
             return;
         }
@@ -1204,6 +1211,7 @@ Canvas StreamMenu::renderMenu(const StreamInfo& info) const {
         int ty = fonts_.semibold.centeredY(row.y, row.h, kPx);
 
         const char* label = i == XboxButton            ? tr(Str::MenuXboxButton)
+                            : i == VirtualMouseItem      ? tr(Str::MenuVirtualMouse)
                             : i == SessionItem           ? tr(Str::AutoReconnect)
                             : i == TouchOverlayItem      ? tr(Str::TouchOverlay)
                             : i == TouchOpacityItem      ? tr(Str::TouchOpacity)
@@ -1242,6 +1250,10 @@ Canvas StreamMenu::renderMenu(const StreamInfo& info) const {
         }
         if (i == StrumItem || i == TiltItem) {
             value = tr((i == StrumItem ? guitarStrum_ : guitarTilt_) ? Str::On : Str::Off);
+            if (sel) value = "< " + value + " >";
+        }
+        if (i == VirtualMouseItem) {
+            value = tr(virtualMouse_ ? Str::On : Str::Off);
             if (sel) value = "< " + value + " >";
         }
         if (i == TouchOverlayItem) {
@@ -1510,7 +1522,11 @@ Canvas StreamMenu::renderMenu(const StreamInfo& info) const {
                              : subItem              ? tr(Str::Adjust)
                                                     : tr(Str::Select);
 
-    const char* tabBadge = g_keyboardHints ? "Q / E" : (g_glyphStyle.load() == GlyphStyle::Xbox ? "LB / RB" : "L1 / R1");
+    const GlyphStyle tabStyle = g_glyphStyle.load();
+    const char* tabBadge = g_keyboardHints ? "Q / E"
+                         : tabStyle == GlyphStyle::Switch ? "L / R"
+                         : tabStyle == GlyphStyle::Xbox ? "LB / RB"
+                         : "L1 / R1";
     int x = kPad;
     int hintPx = 18;
     int hintGap = 20;

@@ -666,6 +666,7 @@ void AppUi::drawHints(Canvas& c, const std::vector<std::pair<int, const char*>>&
         float cx = x + kR, cy = y + 13;
         const GlyphStyle style = g_glyphStyle;
         const bool xbox = style == GlyphStyle::Xbox;
+        const bool nintendo = style == GlyphStyle::Switch;
         if (icon == kIconL2R2 || icon == kIconL1R1) {
             const char* l = buttonName(style, icon == kIconL1R1 ? PadButton::L1 : PadButton::L2);
             const char* r = buttonName(style, icon == kIconL1R1 ? PadButton::R1 : PadButton::R2);
@@ -711,6 +712,10 @@ void AppUi::drawHints(Canvas& c, const std::vector<std::pair<int, const char*>>&
             fonts_.bold.draw(c, label, pill.x + (pillW - fonts_.bold.measure(label, 14)) / 2,
                              fonts_.bold.centeredY(pill.y, pill.h, 14), 14, kGray);
             x = pill.x;
+        } else if (nintendo && icon == kIconTouchpad) {  // Minus (-)
+            drawSwitchMinusButton(c, cx, cy, kR, kGray);
+        } else if (nintendo && icon == kIconOptions) {  // Plus (+)
+            drawSwitchPlusButton(c, cx, cy, kR, kGray);
         } else if (xbox && icon == kIconTouchpad) {  // View
             drawXboxViewButton(c, cx, cy, kR, kGray);
         } else if (xbox && icon == kIconOptions) {  // Menu
@@ -2534,7 +2539,7 @@ void AppUi::ensureLaunchingAvatarLoaded() const {
     launchingSofaId_ = "sofa_leather";
     launchingSofaPrimary_ = 0;
     launchingSofaSecondary_ = 0;
-    auto pickSofa = [&](const loft::LoftMap& map) {
+    auto pickSofaFromMap = [&](const loft::LoftMap& map) {
         for (const auto& item : map.placedItems()) {
             if (loft::isSofaId(item.catalogId)) {
                 launchingSofaId_ = item.catalogId;
@@ -2544,21 +2549,48 @@ void AppUi::ensureLaunchingAvatarLoaded() const {
             }
         }
     };
+    auto pickSofaFromSnapshot = [&](const json::Value& snap) {
+        const auto& placements = snap["placements"];
+        if (!placements.isArray()) return;
+        for (const auto& row : placements.items()) {
+            if (!row.isObject()) continue;
+            std::string catId;
+            Color prim = 0;
+            Color sec = 0;
+            loft::decodeFurnitureVariantKey(row["item"].str(), catId, prim, sec);
+            if (loft::isSofaId(catId)) {
+                launchingSofaId_ = catId;
+                launchingSofaPrimary_ = prim;
+                launchingSofaSecondary_ = sec;
+                break;
+            }
+        }
+    };
     loft::AvatarConfig cfg;
-    if (loft_) {
+    if (loft_ && loft_->isOpened()) {
         cfg = loft_->map().avatarConfig();
-        pickSofa(loft_->map());
+        pickSofaFromMap(loft_->map());
+    } else if (onlineLoft_ && !loftSnapshot_.isNull()) {
+        if (loftSnapshot_["avatarConfig"].isObject()) {
+            cfg = loft::LoftMap::avatarFromJson(loftSnapshot_["avatarConfig"]);
+        } else if (loft_) {
+            cfg = loft_->map().avatarConfig();
+        }
+        pickSofaFromSnapshot(loftSnapshot_);
+    } else if (loft_) {
+        cfg = loft_->map().avatarConfig();
+        pickSofaFromMap(loft_->map());
     } else {
         const std::string path = resolvedLoftProfilePathLocked();
         if (!path.empty()) {
             loft::LoftMap tmp;
             if (tmp.loadFromFile(path)) {
                 cfg = tmp.avatarConfig();
-                pickSofa(tmp);
+                pickSofaFromMap(tmp);
             }
         }
     }
-    launchingAvatarImg_ = loft::LoftRenderer::renderAvatarSprite(cfg, loft::Facing::Down, 76, /*sitting=*/true);
+    launchingAvatarImg_ = loft::LoftRenderer::renderAvatarSprite(cfg, loft::Facing::Down, 96, /*sitting=*/true);
 }
 
 void AppUi::drawLaunching(Canvas& c, uint64_t nowMs, bool forTvPreview) {
@@ -2573,55 +2605,81 @@ void AppUi::drawLaunching(Canvas& c, uint64_t nowMs, bool forTvPreview) {
         drawCentered(c, fonts_.semibold, status_, 612, 42, rgba(187, 247, 208, 255));
         return;
     }
-    drawSpinner(c, kW / 2.0f, 396, 40, nowMs);
-    drawCentered(c, fonts_.bold, launching_.name, 474, 48, kWhite);
-    drawCentered(c, fonts_.semibold, tr(Str::GettingReady), 548, 30, kGray);
-    drawCentered(c, fonts_.regular, status_, 602, 26, kDim);
-    if (canEnterQueueLoft()) {
+    const bool showQueueLoft = canEnterQueueLoft();
+    const int yShift = showQueueLoft ? -56 : 0;
+    drawSpinner(c, kW / 2.0f, static_cast<float>(396 + yShift), 40, nowMs);
+    drawCentered(c, fonts_.bold, launching_.name, 474 + yShift, 48, kWhite);
+    drawCentered(c, fonts_.semibold, tr(Str::GettingReady), 548 + yShift, 30, kGray);
+    drawCentered(c, fonts_.regular, status_, 602 + yShift, 26, kDim);
+    if (showQueueLoft) {
         ensureLaunchingAvatarLoaded();
-        constexpr int bw = 660, bh = 108;
-        const int bx = (kW - bw) / 2;
-        const int by = 668;
-        Rect banner{bx, by, bw, bh};
-        launchingLoftRect_ = banner;
+        const int cx = kW / 2;
 
-        // Soft emerald glow frame + sleek dark glass banner
-        c.fillRect({bx - 5, by - 5, bw + 10, bh + 10}, rgba(34, 197, 94, 45), 26);
-        c.fillRect(banner, rgba(16, 36, 44, 240), 22);
-        c.fillRect({bx + 2, by + 2, bw - 4, bh / 2}, rgba(255, 255, 255, 10), 20);
-        c.strokeRect(banner, rgba(74, 222, 128, 225), 2, 22);
+        // Soft ground shadow directly on the darkened hero art (no banner card or inner box).
+        c.fillRect({cx - 78, 706, 156, 16}, rgba(0, 0, 0, 75), 8);
+        c.fillRect({cx - 56, 709, 112, 10}, rgba(0, 0, 0, 95), 5);
 
-        // Left cozy mini-scene: real Loft pixel-art sofa sprite + player's seated avatar + tiny glowing handheld
-        Rect scene{bx + 12, by + 10, 128, 88};
-        c.fillRect(scene, rgba(10, 20, 28, 235), 14);
-        c.strokeRect(scene, rgba(74, 222, 128, 70), 1, 14);
+        // Real Loft pixel-art sofa sprite + player's seated avatar + tiny glowing handheld.
         loft::LoftRenderer::drawSofaFrontSprite(
-            c, {scene.x + 6, scene.y + 28, scene.w - 12, scene.h - 35},
+            c, {cx - 74, 650, 148, 64},
             launchingSofaId_, launchingSofaPrimary_, launchingSofaSecondary_);
-        // Player's live pixel-art Loft avatar with gentle idle bob
-        const int bobY = static_cast<int>(std::lround(std::sin(static_cast<double>(nowMs) * 0.0045) * 1.6));
+        const int bobY = static_cast<int>(std::lround(std::sin(static_cast<double>(nowMs) * 0.0045) * 1.8));
         if (launchingAvatarImg_.w > 0 && launchingAvatarImg_.h > 0) {
-            c.drawImage(launchingAvatarImg_, scene.x + (scene.w - launchingAvatarImg_.w) / 2, scene.y + 4 + bobY, 255, 0);
+            c.drawImage(launchingAvatarImg_, cx - launchingAvatarImg_.w / 2, 608 + bobY, 255, 0);
         }
-        // Tiny pixel handheld console held in front with shimmering screen
-        const int hx = scene.x + (scene.w - 20) / 2, hy = scene.y + 54 + bobY;
-        c.fillRect({hx, hy, 20, 12}, rgba(34, 40, 52, 255), 3);
+        const int hx = cx - 12, hy = 670 + bobY;
+        c.fillRect({hx, hy, 24, 14}, rgba(34, 40, 52, 255), 3);
         const bool pulse = ((nowMs / 400) % 2) == 0;
-        c.fillRect({hx + 5, hy + 2, 10, 8}, pulse ? rgba(74, 222, 128, 240) : rgba(56, 189, 248, 240), 1);
-        c.fillRect({hx + 2, hy + 5, 2, 2}, rgba(220, 225, 230, 255), 0);
-        c.fillRect({hx + 16, hy + 4, 2, 2}, rgba(248, 113, 113, 255), 0);
+        c.fillRect({hx + 6, hy + 2, 12, 10}, pulse ? rgba(74, 222, 128, 240) : rgba(56, 189, 248, 240), 1);
+        c.fillRect({hx + 2, hy + 6, 2, 2}, rgba(220, 225, 230, 255), 0);
+        c.fillRect({hx + 20, hy + 5, 2, 2}, rgba(248, 113, 113, 255), 0);
         animating_ = true;
 
-        // Right copy + subtle chevron
-        const int tx = bx + 154;
-        const int maxTxtW = bw - 204;
-        fonts_.bold.drawTruncated(c, tr(Str::WaitInLoft), tx, by + 24, 26, maxTxtW, kWhite);
-        std::string sub = fonts_.regular.fit(tr(Str::TipVisitLoft), 17, maxTxtW);
-        fonts_.regular.draw(c, sub, tx, by + 62, 17, rgba(187, 247, 208, 220));
-        const float acx = static_cast<float>(bx + bw - 28);
-        const float acy = static_cast<float>(by + bh / 2);
-        c.line(acx - 4.0f, acy - 8.0f, acx + 4.0f, acy, 3.0f, rgba(134, 239, 172));
-        c.line(acx + 4.0f, acy, acx - 4.0f, acy + 8.0f, 3.0f, rgba(134, 239, 172));
+        // Standard PSBox pill button centered directly below the floating sofa/avatar.
+        constexpr int by = 734, bh = 62;
+        const char* lbl = tr(Str::WaitInLoft);
+        const int lblW = fonts_.bold.measure(lbl, 25);
+        int kw = 0;
+        int glyphBlockW = 0;
+        const char* key = nullptr;
+        if (g_keyboardHints) {
+            key = keyLabel(kIconCross);
+            kw = fonts_.bold.measure(key, 15) + 18;
+            glyphBlockW = kw + 14;
+        } else if (input::hasGamepad()) {
+            glyphBlockW = 28 + 14;
+        }
+        const int bw = std::clamp(lblW + glyphBlockW + 76, 320, 740);
+        const int bx = cx - bw / 2;
+        Rect pill{bx, by, bw, bh};
+        c.fillRect(pill, rgba(255, 255, 255, 34), bh / 2);
+        c.strokeRect(pill, kWhite, 3, bh / 2);
+
+        const int startX = bx + (bw - (glyphBlockW + lblW)) / 2;
+        int labelX = startX;
+        if (g_keyboardHints && key) {
+            Rect cap{startX, by + (bh - 28) / 2, kw, 28};
+            c.fillRect(cap, rgba(255, 255, 255, 40), 6);
+            c.strokeRect(cap, kWhite, 2, 6);
+            fonts_.bold.draw(c, key, cap.x + 9, fonts_.bold.centeredY(cap.y, cap.h, 15), 15, kWhite);
+            labelX = startX + kw + 14;
+        } else if (input::hasGamepad()) {
+            drawFaceButton(c, fonts_.bold, circleConfirms_ ? kIconCircle : kIconCross,
+                           static_cast<float>(startX + 14), static_cast<float>(by + bh / 2), 14.0f);
+            labelX = startX + 28 + 14;
+        }
+        fonts_.bold.draw(c, lbl, labelX, fonts_.bold.centeredY(by, bh, 25), 25, kWhite);
+
+        // Unconstrained centered subtitle below the pill button.
+        int subY = 816;
+        for (const auto& line : fonts_.regular.wrap(tr(Str::WaitInLoftSubtitle), 21, compact43_ ? 1080 : 1400, 2)) {
+            drawCentered(c, fonts_.regular, line, subY, 21, rgba(215, 224, 236, 225));
+            subY += 28;
+        }
+
+        const int hitX = std::min(bx, cx - 80);
+        const int hitR = std::max(bx + bw, cx + 80);
+        launchingLoftRect_ = {hitX, 608, hitR - hitX, (by + bh) - 608};
     }
     // Helpful tips filtered dynamically for the active platform, rotating every ~7 seconds.
     const std::string platName = platform::platformName();
@@ -2629,7 +2687,31 @@ void AppUi::drawLaunching(Canvas& c, uint64_t nowMs, bool forTvPreview) {
     const bool isPs4 = platform::isPS4();
     const bool isAndroid = (platName.find("Android") != std::string::npos);
     const bool isWebOs = (platName.find("webOS") != std::string::npos);
-    const bool isDesktop = !isPs5 && !isPs4 && !isAndroid && !isWebOs;
+    const bool isSwitch = (platName.find("Switch") != std::string::npos);
+    const bool isDesktop = !isPs5 && !isPs4 && !isAndroid && !isWebOs && !isSwitch;
+
+    const bool showSwitchGfnDisclaimer = isSwitch && (launching_.provider == provider::ProviderKind::GeForceNow);
+    int disclaimerBottomY = 0;
+    if (showSwitchGfnDisclaimer) {
+        const int maxW = compact43_ ? 1080 : 1480;
+        const auto dLines = fonts_.regular.wrap(tr(Str::SwitchGfnKbmDisclaimer), 19, maxW, 2);
+        int widestLine = 0;
+        for (const auto& line : dLines) {
+            widestLine = std::max(widestLine, fonts_.regular.measure(line, 19));
+        }
+        const int dw = std::min(maxW + 48, widestLine + 56);
+        const int dh = 18 + static_cast<int>(dLines.size()) * 26;
+        const int dy = showQueueLoft ? 874 : 700;
+        Rect dPill{(kW - dw) / 2, dy, dw, dh};
+        c.fillRect(dPill, rgba(245, 158, 11, 24), 16);
+        c.strokeRect(dPill, rgba(251, 191, 36, 115), 1, 16);
+        int ly = dy + 9;
+        for (const auto& line : dLines) {
+            drawCentered(c, fonts_.regular, line, ly, 19, rgba(253, 230, 138, 240));
+            ly += 26;
+        }
+        disclaimerBottomY = dy + dh;
+    }
 
     std::vector<Str> tips;
     tips.reserve(24);
@@ -2685,9 +2767,15 @@ void AppUi::drawLaunching(Canvas& c, uint64_t nowMs, bool forTvPreview) {
     }
     uint64_t elapsedMs = nowMs >= launchingStartMs_ ? (nowMs - launchingStartMs_) : 0;
     size_t tipIndex = tips.empty() ? 0 : (launchingSeed_ + (elapsedMs / 7000)) % tips.size();
-    if (!tips.empty()) drawCentered(c, fonts_.regular, tr(tips[tipIndex]), 900, 22, kDim);
-    if (canEnterQueueLoft()) drawHints(c, {{kIconCross, tr(Str::WaitInLoft)}, {kIconCircle, tr(Str::Cancel)}});
-    else drawHints(c, {{kIconCircle, tr(Str::Cancel)}});
+    if (!tips.empty()) {
+        if (showSwitchGfnDisclaimer && showQueueLoft) {
+            const int tipY = disclaimerBottomY + 26;
+            if (tipY <= 964) drawCentered(c, fonts_.regular, tr(tips[tipIndex]), tipY, 22, kDim);
+        } else {
+            drawCentered(c, fonts_.regular, tr(tips[tipIndex]), showQueueLoft ? 924 : 900, 22, kDim);
+        }
+    }
+    drawHints(c, {{kIconCircle, tr(Str::Cancel)}});
 }
 
 void AppUi::drawError(Canvas& c) {
@@ -3199,7 +3287,6 @@ namespace {
 // Game-style arrowhead (tip at 0,0, no tail), rasterised once with 4x4 supersampling.
 // The outline follows the distance to the edges, which also rounds the corners.
 constexpr int kCurW = 44, kCurH = 56;  // mask size at Extra large text size
-constexpr int kCurMargin = 5;
 // The arrowhead as sharp corners, and the radius of the arc that replaces each one. The outline is
 // drawn inward from this shape, so each radius must exceed kBorder for the white fill to round too.
 struct CurPt {
@@ -3260,41 +3347,79 @@ float curEdgeDist(float x, float y) {
 }
 }  // namespace
 
-void AppUi::drawMouseCursor(Canvas& c, float cursorX, float cursorY) {
-    // Follows the text size setting; the polygon above is the Extra large size.
-    const float scale = app::uiScaleFactor(settings_.uiScale) / app::uiScaleFactor(2);
-    const int w = static_cast<int>(std::ceil(kCurW * scale)), h = static_cast<int>(std::ceil(kCurH * scale));
-    static float s_scale = 0.f;
-    static std::vector<uint8_t> s_outline, s_fill;
-    if (s_scale != scale) {
-        s_scale = scale;
-        s_outline.assign(w * h, 0);
-        s_fill.assign(w * h, 0);
-        constexpr int SS = 4;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                int outer = 0, inner = 0;
-                for (int sy = 0; sy < SS; ++sy) {
-                    for (int sx = 0; sx < SS; ++sx) {
-                        // Sample in unscaled cursor units.
-                        float px = (x + (sx + 0.5f) / SS - kCurMargin) / scale;
-                        float py = (y + (sy + 0.5f) / SS - kCurMargin) / scale;
-                        const bool in = curInside(px, py);
-                        if (!in) continue;
-                        ++outer;
-                        if (curEdgeDist(px, py) >= kBorder) ++inner;
-                    }
+namespace {
+struct CursorMasks {
+    int w = 0, h = 0, margin = 0;  // the tip is at (margin, margin)
+    std::vector<uint8_t> outline, fill;
+};
+
+CursorMasks rasteriseCursor(float scale) {
+    CursorMasks m;
+    m.margin = static_cast<int>(std::ceil(4.f * scale));
+    m.w = static_cast<int>(std::ceil((kCurW + 4) * scale));
+    m.h = static_cast<int>(std::ceil((kCurH + 4) * scale));
+    m.outline.assign(static_cast<size_t>(m.w) * m.h, 0);
+    m.fill.assign(static_cast<size_t>(m.w) * m.h, 0);
+    constexpr int SS = 4;
+    for (int y = 0; y < m.h; ++y) {
+        for (int x = 0; x < m.w; ++x) {
+            int outer = 0, inner = 0;
+            for (int sy = 0; sy < SS; ++sy) {
+                for (int sx = 0; sx < SS; ++sx) {
+                    // Sample in unscaled cursor units.
+                    const float px = (x + (sx + 0.5f) / SS - m.margin) / scale;
+                    const float py = (y + (sy + 0.5f) / SS - m.margin) / scale;
+                    if (!curInside(px, py)) continue;
+                    ++outer;
+                    if (curEdgeDist(px, py) >= kBorder) ++inner;
                 }
-                s_outline[y * w + x] = static_cast<uint8_t>(255 * outer / (SS * SS));
-                s_fill[y * w + x] = static_cast<uint8_t>(255 * inner / (SS * SS));
             }
+            m.outline[static_cast<size_t>(y) * m.w + x] = static_cast<uint8_t>(255 * outer / (SS * SS));
+            m.fill[static_cast<size_t>(y) * m.w + x] = static_cast<uint8_t>(255 * inner / (SS * SS));
         }
     }
-    int ix = static_cast<int>(std::round(cursorX)) - kCurMargin;
-    int iy = static_cast<int>(std::round(cursorY)) - kCurMargin;
-    c.drawMask(s_outline.data(), w, h, w, ix + 3, iy + 3, rgba(0, 0, 0, 70));  // soft shadow
-    c.drawMask(s_outline.data(), w, h, w, ix, iy, rgba(0, 0, 0, 240));
-    c.drawMask(s_fill.data(), w, h, w, ix, iy, rgba(255, 255, 255, 255));
+    return m;
+}
+
+// The cursor follows the text size setting; the polygon above is the Extra large size.
+float cursorTextScale(int uiScale) { return app::uiScaleFactor(uiScale) / app::uiScaleFactor(2); }
+}  // namespace
+
+void AppUi::drawMouseCursor(Canvas& c, float cursorX, float cursorY) {
+    static float s_scale = 0.f;
+    static CursorMasks s_m;
+    const float scale = cursorTextScale(settings_.uiScale);
+    if (s_scale != scale) {
+        s_scale = scale;
+        s_m = rasteriseCursor(scale);
+    }
+    const int ix = static_cast<int>(std::round(cursorX)) - s_m.margin;
+    const int iy = static_cast<int>(std::round(cursorY)) - s_m.margin;
+    c.drawMask(s_m.outline.data(), s_m.w, s_m.h, s_m.w, ix + 3, iy + 3, rgba(0, 0, 0, 70));  // soft shadow
+    c.drawMask(s_m.outline.data(), s_m.w, s_m.h, s_m.w, ix, iy, rgba(0, 0, 0, 240));
+    c.drawMask(s_m.fill.data(), s_m.w, s_m.h, s_m.w, ix, iy, rgba(255, 255, 255, 255));
+}
+
+CursorImage AppUi::cursorImage(float pixelsPerUnit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const float scale = cursorTextScale(settings_.uiScale) * pixelsPerUnit;
+    const CursorMasks m = rasteriseCursor(scale);
+    CursorImage img{m.w, m.h, m.margin, std::vector<uint32_t>(static_cast<size_t>(m.w) * m.h, 0)};
+    const int shadow = static_cast<int>(std::lround(3.f * scale));
+    for (int y = 0; y < m.h; ++y) {
+        for (int x = 0; x < m.w; ++x) {
+            const int sx = x - shadow, sy = y - shadow;
+            const float sh = sx >= 0 && sy >= 0 ? m.outline[static_cast<size_t>(sy) * m.w + sx] / 255.f * (70.f / 255.f) : 0.f;
+            const float line = m.outline[static_cast<size_t>(y) * m.w + x] / 255.f * (240.f / 255.f);
+            const float fill = m.fill[static_cast<size_t>(y) * m.w + x] / 255.f;
+            const float black = line + sh * (1.f - line);
+            const float alpha = fill + black * (1.f - fill);
+            if (alpha <= 0.f) continue;
+            const auto v = static_cast<uint8_t>(std::lround(255.f * fill / alpha));
+            img.px[static_cast<size_t>(y) * m.w + x] = rgba(v, v, v, static_cast<uint8_t>(std::lround(255.f * alpha)));
+        }
+    }
+    return img;
 }
 
 namespace {
@@ -3516,11 +3641,28 @@ void AppUi::drawOnboarding(Canvas& c, uint64_t nowMs) {
     c.gradientV({0, 0, kW, 250}, rgba(6, 8, 10, 225), rgba(6, 8, 10, 0));
     c.gradientV({0, kH - 220, kW, 220}, rgba(6, 8, 10, 0), rgba(6, 8, 10, 225));
 
-    // Top-center brand header
+    // Top-center brand header (no emblem above title on any platform)
+    auto drawOutlinedCentered = [&](const Font& f, const std::string& text, int centerX, int y, int px,
+                                    Color color, uint8_t shadowAlpha) {
+        const int tx = centerX - f.measure(text, px) / 2;
+        const Color outlineCol = rgba(0, 0, 0, static_cast<uint8_t>((shadowAlpha * 3) / 4));
+        const Color dropCol = rgba(0, 0, 0, shadowAlpha);
+        f.draw(c, text, tx - 2, y, px, outlineCol);
+        f.draw(c, text, tx + 2, y, px, outlineCol);
+        f.draw(c, text, tx, y - 2, px, outlineCol);
+        f.draw(c, text, tx, y + 2, px, outlineCol);
+        f.draw(c, text, tx - 1, y - 1, px, outlineCol);
+        f.draw(c, text, tx + 1, y - 1, px, outlineCol);
+        f.draw(c, text, tx - 1, y + 1, px, outlineCol);
+        f.draw(c, text, tx + 1, y + 1, px, outlineCol);
+        f.draw(c, text, tx, y + 3, px, dropCol);
+        f.draw(c, text, tx + 2, y + 4, px, dropCol);
+        f.draw(c, text, tx, y, px, color);
+    };
     const int cx = kW / 2;
-    drawPsboxLogo(c, static_cast<float>(cx), 54.0f, 18.0f);
-    drawCentered(c, fonts_.bold, tr(Str::OnboardingTitle), 92, compact43_ ? 38 : 42, kWhite);
-    drawCentered(c, fonts_.regular, tr(Str::OnboardingSubtitle), compact43_ ? 146 : 150, 22, rgba(215, 225, 220));
+    drawOutlinedCentered(fonts_.bold, tr(Str::OnboardingTitle), cx, 62, compact43_ ? 46 : 54, kWhite, 210);
+    drawOutlinedCentered(fonts_.regular, tr(Str::OnboardingSubtitle), cx, 132, compact43_ ? 26 : 30,
+                         rgba(225, 235, 230), 190);
 
     // Lock provider emblems dead-center inside the two artwork energy orbs!
     struct SideSpec {
@@ -3528,14 +3670,14 @@ void AppUi::drawOnboarding(Canvas& c, uint64_t nowMs) {
         float orbY;
         float focus;  // 1.0 focused, 0.0 unfocused
         Str title;
-        const char* sub;
+        Str sub;
         Color glowPill;
         bool isGfn;
     };
     const SideSpec sides[2] = {
-        {649.0f, 545.0f, 1.0f - e, Str::XboxCloudName, "Game Pass • Own Games • Remote Play",
+        {649.0f, 545.0f, 1.0f - e, Str::XboxCloudName, Str::OnboardingXboxSubtitle,
          rgba(16, 124, 16, 232), false},
-        {1232.0f, 545.0f, e, Str::GeForceNowName, "PC Cloud • Steam • Epic • Ubisoft",
+        {1232.0f, 545.0f, e, Str::GeForceNowName, Str::OnboardingGfnSubtitle,
          rgba(118, 185, 0, 232), true},
     };
 
@@ -3556,31 +3698,30 @@ void AppUi::drawOnboarding(Canvas& c, uint64_t nowMs) {
             drawLogo(c, s.orbX, s.orbY, emblemR);
         }
 
-        // Frosted dark scrim card cleanly below the orb for razor-sharp text contrast
-        const int cardW = compact43_ ? 400 : 470;
-        const int cardH = 104;
-        const int cardX = static_cast<int>(std::lround(s.orbX)) - cardW / 2;
-        const int cardY = 696;
-        const uint8_t scrimA = static_cast<uint8_t>(115.0f + 55.0f * s.focus);
-        c.fillRect({cardX, cardY, cardW, cardH}, rgba(8, 12, 10, scrimA), 18);
-        c.strokeRect({cardX, cardY, cardW, cardH}, rgba(255, 255, 255, static_cast<uint8_t>(18.0f + 22.0f * s.focus)), 1, 18);
+        // Crisp outlined/shadowed typography directly over the artwork (no black scrim box)
+        const int maxTitleW = compact43_ ? 440 : 540;
+        const int titlePx = static_cast<int>(std::lround(38.0f + 8.0f * s.focus));
+        const std::string titleTxt = fonts_.bold.fit(tr(s.title), titlePx, maxTitleW);
+        const uint8_t titleAlpha = static_cast<uint8_t>(190.0f + 65.0f * s.focus);
+        const uint8_t titleShadow = static_cast<uint8_t>(165.0f + 70.0f * s.focus);
+        drawOutlinedCentered(fonts_.bold, titleTxt, static_cast<int>(std::lround(s.orbX)), 678,
+                             titlePx, withAlpha(kWhite, titleAlpha), titleShadow);
 
-        const int titlePx = static_cast<int>(std::lround(28.0f + 6.0f * s.focus));
-        const std::string titleTxt = fonts_.bold.fit(tr(s.title), titlePx, cardW - 36);
-        const int tw = fonts_.bold.measure(titleTxt, titlePx);
-        const uint8_t titleAlpha = static_cast<uint8_t>(180.0f + 75.0f * s.focus);
-        fonts_.bold.draw(c, titleTxt, static_cast<int>(s.orbX) - tw / 2, cardY + 18,
-                         titlePx, withAlpha(kWhite, titleAlpha));
+        const int subPx = compact43_ ? 21 : 23;
+        const int maxSubW = compact43_ ? 430 : 540;
+        const auto subLines = fonts_.regular.wrap(tr(s.sub), subPx, maxSubW, 2);
+        const uint8_t subAlpha = static_cast<uint8_t>(170.0f + 85.0f * s.focus);
+        const uint8_t subShadow = static_cast<uint8_t>(155.0f + 75.0f * s.focus);
+        int subY = 738;
+        for (const auto& line : subLines) {
+            drawOutlinedCentered(fonts_.regular, line, static_cast<int>(std::lround(s.orbX)), subY,
+                                 subPx, withAlpha(rgba(232, 240, 236), subAlpha), subShadow);
+            subY += subPx + 7;
+        }
 
-        const std::string subTxt = fonts_.regular.fit(s.sub, 19, cardW - 32);
-        const int sw = fonts_.regular.measure(subTxt, 19);
-        const uint8_t subAlpha = static_cast<uint8_t>(145.0f + 95.0f * s.focus);
-        fonts_.regular.draw(c, subTxt, static_cast<int>(s.orbX) - sw / 2, cardY + 62,
-                            19, withAlpha(rgba(225, 235, 230), subAlpha));
-
-        const int pillW = static_cast<int>(std::lround(196.0f + 44.0f * s.focus));
-        const int pillH = static_cast<int>(std::lround(46.0f + 8.0f * s.focus));
-        Rect pill{static_cast<int>(std::lround(s.orbX)) - pillW / 2, 828, pillW, pillH};
+        const int pillW = static_cast<int>(std::lround(204.0f + 44.0f * s.focus));
+        const int pillH = static_cast<int>(std::lround(48.0f + 8.0f * s.focus));
+        Rect pill{static_cast<int>(std::lround(s.orbX)) - pillW / 2, 824, pillW, pillH};
         if (isFocused) {
             c.fillRect(pill, s.glowPill, pillH / 2);
             c.strokeRect({pill.x - 3, pill.y - 3, pill.w + 6, pill.h + 6}, kWhite, 3, pillH / 2 + 3);
@@ -3624,12 +3765,11 @@ float AppUi::accountCenterMaxScrollLocked() const {
     const int rowH = acctRowH(settings_.uiScale);
     const int leftH = calcAcctCardHeight(accountCenterLeftRowsLocked().size(), rowH);
     const int rightH = calcAcctCardHeight(accountCenterRightRowsLocked().size(), rowH);
-    const int psboxH = gamertag_.empty() ? calcAcctCardHeight(1, rowH) : 0;
     int totalH;
     if (compact43_) {
-        totalH = leftH + kAcctCardGap + rightH + (psboxH > 0 ? kAcctCardGap + psboxH : 0);
+        totalH = leftH + kAcctCardGap + rightH;
     } else {
-        totalH = std::max(leftH, rightH) + (psboxH > 0 ? kAcctCardGap + psboxH : 0);
+        totalH = std::max(leftH, rightH);
     }
     const int viewportH = acctClipBottom(settings_.uiScale) - kAcctClipTop;
     return std::max(0.0f, static_cast<float>(totalH + 16) - static_cast<float>(viewportH));
@@ -3669,10 +3809,6 @@ void AppUi::ensureAccountCenterFocusVisibleLocked() {
         const int cardY = compact43_ ? (listTop + leftH + kAcctCardGap) : listTop;
         top = static_cast<float>(cardY + kAcctHeaderH + ri * (rowH + kAcctRowGap));
         topAnchor = (ri == 0) ? static_cast<float>(cardY) : top;
-    } else if (rowId == 7) {
-        const int cardY = listTop + (compact43_ ? (leftH + kAcctCardGap + rightH) : std::max(leftH, rightH)) + kAcctCardGap;
-        top = static_cast<float>(cardY + kAcctHeaderH);
-        topAnchor = static_cast<float>(cardY);
     }
     const float bot = top + static_cast<float>(rowH);
     const int clipBottom = acctClipBottom(settings_.uiScale);
@@ -3711,7 +3847,6 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
     const auto rightRows = accountCenterRightRowsLocked();
     const int leftRawH = calcAcctCardHeight(leftRows.size(), rowH);
     const int rightRawH = calcAcctCardHeight(rightRows.size(), rowH);
-    const int psboxH = gamertag_.empty() ? calcAcctCardHeight(1, rowH) : 0;
 
     // Equal height side-by-side cards in 16:9 for clean symmetry
     const int sideCardH = compact43_ ? 0 : std::max({leftRawH, rightRawH, 420});
@@ -3925,23 +4060,6 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
         }
     }
 
-    // Optional full-width PSBox Loft Display Name bar (only shown when no Xbox gamertag is connected)
-    if (gamertag_.empty()) {
-        const Color psbBlue = rgba(56, 189, 248);
-        const int cardY = compact43_ ? (gfnCardY + gfnCardH + kAcctCardGap) : (listTop + sideCardH + kAcctCardGap);
-        Rect card{margin, cardY, totalW, psboxH};
-        c.fillRect(card, rgba(255, 255, 255, 10), 20);
-        c.strokeRect(card, rgba(255, 255, 255, 26), 1, 20);
-        c.fillRect({card.x, card.y + 22, 4, 36}, psbBlue, 2);
-        drawPsboxLogo(c, static_cast<float>(card.x + 42), static_cast<float>(card.y + 40), 17.0f);
-        fonts_.bold.draw(c, tr(Str::PsboxDisplayName), card.x + 70, card.y + 25, 26, kWhite);
-        std::string info = effectiveLoftDisplayNameLocked();
-        if (!accountStatus_.psboxUserId.empty()) info += "  •  " + accountStatus_.psboxUserId;
-        drawStatusPill(card, info, false, psbBlue);
-        drawRow(7, {card.x + 24, card.y + kAcctHeaderH, card.w - 48, rowH},
-                tr(Str::EditDisplayName), effectiveLoftDisplayNameLocked(), false, 0, psbBlue);
-    }
-
     c.resetClip();
 
     if (maxScroll > 1.0f) {
@@ -3970,7 +4088,6 @@ void AppUi::drawAccountCenter(Canvas& c, uint64_t nowMs) {
             case 3: descId = Str::AcctDescGfnRegion; break;
             case 4: descId = Str::AcctDescGfnStores; break;
             case 6: descId = Str::AcctDescDisconnectGfn; break;
-            case 7: descId = Str::AcctDescPsboxName; break;
             default: break;
         }
         if (descId != Str::Count) {
@@ -4178,6 +4295,7 @@ void AppUi::drawGfnStoresModal(Canvas& c, uint64_t nowMs) {
         const bool enabled = isGfnStoreEnabledInCsv(gfnPreferredStore_, tok);
         const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
         const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+        const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
         const bool syncing = detail && detail->syncState == "SYNC_IN_PROGRESS";
         const int syncedGames = detail ? detail->syncedGames : 0;
         const std::string userDisplay = detail ? detail->userDisplayName : std::string();
@@ -4221,13 +4339,14 @@ void AppUi::drawGfnStoresModal(Canvas& c, uint64_t nowMs) {
                                      colFocus ? rgba(12, 20, 8) : rgba(217, 249, 157));
                 rightCursor = linkBtn.x - 10;
             } else {
+                const int unlinkCol = syncable ? 2 : 1;
                 const bool confirmingUnlink = (gfnStoresUnlinkConfirmStore_ == slug);
                 const std::string unlinkLbl = confirmingUnlink ? std::string(tr(Str::GfnStoreUnlinkConfirm))
                                                                : std::string(tr(Str::GfnStoreUnlink));
                 const int uw = fonts_.semibold.measure(unlinkLbl, 15) + 22;
                 Rect unlinkBtn{rightCursor - uw, rr.y + (rr.h - 32) / 2, uw, 32};
                 gfnStoresUnlinkRects_.push_back({i, unlinkBtn});
-                const bool uFocus = rowFocused && gfnStoresModalCol_ == 2;
+                const bool uFocus = rowFocused && gfnStoresModalCol_ == unlinkCol;
                 c.fillRect(unlinkBtn,
                            confirmingUnlink ? rgba(220, 38, 38, 220)
                                             : (uFocus ? rgba(220, 38, 38, 150) : rgba(255, 255, 255, 16)),
@@ -4240,16 +4359,18 @@ void AppUi::drawGfnStoresModal(Canvas& c, uint64_t nowMs) {
                                      (confirmingUnlink || uFocus) ? kWhite : kGray);
                 rightCursor = unlinkBtn.x - 8;
 
-                const std::string syncLbl = syncing ? std::string(tr(Str::GfnStoreSyncing)) : std::string(tr(Str::GfnStoreResync));
-                const int sw = fonts_.semibold.measure(syncLbl, 15) + 22;
-                Rect syncBtn{rightCursor - sw, rr.y + (rr.h - 32) / 2, sw, 32};
-                gfnStoresSyncRects_.push_back({i, syncBtn});
-                const bool sFocus = rowFocused && gfnStoresModalCol_ == 1;
-                c.fillRect(syncBtn, sFocus ? rgba(118, 185, 0, 200) : rgba(118, 185, 0, 36), 9);
-                c.strokeRect(syncBtn, sFocus ? kWhite : rgba(163, 230, 53, 140), sFocus ? 2 : 1, 9);
-                fonts_.semibold.draw(c, syncLbl, syncBtn.x + 11, fonts_.semibold.centeredY(syncBtn.y, syncBtn.h, 15), 15,
-                                     sFocus ? rgba(12, 20, 8) : rgba(217, 249, 157));
-                rightCursor = syncBtn.x - 12;
+                if (syncable) {
+                    const std::string syncLbl = syncing ? std::string(tr(Str::GfnStoreSyncing)) : std::string(tr(Str::GfnStoreResync));
+                    const int sw = fonts_.semibold.measure(syncLbl, 15) + 22;
+                    Rect syncBtn{rightCursor - sw, rr.y + (rr.h - 32) / 2, sw, 32};
+                    gfnStoresSyncRects_.push_back({i, syncBtn});
+                    const bool sFocus = rowFocused && gfnStoresModalCol_ == 1;
+                    c.fillRect(syncBtn, sFocus ? rgba(118, 185, 0, 200) : rgba(118, 185, 0, 36), 9);
+                    c.strokeRect(syncBtn, sFocus ? kWhite : rgba(163, 230, 53, 140), sFocus ? 2 : 1, 9);
+                    fonts_.semibold.draw(c, syncLbl, syncBtn.x + 11, fonts_.semibold.centeredY(syncBtn.y, syncBtn.h, 15), 15,
+                                         sFocus ? rgba(12, 20, 8) : rgba(217, 249, 157));
+                    rightCursor = syncBtn.x - 12;
+                }
             }
         }
 
@@ -4268,6 +4389,7 @@ void AppUi::drawGfnStoresModal(Canvas& c, uint64_t nowMs) {
             std::string stTxt = tr(Str::GfnStoreLinked);
             if (!userDisplay.empty()) stTxt += " • " + userDisplay;
             if (syncedGames > 0) stTxt += " • " + trf(Str::GfnStoreSyncedCount, std::to_string(syncedGames));
+            else if (!syncable) stTxt += " • " + std::string(tr(Str::GfnStoreLinkOnly));
             fonts_.semibold.drawTruncated(c, stTxt, statusX, fonts_.semibold.centeredY(rr.y, rr.h, 16),
                                           16, maxStatusW, rgba(134, 239, 172));
         } else {

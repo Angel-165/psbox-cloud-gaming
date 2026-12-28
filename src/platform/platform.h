@@ -160,6 +160,12 @@ bool writeFileAtomic(const std::string& path, const std::string& data);
 // desktop (mode 0600); nothing on the PS5, which has no other users.
 void makePrivate(const std::string& path);
 
+// Stable hardware/OS-scoped device identifier for credential sealing (empty if unavailable).
+std::string deviceHardwareId();
+// Optional OS-native secret protection (Windows DPAPI). Returns false where unsupported.
+bool protectSecret(const std::string& plain, std::string& out);
+bool unprotectSecret(const std::string& blob, std::string& plain);
+
 // Crash guard address / context helpers for POSIX platforms
 void getCodeBounds(uintptr_t& base, uintptr_t& end);
 bool findModuleByAddr(uintptr_t addr, char* nameBuf, size_t nameCap, uintptr_t& baseAddr);

@@ -794,4 +794,20 @@ constexpr Column kSpanish = {
     "Inicia sesión en GeForce NOW para vincular tiendas.", // GfnStoreSignInRequired
     "Cancelando...", // GfnStoreCancelling
     "Catálogo", // GfnStoreToggleCatalog
+    "Game Pass • Juegos propios • Remote Play", // OnboardingXboxSubtitle
+    "Juegos propios de Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net y Gaijin", // OnboardingGfnSubtitle
+    "Error en la consulta DNS a los servidores de Microsoft. Comprueba tu conexión a internet y la configuración de DNS e inténtalo de nuevo.", // DnsLookupFailedGeneric
+    "Renderizador de vídeo", // SwitchRenderer
+    "Framebuffer + NEON (Emulador)", // SwitchRendererFramebuffer
+    "deko3d (Hardware)", // SwitchRendererDeko3d
+    "Selecciona el backend gráfico en Switch: Framebuffer + NEON (compatible con emuladores como Eden) o GPU deko3d (NVTEGRA zero-copy y nitidez en hardware de Switch). Requiere reiniciar.", // SettingDescSwitchRenderer
+    "Ratón con mando", // MenuVirtualMouse
+    "Usa el mando como ratón para ventanas de PC (Steam, Epic, etc.). Stick: mover, A/RT: clic, B/LT: clic der., X: Enter, Y: Esc.", // SettingDescVirtualMouse
+    "Ratón con mando ACTIVADO — Stick: mover · A/RT: clic · B/LT: clic der. · X: Enter · Y: Esc", // VirtualMouseOnToast
+    "Ratón con mando DESACTIVADO", // VirtualMouseOffToast
+    "Juega minijuegos o decora tu sala mientras esperas", // WaitInLoftSubtitle
+    "Nintendo Switch: el ratón y teclado USB pueden no funcionar bien. Usa el Ratón con mando en el menú del juego (+ y -).", // SwitchGfnKbmDisclaimer
+    "GeForce NOW canceló tu puesto en la cola (servidor saturado o tiempo agotado). Intenta unirte a la cola de nuevo.", // GfnQueueAbandoned
+    "Solo inicio automático", // GfnStoreLinkOnly
+    "GeForce NOW no sincroniza esta tienda automáticamente. Marca tus juegos con '+ Mis juegos' en su ficha.", // GfnStoreSyncUnsupported
 };

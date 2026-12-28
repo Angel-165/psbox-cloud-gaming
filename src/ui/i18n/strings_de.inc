@@ -794,4 +794,20 @@ constexpr Column kGerman = {
     "Melde dich zuerst bei GeForce NOW an, um Stores zu verknüpfen.", // GfnStoreSignInRequired
     "Abbruch...", // GfnStoreCancelling
     "Katalog", // GfnStoreToggleCatalog
+    "Game Pass • Eigene Spiele • Remote Play", // OnboardingXboxSubtitle
+    "Eigene Spiele von Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net & Gaijin", // OnboardingGfnSubtitle
+    "DNS-Auflösung für Microsoft-Server fehlgeschlagen. Prüfe deine Internetverbindung und DNS-Einstellungen und versuche es erneut.", // DnsLookupFailedGeneric
+    "Video-Renderer", // SwitchRenderer
+    "Framebuffer + NEON (Emulator)", // SwitchRendererFramebuffer
+    "deko3d (Hardware)", // SwitchRendererDeko3d
+    "Wählt das Grafik-Backend auf der Switch: Framebuffer + NEON (kompatibel mit Emulatoren wie Eden) oder deko3d-GPU (Zero-Copy NVTEGRA & Schärfe auf Switch-Hardware). Neustart erforderlich.", // SettingDescSwitchRenderer
+    "Controller-Maus", // MenuVirtualMouse
+    "Nutzt den Controller als Maus für PC-Dialoge (Steam, Epic usw.). Stick: bewegen, A/RT: Klick, B/LT: Rechtsklick, X: Enter, Y: Esc.", // SettingDescVirtualMouse
+    "Controller-Maus EIN — Stick: bewegen · A/RT: Klick · B/LT: Rechtsklick · X: Enter · Y: Esc", // VirtualMouseOnToast
+    "Controller-Maus AUS", // VirtualMouseOffToast
+    "Spiele Minispiele oder dekoriere dein Zimmer beim Warten", // WaitInLoftSubtitle
+    "Nintendo Switch: USB-Maus & Tastatur funktionieren evtl. nicht zuverlässig. Nutze Controller-Maus im In-Game-Menü (+ und -).", // SwitchGfnKbmDisclaimer
+    "GeForce NOW hat deinen Warteschlangenplatz beendet (Server ausgelastet oder Zeitüberschreitung). Bitte versuche es erneut.", // GfnQueueAbandoned
+    "Nur automatische Anmeldung", // GfnStoreLinkOnly
+    "GeForce NOW synchronisiert diesen Store nicht automatisch. Markiere deine Spiele mit '+ Meine Spiele' auf der Spielseite.", // GfnStoreSyncUnsupported
 };

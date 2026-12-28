@@ -90,7 +90,7 @@ private:
     std::vector<std::pair<std::string, std::string>> buildHeaders(bool includeContentType = true,
                                                                   bool serverInfo = false) const;
     std::string sessionUrl() const;
-    void applySessionJson(const std::string& body);
+    void applySessionJson(const std::string& body, const std::string& polledHost = {});
     bool sendPeerMessage(const std::string& payload, std::string& err);
     bool ensureWsConnected(std::string& err);
     bool pumpWsMessage(int timeoutMs, std::string& err);
@@ -100,9 +100,17 @@ private:
     mutable std::mutex mutex_;
     std::string sessionId_;
     std::string controlBase_;
+    std::string regionalBase_;
     int lastStatus_ = 0;
     int queuePosition_ = -1;
+    int initialQueuePosition_ = -1;
+    int lowestQueuePosition_ = -1;
+    int pendingSpikePosition_ = -1;
+    int pendingSpikeCount_ = 0;
     int queueEtaSeconds_ = -1;
+    int lastLoggedQueuePos_ = -1;
+    std::string lastLoggedControlHost_;
+    std::string lastLoggedStateKey_;
     bool ready_ = false;
     bool failed_ = false;
     std::string errorMessage_;

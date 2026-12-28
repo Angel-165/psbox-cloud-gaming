@@ -139,6 +139,8 @@ private:
     int kbSlotAttached_ = -1;  // the keyboard's slot as a controller, announced
     input::MouseStick mouseStick_;
     input::TouchpadMouse touchMouse_;
+    bool virtualMouse_ = false;
+    input::ControllerMouse ctrlMouse_;
     input::ControllerState kbPad_;  // the keyboard as a controller, this pass
     std::vector<uint8_t> keysInGame_;  // keys the game was told are down
     bool wasStreaming_ = false;

@@ -85,6 +85,7 @@ struct GfnAlsChallenge {
 std::string storeToAlsPlatform(const std::string& store);
 std::string alsPlatformToStore(const std::string& alsPlatform);
 bool isStoreLinkingSupported(const std::string& storeOrPlatform);
+bool isStoreSyncSupported(const std::string& storeOrPlatform);
 
 // Queries public regional PC storefront APIs (Steam / GOG) with strict title matching
 // to resolve live prices and direct store links for purchasable GFN titles.

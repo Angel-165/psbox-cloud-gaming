@@ -527,6 +527,58 @@ bool writeFileAtomic(const std::string& path, const std::string& data) {
 
 void makePrivate(const std::string&) {}
 
+std::string deviceHardwareId() { return {}; }
+
+bool protectSecret(const std::string& plain, std::string& out) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    static constexpr char kEntropy[] = "psbox-account-seal-v3";
+    DATA_BLOB inBlob{};
+    inBlob.cbData = static_cast<DWORD>(plain.size());
+    inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()));
+    DATA_BLOB entropyBlob{};
+    entropyBlob.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
+    DATA_BLOB outBlob{};
+    if (!CryptProtectData(&inBlob, L"PSBox Account", &entropyBlob, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+        return false;
+    }
+    out.assign(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return true;
+#else
+    (void)plain;
+    (void)out;
+    return false;
+#endif
+}
+
+bool unprotectSecret(const std::string& blob, std::string& plain) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    static constexpr char kEntropy[] = "psbox-account-seal-v3";
+    DATA_BLOB inBlob{};
+    inBlob.cbData = static_cast<DWORD>(blob.size());
+    inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(blob.data()));
+    DATA_BLOB entropyBlob{};
+    entropyBlob.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
+    DATA_BLOB outBlob{};
+    if (!CryptUnprotectData(&inBlob, nullptr, &entropyBlob, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+        return false;
+    }
+    plain.assign(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return true;
+#else
+    (void)blob;
+    (void)plain;
+    return false;
+#endif
+}
+
 void setLowLatencyNetwork(bool on) {
 #if defined(_WIN32) || defined(__CYGWIN__)
     static std::atomic<bool> s_current{false};

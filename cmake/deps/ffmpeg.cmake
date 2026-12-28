@@ -3,6 +3,21 @@
 # libavcodec/libswresample/libavutil (H.264 + Opus decoders) from deps/ffmpeg, built by
 # tools/build-ffmpeg.sh into <build>/ffmpeg; run here when missing.
 
+if(XC_TARGET_SWITCH)
+    # Reuse devkitPro's prebuilt FFmpeg 61 static libs inside /opt/devkitpro/portlibs/switch.
+    set(XC_SWITCH_PORTLIBS "/opt/devkitpro/portlibs/switch")
+    add_library(xc_ffmpeg INTERFACE)
+    target_include_directories(xc_ffmpeg INTERFACE "${XC_SWITCH_PORTLIBS}/include")
+    target_link_libraries(xc_ffmpeg INTERFACE
+        "${XC_SWITCH_PORTLIBS}/lib/libavcodec.a"
+        "${XC_SWITCH_PORTLIBS}/lib/libswresample.a"
+        "${XC_SWITCH_PORTLIBS}/lib/libavutil.a"
+        "${XC_SWITCH_PORTLIBS}/lib/libdav1d.a"
+        "${XC_SWITCH_PORTLIBS}/lib/libz.a"
+        m)
+    return()
+endif()
+
 set(XC_FFMPEG_DIR "${CMAKE_BINARY_DIR}/ffmpeg")
 if(NOT EXISTS "${XC_FFMPEG_DIR}/lib/libswresample.a")
     if(XCLOUD_PS5)

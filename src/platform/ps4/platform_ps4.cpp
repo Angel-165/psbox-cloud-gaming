@@ -1291,11 +1291,12 @@ void setThreadAffinity(ThreadRole role, const char* name) {
         }
     }
 
-    const bool isBgTask = role == ThreadRole::Worker && name &&
-                          (std::strcmp(name, "xcloud_img") == 0 || std::strcmp(name, "xcloud_hydr") == 0 ||
-                           std::strcmp(name, "xcloud_price") == 0 || std::strcmp(name, "xcloud_upd") == 0 ||
-                           std::strcmp(name, "xcloud_web") == 0);
-    const int targetPrio = isBgTask ? 740 : 700;
+    // Keep all title threads at priority 700 on PS4: lowering background tasks (e.g.
+    // xcloud_price, xcloud_img) to 740 caused priority-inversion deadlocks inside OpenOrbis
+    // musl's no-op __wait spinlocks (malloc/free) whenever the 60 s achievement poll ran
+    // during streaming (103/103 PS4 stall logs on v1.9.9).
+    (void)role;
+    const int targetPrio = 700;
 
     int rc = scePthreadSetaffinity(scePthreadSelf(), orbisMask);
     if (rc != 0) {
@@ -1432,5 +1433,47 @@ void extractSignalContext(void* uctx, void* siginfo, uintptr_t& pc, uintptr_t& r
     }
 }
 
+std::string deviceHardwareId() { return "ps4"; }
+bool protectSecret(const std::string&, std::string&) { return false; }
+bool unprotectSecret(const std::string&, std::string&) { return false; }
+
 }  // namespace xc::platform
+
+// OpenOrbis musl headers expose Linux signal constants and struct sigaction layout,
+// while PS4 libkernel expects the FreeBSD/Orbis ABI (SIGBUS=10, SA_SIGINFO=0x40,
+// SA_RESETHAND=0x04, 32-byte struct sigaction).
+namespace {
+constexpr int kOrbisSigBus = 10;
+constexpr int kOrbisSaSiginfo = 0x40;
+constexpr int kOrbisSaResethand = 0x04;
+struct OrbisSigaction {
+    union {
+        void (*handler)(int);
+        void (*sigaction_fn)(int, siginfo_t*, void*);
+    };
+    int flags;
+    uint32_t mask[4];
+};
+static_assert(sizeof(OrbisSigaction) == 32 && offsetof(OrbisSigaction, flags) == 8 &&
+                  offsetof(OrbisSigaction, mask) == 12,
+              "FreeBSD/Orbis struct sigaction layout");
+}  // namespace
+
+extern "C" int xc_platform_sigbus_override() {
+    return kOrbisSigBus;
+}
+
+extern "C" void xc_platform_install_sigaction(int sig, void (*fn)(int, siginfo_t*, void*)) {
+    OrbisSigaction sa{};
+    sa.sigaction_fn = fn;
+    sa.flags = kOrbisSaSiginfo | kOrbisSaResethand;
+    ::sigaction(sig, reinterpret_cast<const struct sigaction*>(&sa), nullptr);
+}
+
+extern "C" void xc_platform_reset_sigaction(int sig) {
+    OrbisSigaction dfl{};
+    dfl.handler = SIG_DFL;
+    dfl.flags = 0;
+    ::sigaction(sig, reinterpret_cast<const struct sigaction*>(&dfl), nullptr);
+}
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
 // LG webOS hardware H.264 video decoder (and coordinated PCM audio handoff)
-// via libNDL_directmedia.so.1 (NDL DirectMedia API v2, webOS 5+).
+// via libNDL_directmedia.so.1 (supports both API v1 on webOS 4.x and API v2 on webOS 5+).
 // Loaded dynamically via dlopen so builds remain portable and fall back cleanly
 // to FFmpeg software decode if NDL fails to initialize.
 #include "media/hw_decoder.h"
@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -71,6 +72,25 @@ static_assert(sizeof(NdlDirectMediaDataInfo::video) == 16, "NDL video info ABI m
 static_assert(sizeof(NdlDirectMediaDataInfo::audio) == 32, "NDL audio info ABI mismatch");
 static_assert(sizeof(NdlDirectMediaDataInfo) == 48, "NDL media info ABI mismatch");
 
+// Exact ABI definitions from libndl-media/NDL_directmedia_types.h (API v1, webOS 4.x).
+struct NdlDirectVideoDataInfoV1 {
+    int width;
+    int height;
+    int source;  // 1 = NDL_DIRECTVIDEO_SRC_TYPE_H264
+};
+struct NdlDirectAudioDataInfoV1 {
+    unsigned int number_of_channel;
+    unsigned int bit_per_sample;
+    int no_delay_mode;        // 1 = CUSTOM
+    int no_delay_upper_time;  // 48
+    int no_delay_lower_time;  // 16
+    int channel;              // 0 = MAIN
+    int source;               // 1 = PCM
+    int frequency;            // 10 = NDL_DIRECTAUDIO_SAMPLING_FREQ_48_KHZ
+};
+static_assert(sizeof(NdlDirectVideoDataInfoV1) == 12, "NDL v1 video info ABI mismatch");
+static_assert(sizeof(NdlDirectAudioDataInfoV1) == 32, "NDL v1 audio info ABI mismatch");
+
 using FnInit = int (*)(const char*, ResourceReleased);
 using FnQuit = int (*)(void);
 using FnLoad = int (*)(NdlDirectMediaDataInfo*, NDLMediaLoadCallback);
@@ -82,6 +102,13 @@ using FnVideoSetArea = int (*)(int, int, int, int);
 using FnVideoFlush = int (*)(void);
 using FnVideoGetBufLen = int (*)(int*);
 using FnAudioPlay = int (*)(void*, unsigned int, long long);
+// v1 (webOS 4.x)
+using FnVideoOpenV1 = int (*)(NdlDirectVideoDataInfoV1*);
+using FnVideoCloseV1 = int (*)(void);
+using FnVideoPlayV1 = int (*)(void*, unsigned int);
+using FnAudioOpenV1 = int (*)(NdlDirectAudioDataInfoV1*);
+using FnAudioCloseV1 = int (*)(void);
+using FnAudioPlayV1 = int (*)(void*, unsigned int);
 
 struct NdlSymbols {
     void* lib = nullptr;
@@ -96,6 +123,14 @@ struct NdlSymbols {
     FnVideoFlush videoFlush = nullptr;
     FnVideoGetBufLen videoGetBufLen = nullptr;
     FnAudioPlay audioPlay = nullptr;
+    // v1 (webOS 4.x)
+    FnVideoOpenV1 videoOpenV1 = nullptr;
+    FnVideoCloseV1 videoCloseV1 = nullptr;
+    FnVideoPlayV1 videoPlayV1 = nullptr;
+    FnAudioOpenV1 audioOpenV1 = nullptr;
+    FnAudioCloseV1 audioCloseV1 = nullptr;
+    FnAudioPlayV1 audioPlayV1 = nullptr;
+    int apiVersion = 0;  // 0 = unavailable, 1 = webOS 4.x, 2 = webOS 5+
     bool attempted = false;
     bool ok = false;
 };
@@ -104,13 +139,25 @@ NdlSymbols g_ndl;
 std::mutex g_ndlMutex;
 std::atomic<bool> g_ndlAudioActive{false};
 std::atomic<bool> g_ndlSessionReady{false};
-std::atomic<int64_t> g_ndlStartUs{0};
+std::atomic<int64_t> g_ndlStartMs{0};
 std::vector<int16_t> g_pcmScratch;
 
 int64_t monoUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+int64_t monoMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int64_t ndlPtsMsLocked() {
+    const int64_t now = monoMs();
+    const int64_t base = g_ndlStartMs.load(std::memory_order_acquire);
+    return now > base ? (now - base) : 0;
 }
 
 const char* ndlErrLocked() {
@@ -142,9 +189,24 @@ bool loadSymbolsLocked() {
     g_ndl.videoFlush = reinterpret_cast<FnVideoFlush>(sym("NDL_DirectVideoFlushRenderBuffer"));
     g_ndl.videoGetBufLen = reinterpret_cast<FnVideoGetBufLen>(sym("NDL_DirectVideoGetRenderBufferLength"));
     g_ndl.audioPlay = reinterpret_cast<FnAudioPlay>(sym("NDL_DirectAudioPlay"));
+    g_ndl.videoOpenV1 = reinterpret_cast<FnVideoOpenV1>(sym("NDL_DirectVideoOpen"));
+    g_ndl.videoCloseV1 = reinterpret_cast<FnVideoCloseV1>(sym("NDL_DirectVideoClose"));
+    g_ndl.videoPlayV1 = reinterpret_cast<FnVideoPlayV1>(sym("NDL_DirectVideoPlay"));
+    g_ndl.audioOpenV1 = reinterpret_cast<FnAudioOpenV1>(sym("NDL_DirectAudioOpen"));
+    g_ndl.audioCloseV1 = reinterpret_cast<FnAudioCloseV1>(sym("NDL_DirectAudioClose"));
+    g_ndl.audioPlayV1 = reinterpret_cast<FnAudioPlayV1>(sym("NDL_DirectAudioPlay"));
 
-    g_ndl.ok = (g_ndl.init && g_ndl.quit && g_ndl.load && g_ndl.unload && g_ndl.videoPlay);
-    if (!g_ndl.ok) {
+    if (g_ndl.init && g_ndl.quit && g_ndl.load && g_ndl.unload && g_ndl.videoPlay) {
+        g_ndl.apiVersion = 2;
+        g_ndl.ok = true;
+        XC_LOGI("webos ndl: loaded API v2 (webOS 5+)");
+    } else if (g_ndl.init && g_ndl.quit && g_ndl.videoOpenV1 && g_ndl.videoCloseV1 && g_ndl.videoPlayV1) {
+        g_ndl.apiVersion = 1;
+        g_ndl.ok = true;
+        XC_LOGI("webos ndl: loaded API v1 (webOS 4.x)");
+    } else {
+        g_ndl.apiVersion = 0;
+        g_ndl.ok = false;
         XC_LOGW("webos ndl: required symbols missing in libNDL_directmedia");
     }
     return g_ndl.ok;
@@ -156,8 +218,12 @@ void onResourceReleased(const char* type) {
 }
 
 void onMediaLoad(int type, long long numValue, const char* strValue) {
-    XC_LOGI("webos ndl: event type=%d val=%lld str=%s",
-            type, numValue, strValue ? strValue : "");
+    const char* label = type == 0x16 ? "LOADCOMPLETED"
+                      : type == 0x17 ? "UNLOADCOMPLETED"
+                      : type == 0x1a ? "PLAYING"
+                                     : "EVENT";
+    XC_LOGI("webos ndl: %s type=0x%02x val=%lld str=%s",
+            label, type, numValue, strValue ? strValue : "");
 }
 
 bool hasSpsOrIdr(const uint8_t* data, size_t len) {
@@ -188,6 +254,7 @@ struct NdlDecoderState {
     int height = 1080;
     bool inited = false;
     bool loaded = false;
+    bool audioOpened = false;
     bool awaitingKey = true;
     uint32_t errorLogs = 0;
     uint32_t submittedFrames = 0;
@@ -201,24 +268,60 @@ int normalizeHeight(int h) {
 bool loadMediaLocked(NdlDecoderState& st, int w, int h) {
     w = w > 0 ? w : 1920;
     h = normalizeHeight(h);
-    NdlDirectMediaDataInfo info{};
-    info.video.width = w;
-    info.video.height = h;
-    info.video.type = kVideoTypeH264;
-    info.video.unknown1 = 0;
-    info.audio.pcm.type = kAudioTypePcm;
-    info.audio.pcm.unknown1 = 0;
-    info.audio.pcm.format = "S16LE";
-    info.audio.pcm.layout = "interleaved";
-    info.audio.pcm.channelMode = "stereo";
-    info.audio.pcm.sampleRate = kPcmSampleRate48kHz;
+    if (g_ndl.apiVersion == 2) {
+        NdlDirectMediaDataInfo info{};
+        info.video.width = w;
+        info.video.height = h;
+        info.video.type = kVideoTypeH264;
+        info.video.unknown1 = 0;
+        info.audio.pcm.type = kAudioTypePcm;
+        info.audio.pcm.unknown1 = 0;
+        info.audio.pcm.format = "S16LE";
+        info.audio.pcm.layout = nullptr;
+        info.audio.pcm.channelMode = "stereo";
+        info.audio.pcm.sampleRate = kPcmSampleRate48kHz;
 
-    const int rc = g_ndl.load(&info, onMediaLoad);
-    if (rc != 0) {
-        XC_LOGE("webos ndl: NDL_DirectMediaLoad(%dx%d, H264+PCM48k) failed rc=%d err=%s",
-                w, h, rc, ndlErrLocked());
+        const int rc = g_ndl.load(&info, onMediaLoad);
+        if (rc != 0) {
+            XC_LOGE("webos ndl: NDL_DirectMediaLoad(%dx%d, H264+PCM48k) failed rc=%d err=%s",
+                    w, h, rc, ndlErrLocked());
+            return false;
+        }
+        st.audioOpened = (g_ndl.audioPlay != nullptr);
+    } else if (g_ndl.apiVersion == 1) {
+        NdlDirectVideoDataInfoV1 vid{};
+        vid.width = w;
+        vid.height = h;
+        vid.source = 1;  // NDL_DIRECTVIDEO_SRC_TYPE_H264
+        const int rc = g_ndl.videoOpenV1(&vid);
+        if (rc != 0) {
+            XC_LOGE("webos ndl v1: NDL_DirectVideoOpen(%dx%d) failed rc=%d err=%s",
+                    w, h, rc, ndlErrLocked());
+            return false;
+        }
+        st.audioOpened = false;
+        if (g_ndl.audioOpenV1 && g_ndl.audioPlayV1) {
+            NdlDirectAudioDataInfoV1 aud{};
+            aud.number_of_channel = 2;
+            aud.bit_per_sample = 16;
+            aud.no_delay_mode = 1;
+            aud.no_delay_upper_time = 48;
+            aud.no_delay_lower_time = 16;
+            aud.channel = 0;    // NDL_DIRECTAUDIO_CH_MAIN
+            aud.source = 1;     // NDL_DIRECTAUDIO_SRC_TYPE_PCM
+            aud.frequency = 10; // NDL_DIRECTAUDIO_SAMPLING_FREQ_48_KHZ
+            const int arc = g_ndl.audioOpenV1(&aud);
+            if (arc == 0) {
+                st.audioOpened = true;
+            } else {
+                XC_LOGW("webos ndl v1: NDL_DirectAudioOpen failed rc=%d err=%s (falling back to SDL2 audio)",
+                        arc, ndlErrLocked());
+            }
+        }
+    } else {
         return false;
     }
+
     if (g_ndl.videoSetArea) {
         const int arc = g_ndl.videoSetArea(0, 0, 1920, 1080);
         if (arc != 0) {
@@ -230,13 +333,30 @@ bool loadMediaLocked(NdlDecoderState& st, int w, int h) {
     st.height = h;
     st.loaded = true;
     st.awaitingKey = true;
-    g_ndlStartUs.store(monoUs(), std::memory_order_release);
-    if (g_ndl.audioPlay) {
-        g_ndlAudioActive.store(true, std::memory_order_release);
+    g_ndlStartMs.store(monoMs(), std::memory_order_release);
+    if (g_ndl.apiVersion == 2 && st.audioOpened && g_ndl.audioPlay) {
+        int16_t primePcm[2] = {0, 0};
+        g_ndl.audioPlay(primePcm, sizeof(primePcm), 0);
     }
-    XC_LOGI("webos ndl: loaded H264 %dx%d + PCM 48kHz stereo (audioPlay=%d)",
-            w, h, g_ndl.audioPlay ? 1 : 0);
+    g_ndlAudioActive.store(st.audioOpened, std::memory_order_release);
+    XC_LOGI("webos ndl v%d: loaded H264 %dx%d (directAudio=%d)",
+            g_ndl.apiVersion, w, h, st.audioOpened ? 1 : 0);
     return true;
+}
+
+void unloadMediaLocked(NdlDecoderState& st) {
+    g_ndlAudioActive.store(false, std::memory_order_release);
+    if (!st.loaded) return;
+    if (g_ndl.apiVersion == 2) {
+        if (g_ndl.videoFlush) g_ndl.videoFlush();
+        if (g_ndl.unload) g_ndl.unload();
+    } else if (g_ndl.apiVersion == 1) {
+        if (st.audioOpened && g_ndl.audioCloseV1) g_ndl.audioCloseV1();
+        if (g_ndl.videoCloseV1) g_ndl.videoCloseV1();
+    }
+    st.audioOpened = false;
+    st.loaded = false;
+    st.awaitingKey = true;
 }
 
 }  // namespace
@@ -249,17 +369,22 @@ bool webosNdlPlayAudio(const float* interleavedStereo, size_t frames) {
     if (!interleavedStereo || frames == 0) return false;
     if (!g_ndlAudioActive.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g_ndlMutex);
-    if (!g_ndlAudioActive.load(std::memory_order_relaxed) || !g_ndl.audioPlay) return false;
+    if (!g_ndlAudioActive.load(std::memory_order_relaxed)) return false;
     const size_t samples = frames * 2;
     if (g_pcmScratch.size() < samples) g_pcmScratch.resize(samples);
     for (size_t i = 0; i < samples; ++i) {
         const float s = std::clamp(interleavedStereo[i], -1.0f, 1.0f);
         g_pcmScratch[i] = static_cast<int16_t>(s * 32767.0f);
     }
-    const int64_t ptsUs = std::max<int64_t>(0, monoUs() - g_ndlStartUs.load(std::memory_order_acquire));
     const unsigned int bytes = static_cast<unsigned int>(samples * sizeof(int16_t));
-    const int rc = g_ndl.audioPlay(g_pcmScratch.data(), bytes, ptsUs);
-    return rc == 0;
+    if (g_ndl.apiVersion == 2 && g_ndl.audioPlay) {
+        const int64_t ptsMs = ndlPtsMsLocked();
+        return g_ndl.audioPlay(g_pcmScratch.data(), bytes, ptsMs) == 0;
+    }
+    if (g_ndl.apiVersion == 1 && g_ndl.audioPlayV1) {
+        return g_ndl.audioPlayV1(g_pcmScratch.data(), bytes) == 0;
+    }
+    return false;
 }
 
 void webosNdlSetForeground(bool fg) {
@@ -274,9 +399,8 @@ HwDecoder::~HwDecoder() {
     g_ndlAudioActive.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_ndlMutex);
-        if (st->loaded && g_ndl.unload) {
-            if (g_ndl.videoFlush) g_ndl.videoFlush();
-            g_ndl.unload();
+        if (st->loaded) {
+            unloadMediaLocked(*st);
             XC_LOGI("webos ndl: unloaded (%u frames submitted)", st->submittedFrames);
         }
         if (st->inited && g_ndl.quit) {
@@ -295,7 +419,9 @@ bool HwDecoder::init(int maxWidth, int maxHeight) {
     if (decoder_) return true;
     std::lock_guard<std::mutex> lock(g_ndlMutex);
     if (!loadSymbolsLocked()) return false;
-    const int rc = g_ndl.init("org.psbox.cloudgaming", onResourceReleased);
+    const char* appId = std::getenv("APPID");
+    if (!appId || !*appId) appId = "org.psbox.cloudgaming";
+    const int rc = g_ndl.init(appId, onResourceReleased);
     if (rc != 0) {
         XC_LOGE("webos ndl: NDL_DirectMediaInit failed rc=%d err=%s", rc, ndlErrLocked());
         return false;
@@ -323,12 +449,8 @@ bool HwDecoder::ensureConfig(int width, int height, uint32_t, uint32_t) {
     std::lock_guard<std::mutex> lock(g_ndlMutex);
     if (st->loaded && st->width == w && st->height == h) return true;
     if (st->loaded) {
-        g_ndlAudioActive.store(false, std::memory_order_release);
-        if (g_ndl.videoFlush) g_ndl.videoFlush();
-        g_ndl.unload();
-        st->loaded = false;
-        st->awaitingKey = true;
         XC_LOGI("webos ndl: reconfiguring %dx%d -> %dx%d", st->width, st->height, w, h);
+        unloadMediaLocked(*st);
     }
     return loadMediaLocked(*st, w, h);
 }
@@ -356,8 +478,10 @@ bool HwDecoder::decode(const uint8_t* data, size_t len, uint64_t pts, Picture& o
             }
             st->awaitingKey = false;
         }
-        const int64_t ptsUs = std::max<int64_t>(0, t0 - g_ndlStartUs.load(std::memory_order_acquire));
-        const int rc = g_ndl.videoPlay(const_cast<uint8_t*>(data), static_cast<unsigned int>(len), ptsUs);
+        const int64_t ptsMs = ndlPtsMsLocked();
+        const int rc = (g_ndl.apiVersion == 2)
+                           ? g_ndl.videoPlay(const_cast<uint8_t*>(data), static_cast<unsigned int>(len), ptsMs)
+                           : g_ndl.videoPlayV1(const_cast<uint8_t*>(data), static_cast<unsigned int>(len));
         if (rc != 0) {
             if (st->errorLogs++ < 15) {
                 XC_LOGW("webos ndl: NDL_DirectVideoPlay(%zu B) failed rc=%d err=%s",

@@ -46,7 +46,14 @@ bool writeFileAtomic(const std::string& path, const std::string& data) {
         ok = (::fsync(fd) == 0) && ok;
     }
     ok = (std::fclose(f) == 0) && ok;
-    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+    bool renamed = ok && (std::rename(tmp.c_str(), path.c_str()) == 0);
+#if defined(__SWITCH__)
+    if (ok && !renamed && errno == EEXIST) {
+        std::remove(path.c_str());
+        renamed = (std::rename(tmp.c_str(), path.c_str()) == 0);
+    }
+#endif
+    if (!renamed) {
         int err = errno;
         std::remove(tmp.c_str());
         errno = err;
@@ -77,6 +84,9 @@ void* threadEntry(void* arg) {
 }  // namespace
 
 bool startThread(Thread& t, std::function<void()> fn, size_t stackBytes) {
+#if defined(__SWITCH__)
+    if (stackBytes > (512u << 10)) stackBytes = (512u << 10);
+#endif
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, stackBytes);

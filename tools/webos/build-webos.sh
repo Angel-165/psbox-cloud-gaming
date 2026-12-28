@@ -36,14 +36,47 @@ cmake --build "$BUILD_DIR" -j"$(nproc)" --target psbox
 "$WEBOS_SDK/bin/arm-webos-linux-gnueabi-readelf" -d "$BUILD_DIR/psbox" | grep NEEDED
 
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/assets" "$STAGE_DIR/data"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib/backports" "$STAGE_DIR/assets" "$STAGE_DIR/data"
 chmod 777 "$STAGE_DIR/data"
 cp "$BUILD_DIR/psbox" "$STAGE_DIR/bin/psbox"
 "$WEBOS_SDK/bin/arm-webos-linux-gnueabi-strip" "$STAGE_DIR/bin/psbox"
 chmod 755 "$STAGE_DIR/bin/psbox"
 
+# Bundle webosbrew/SDL-webOS (SDL 2.30.12 ABI-compatible backport) like moonlight-tv
+SDL_BACKPORT_DIR="$BUILD_DIR/sdl2-webos-backport"
+SDL_BACKPORT_URL="https://github.com/webosbrew/SDL-webOS/releases/download/release-2.30.12-webos.8/SDL2-2.30.12-webos-abi.tar.gz"
+if [[ ! -s "$SDL_BACKPORT_DIR/libSDL2-2.0.so.0" ]]; then
+    echo "Downloading webosbrew/SDL-webOS 2.30.12 backport..."
+    mkdir -p "$SDL_BACKPORT_DIR"
+    curl -fsSL "$SDL_BACKPORT_URL" | tar -xzf - -C "$SDL_BACKPORT_DIR" --strip-components=2 ./lib/libSDL2-2.0.so.0.3000.12
+    mv "$SDL_BACKPORT_DIR/libSDL2-2.0.so.0.3000.12" "$SDL_BACKPORT_DIR/libSDL2-2.0.so.0"
+    chmod 755 "$SDL_BACKPORT_DIR/libSDL2-2.0.so.0"
+fi
+cp "$SDL_BACKPORT_DIR/libSDL2-2.0.so.0" "$STAGE_DIR/lib/backports/libSDL2-2.0.so.0"
+chmod 755 "$STAGE_DIR/lib/backports/libSDL2-2.0.so.0"
+
 # Copy runtime assets (skip store showcase screenshots and baked source sprites to keep IPK slim on TV storage)
 rsync -a --exclude='media_showcase' --exclude='loft/sprites' "$root/assets/" "$STAGE_DIR/assets/"
+
+# Bundle moonlight-tv-style SDL gamecontrollerdb.txt rewritten for platform:webOS
+GCDB_CACHE="$BUILD_DIR/gamecontrollerdb.txt"
+if [[ ! -s "$GCDB_CACHE" ]]; then
+    echo "Generating webOS gamecontrollerdb.txt..."
+    {
+        echo "# Generated from https://github.com/gabomdq/SDL_GameControllerDB for webOS"
+        if curl -fsSL --max-time 20 'https://raw.githubusercontent.com/gabomdq/SDL_GameControllerDB/master/gamecontrollerdb.txt' \
+            | sed -n 's/^\(.*\),platform:Linux,$/\1,platform:webOS,/p'; then
+            :
+        else
+            echo "# Offline build fallback: using built-in mappings" >&2
+        fi
+        cat <<'EXTRA'
+03000000c82d00000531000011010000,8BitDo Receiver,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b2,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:webOS,
+03000000790000000600000000000000,DragonRise Inc. PC TWIN SHOCK Gamepad,a:b2,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,leftshoulder:b4,leftstick:b10,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,righttrigger:b7,rightx:a3,righty:a4,start:b9,x:b3,y:b0,platform:webOS,
+EXTRA
+    } > "$GCDB_CACHE"
+fi
+cp "$GCDB_CACHE" "$STAGE_DIR/assets/gamecontrollerdb.txt"
 
 cat > "$STAGE_DIR/appinfo.json" <<EOF
 {

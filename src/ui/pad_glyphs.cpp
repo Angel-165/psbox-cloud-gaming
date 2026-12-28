@@ -12,8 +12,8 @@ namespace xc::ui {
 
 GlyphStyle glyphStyleFor(input::PadKind kind) {
     switch (kind) {
+    case input::PadKind::Switch: return GlyphStyle::Switch;
     case input::PadKind::Xbox:
-    case input::PadKind::Switch:
     case input::PadKind::Generic: return GlyphStyle::Xbox;
     default: return GlyphStyle::PlayStation;
     }
@@ -23,8 +23,10 @@ const char* buttonName(GlyphStyle style, PadButton b) {
     static const char* const kPs[] = {"Cross", "Circle", "Square", "Triangle", "Options", "Touchpad",
                                       "L1",    "R1",     "L2",     "R2",       "L3",      "R3"};
     static const char* const kXbox[] = {"A", "B", "X", "Y", "Menu", "View", "LB", "RB", "LT", "RT", "LS", "RS"};
+    static const char* const kSwitch[] = {"A", "B", "Y", "X", "+", "-", "L", "R", "ZL", "ZR", "LS", "RS"};
     int i = static_cast<int>(b);
     if (i < 0 || i > static_cast<int>(PadButton::R3)) return "";
+    if (style == GlyphStyle::Switch) return kSwitch[i];
     return style == GlyphStyle::Xbox ? kXbox[i] : kPs[i];
 }
 
@@ -41,8 +43,11 @@ const char* shortButtonGlyph(GlyphStyle style, PadButton b) {
                                       "L1", "R1", "L2", "R2", "L3", "R3"};
     static const char* const kXbox[] = {"A", "B", "X", "Y", "Menu", "View",
                                         "LB", "RB", "LT", "RT", "LS", "RS"};
+    static const char* const kSwitch[] = {"A", "B", "Y", "X", "+", "-",
+                                          "L", "R", "ZL", "ZR", "LS", "RS"};
     int i = static_cast<int>(b);
     if (i < 0 || i > static_cast<int>(PadButton::R3)) return "";
+    if (style == GlyphStyle::Switch) return kSwitch[i];
     return style == GlyphStyle::Xbox ? kXbox[i] : kPs[i];
 }
 
@@ -52,49 +57,52 @@ std::string formatPromptText(std::string_view text) {
         const char* keyboard;
         const char* xbox;
         const char* playStation;
+        const char* nintendo;
     };
     static constexpr PromptToken kTokens[] = {
-        {"X", "Enter", "A", "×"},
-        {"×", "Enter", "A", "×"},
-        {"O", "Esc", "B", "○"},
-        {"○", "Esc", "B", "○"},
-        {"Quadrado", "H", "X", "□"},
-        {"□", "H", "X", "□"},
-        {"Triangulo", "F", "Y", "△"},
-        {"Triângulo", "F", "Y", "△"},
-        {"△", "F", "Y", "△"},
-        {"Quadrado/Triangulo", "H/F", "X/Y", "□/△"},
-        {"X / O", "Enter / Esc", "A / B", "× / ○"},
-        {"O / Esc", "Esc", "B", "○"},
-        {"X / Esc", "Enter / Esc", "A / B", "× / ○"},
-        {"L1", "Q", "LB", "L1"},
-        {"R1", "E", "RB", "R1"},
-        {"L1/R1", "Q/E", "LB/RB", "L1/R1"},
-        {"L1 / R1", "Q / E", "LB / RB", "L1 / R1"},
-        {"L2", "Z", "LT", "L2"},
-        {"R2", "C", "RT", "R2"},
-        {"L2/R2", "Z/C", "LT/RT", "L2/R2"},
-        {"L2 / R2", "Z / C", "LT / RT", "L2 / R2"},
-        {"L3", "Shift", "LS", "L3"},
-        {"R3", "R", "RS", "R3"},
-        {"Options", "Tab", "Menu", "Options"},
-        {"OPTIONS", "TAB", "MENU", "OPTIONS"},
-        {"Touchpad", "Del", "View", "Touchpad"},
-        {"D-Pad", "↑↓←→", "D-Pad", "D-Pad"},
-        {"D-pad", "↑↓←→", "D-pad", "D-pad"},
-        {"Croix", "↑↓←→", "D-Pad", "Croix"},
-        {"Steuerkreuz", "↑↓←→", "D-Pad", "Steuerkreuz"},
-        {"Analogico", "WASD", "L-Stick", "Analógico"},
-        {"Analógico", "WASD", "L-Stick", "Analógico"},
-        {"Stick", "WASD", "L-Stick", "Stick"},
-        {"</>", "←/→", "</>", "</>"},
+        {"X", "Enter", "A", "×", "A"},
+        {"×", "Enter", "A", "×", "A"},
+        {"O", "Esc", "B", "○", "B"},
+        {"○", "Esc", "B", "○", "B"},
+        {"Quadrado", "H", "X", "□", "Y"},
+        {"□", "H", "X", "□", "Y"},
+        {"Triangulo", "F", "Y", "△", "X"},
+        {"Triângulo", "F", "Y", "△", "X"},
+        {"△", "F", "Y", "△", "X"},
+        {"Quadrado/Triangulo", "H/F", "X/Y", "□/△", "Y/X"},
+        {"X / O", "Enter / Esc", "A / B", "× / ○", "A / B"},
+        {"O / Esc", "Esc", "B", "○", "B"},
+        {"X / Esc", "Enter / Esc", "A / B", "× / ○", "A / B"},
+        {"L1", "Q", "LB", "L1", "L"},
+        {"R1", "E", "RB", "R1", "R"},
+        {"L1/R1", "Q/E", "LB/RB", "L1/R1", "L/R"},
+        {"L1 / R1", "Q / E", "LB / RB", "L1 / R1", "L / R"},
+        {"L2", "Z", "LT", "L2", "ZL"},
+        {"R2", "C", "RT", "R2", "ZR"},
+        {"L2/R2", "Z/C", "LT/RT", "L2/R2", "ZL/ZR"},
+        {"L2 / R2", "Z / C", "LT / RT", "L2 / R2", "ZL / ZR"},
+        {"L3", "Shift", "LS", "L3", "LS"},
+        {"R3", "R", "RS", "R3", "RS"},
+        {"Options", "Tab", "Menu", "Options", "+"},
+        {"OPTIONS", "TAB", "MENU", "OPTIONS", "+"},
+        {"Touchpad", "Del", "View", "Touchpad", "-"},
+        {"D-Pad", "↑↓←→", "D-Pad", "D-Pad", "D-Pad"},
+        {"D-pad", "↑↓←→", "D-pad", "D-pad", "D-Pad"},
+        {"Croix", "↑↓←→", "D-Pad", "Croix", "D-Pad"},
+        {"Steuerkreuz", "↑↓←→", "D-Pad", "Steuerkreuz", "D-Pad"},
+        {"Analogico", "WASD", "L-Stick", "Analógico", "L-Stick"},
+        {"Analógico", "WASD", "L-Stick", "Analógico", "L-Stick"},
+        {"Stick", "WASD", "L-Stick", "Stick", "L-Stick"},
+        {"</>", "←/→", "</>", "</>", "</>"},
     };
 
     std::string out(text);
     if (out.find('[') == std::string::npos) return out;
 
     const bool kb = g_keyboardHints.load();
-    const bool xbox = !kb && (g_glyphStyle.load() == GlyphStyle::Xbox);
+    const GlyphStyle style = g_glyphStyle.load();
+    const bool xbox = !kb && (style == GlyphStyle::Xbox);
+    const bool nintendo = !kb && (style == GlyphStyle::Switch);
 
     for (size_t start = 0; (start = out.find('[', start)) != std::string::npos;) {
         const size_t end = out.find(']', start + 1);
@@ -106,7 +114,7 @@ std::string formatPromptText(std::string_view text) {
             start = end + 1;
             continue;
         }
-        const std::string_view repl = kb ? hit->keyboard : (xbox ? hit->xbox : hit->playStation);
+        const std::string_view repl = kb ? hit->keyboard : (nintendo ? hit->nintendo : (xbox ? hit->xbox : hit->playStation));
         out.replace(start + 1, end - start - 1, repl);
         start += 1 + repl.size() + 1;
     }
@@ -114,6 +122,15 @@ std::string formatPromptText(std::string_view text) {
 }
 
 Color faceColor(GlyphStyle style, PadButton b) {
+    if (style == GlyphStyle::Switch) {
+        switch (b) {
+        case PadButton::Cross:
+        case PadButton::Circle:
+        case PadButton::Square:
+        case PadButton::Triangle: return rgba(245, 248, 252);
+        default: return 0;
+        }
+    }
     if (style == GlyphStyle::Xbox) {
         switch (b) {
         case PadButton::Cross: return rgba(84, 178, 58);      // A
@@ -135,6 +152,16 @@ Color faceColor(GlyphStyle style, PadButton b) {
 void drawFaceButton(Canvas& c, const Font& letters, GlyphStyle style, PadButton b, float cx, float cy, float r) {
     const float k = r / 14.0f, t = 2.5f * k;
     const Color col = faceColor(style, b);
+    if (style == GlyphStyle::Switch) {
+        c.fillCircle(cx, cy, r, rgba(38, 42, 50, 238));
+        c.strokeCircle(cx, cy, r - 0.5f, 1.8f, rgba(220, 226, 235, 225));
+        const char* name = buttonName(style, b);
+        int px = std::max(10, static_cast<int>(r * 1.25f));
+        int top = static_cast<int>(cy - r), h = static_cast<int>(2 * r);
+        letters.draw(c, name, static_cast<int>(cx) - letters.measure(name, px) / 2, letters.centeredY(top, h, px), px,
+                     col ? col : rgba(245, 248, 252));
+        return;
+    }
     if (style == GlyphStyle::Xbox) {
         c.fillCircle(cx, cy, r, col);
         const char* name = buttonName(style, b);
@@ -180,6 +207,21 @@ void drawXboxViewButton(Canvas& c, float cx, float cy, float r, Color color) {
     const int s = static_cast<int>(8 * k), th = std::max(2, static_cast<int>(2 * k));
     c.strokeRect({static_cast<int>(cx - 6 * k), static_cast<int>(cy - 6 * k), s, s}, color, th, 1);
     c.fillRect({static_cast<int>(cx - 2 * k), static_cast<int>(cy - 2 * k), s, s}, color, 1);
+}
+
+void drawSwitchPlusButton(Canvas& c, float cx, float cy, float r, Color color) {
+    const float k = r / 14.0f;
+    c.fillCircle(cx, cy, r, rgba(38, 42, 50, 238));
+    c.strokeCircle(cx, cy, r - 0.5f, 1.8f, rgba(220, 226, 235, 225));
+    c.line(cx - 5.5f * k, cy, cx + 5.5f * k, cy, 2.2f * k, color);
+    c.line(cx, cy - 5.5f * k, cx, cy + 5.5f * k, 2.2f * k, color);
+}
+
+void drawSwitchMinusButton(Canvas& c, float cx, float cy, float r, Color color) {
+    const float k = r / 14.0f;
+    c.fillCircle(cx, cy, r, rgba(38, 42, 50, 238));
+    c.strokeCircle(cx, cy, r - 0.5f, 1.8f, rgba(220, 226, 235, 225));
+    c.line(cx - 5.5f * k, cy, cx + 5.5f * k, cy, 2.2f * k, color);
 }
 
 }  // namespace xc::ui

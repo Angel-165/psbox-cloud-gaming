@@ -794,4 +794,20 @@ constexpr Column kFrench = {
     "Connectez-vous à GeForce NOW pour lier des boutiques.", // GfnStoreSignInRequired
     "Annulation...", // GfnStoreCancelling
     "Catalogue", // GfnStoreToggleCatalog
+    "Game Pass • Jeux possédés • Remote Play", // OnboardingXboxSubtitle
+    "Jeux possédés sur Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net et Gaijin", // OnboardingGfnSubtitle
+    "Échec de la résolution DNS pour les serveurs Microsoft. Vérifiez votre connexion Internet et vos paramètres DNS, puis réessayez.", // DnsLookupFailedGeneric
+    "Moteur de rendu vidéo", // SwitchRenderer
+    "Framebuffer + NEON (Émulateur)", // SwitchRendererFramebuffer
+    "deko3d (Matériel)", // SwitchRendererDeko3d
+    "Choisit le moteur graphique sur Switch : Framebuffer + NEON (compatible avec les émulateurs comme Eden) ou GPU deko3d (NVTEGRA zéro-copie et netteté sur Switch). Redémarrage requis.", // SettingDescSwitchRenderer
+    "Souris à la manette", // MenuVirtualMouse
+    "Utilise la manette comme souris pour les fenêtres PC (Steam, Epic, etc.). Stick : bouger, A/RT : clic, B/LT : clic droit, X : Entrée, Y : Échap.", // SettingDescVirtualMouse
+    "Souris manette ACTIVE — Stick : bouger · A/RT : clic · B/LT : clic droit · X : Entrée · Y : Échap", // VirtualMouseOnToast
+    "Souris manette DÉSACTIVÉE", // VirtualMouseOffToast
+    "Jouez aux mini-jeux ou décorez votre salon en attendant", // WaitInLoftSubtitle
+    "Nintendo Switch : la souris et le clavier USB peuvent mal fonctionner. Utilisez la Souris à la manette dans le menu en jeu (+ et -).", // SwitchGfnKbmDisclaimer
+    "GeForce NOW a annulé votre place dans la file d'attente (serveur saturé ou délai expiré). Veuillez réessayer.", // GfnQueueAbandoned
+    "Connexion auto uniquement", // GfnStoreLinkOnly
+    "GeForce NOW ne synchronise pas cette boutique automatiquement. Ajoutez vos jeux via '+ Mes jeux' sur leur fiche.", // GfnStoreSyncUnsupported
 };

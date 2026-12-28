@@ -6,6 +6,7 @@
 #include "util/log.h"
 
 #include <atomic>
+#include <cstddef>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -37,7 +38,45 @@ void initBase() {
     platform::getCodeBounds(g_ebootBase, g_ebootEnd);
 }
 
+#if !defined(__SWITCH__)
+// Weak platform ABI overrides (implemented strongly by src/platform/ps4/platform_ps4.cpp
+// where OpenOrbis musl headers differ from FreeBSD/Orbis libkernel sigaction ABI).
+extern "C" __attribute__((weak)) int xc_platform_sigbus_override() {
+    return SIGBUS;
+}
+
+extern "C" __attribute__((weak)) void xc_platform_install_sigaction(int sig, void (*fn)(int, siginfo_t*, void*)) {
+    struct sigaction sa{};
+    sa.sa_sigaction = fn;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(sig, &sa, nullptr);
+}
+
+extern "C" __attribute__((weak)) void xc_platform_reset_sigaction(int sig) {
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    ::sigaction(sig, &dfl, nullptr);
+}
+
+int effectiveSigBus() {
+    return xc_platform_sigbus_override();
+}
+
+void installSignalAction(int sig, void (*fn)(int, siginfo_t*, void*)) {
+    xc_platform_install_sigaction(sig, fn);
+}
+
+void resetSignalAction(int sig) {
+    xc_platform_reset_sigaction(sig);
+}
+#endif
+
 const char* signalName(int sig) {
+#if !defined(__SWITCH__)
+    if (sig == effectiveSigBus()) return "SIGBUS";
+#endif
     switch (sig) {
     case SIGSEGV: return "SIGSEGV";
     case SIGBUS: return "SIGBUS";
@@ -136,6 +175,7 @@ void writeMarker(const char* kind, const char* crashLine = nullptr, uintptr_t rb
     ::close(fd);
 }
 
+#if !defined(__SWITCH__)
 void onSignal(int sig, siginfo_t* info, void* uctx) {
     char kind[48];
     size_t klen = 0;
@@ -159,12 +199,10 @@ void onSignal(int sig, siginfo_t* info, void* uctx) {
 
     writeMarker(kind, crashLine, rbp, rsp);
 
-    struct sigaction dfl{};
-    dfl.sa_handler = SIG_DFL;
-    sigemptyset(&dfl.sa_mask);
-    ::sigaction(sig, &dfl, nullptr);
+    resetSignalAction(sig);
     ::raise(sig);
 }
+#endif
 
 }  // namespace
 
@@ -172,11 +210,9 @@ void install(const std::string& markerPath) {
     initBase();
     std::strncpy(g_marker, markerPath.c_str(), sizeof g_marker - 1);
     g_marker[sizeof g_marker - 1] = 0;
-    struct sigaction sa{};
-    sa.sa_sigaction = onSignal;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
-    sigemptyset(&sa.sa_mask);
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) ::sigaction(sig, &sa, nullptr);
+#if !defined(__SWITCH__)
+    for (int sig : {SIGSEGV, effectiveSigBus(), SIGILL, SIGFPE, SIGABRT}) installSignalAction(sig, onSignal);
+#endif
     std::set_terminate([] {
         volatile char stackAnchor = 0;
         uintptr_t rsp = reinterpret_cast<uintptr_t>(&stackAnchor);
@@ -198,10 +234,9 @@ void install(const std::string& markerPath) {
             }
         }
         writeMarker("uncaught exception", crashLine, rbp, rsp);
-        struct sigaction dfl{};
-        dfl.sa_handler = SIG_DFL;
-        sigemptyset(&dfl.sa_mask);
-        ::sigaction(SIGABRT, &dfl, nullptr);
+#if !defined(__SWITCH__)
+        resetSignalAction(SIGABRT);
+#endif
         std::abort();
     });
 }
@@ -214,6 +249,7 @@ void setStage(const char* stage) {
 }
 
 static std::atomic<bool> g_suspended{false};
+static std::atomic<uint64_t> g_resumeCount{0};
 static std::atomic<const char*> g_step{"init"};
 
 void setStep(const char* step) {
@@ -236,9 +272,14 @@ bool isSuspended() {
     return g_suspended.load(std::memory_order_relaxed);
 }
 
+uint64_t resumeCount() {
+    return g_resumeCount.load(std::memory_order_acquire);
+}
+
 void startWatchdog(uint32_t stallMs) {
     heartbeat();
     std::thread([stallMs] {
+        platform::setThreadAffinity(platform::ThreadRole::Worker, "xcloud_watchdog");
         bool stalled = false;
         uint64_t last = platform::nowMs();
         for (;;) {
@@ -247,6 +288,7 @@ void startWatchdog(uint32_t stallMs) {
             if (now - last > 5000) {
                 XC_LOGI("crash guard: the app was suspended for %llu ms (rest mode)",
                         static_cast<unsigned long long>(now - last));
+                g_resumeCount.fetch_add(1, std::memory_order_release);
                 heartbeat();
                 last = now;
                 continue;

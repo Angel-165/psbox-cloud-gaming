@@ -18,16 +18,19 @@ namespace xc::ui {
 
 class Font;
 
-enum class GlyphStyle { PlayStation, Xbox };
+enum class GlyphStyle { PlayStation, Xbox, Switch };
 
 // The glyphs for a pad of this kind: PlayStation for a DualSense, a
-// DualShock 4 or no pad; Xbox for the rest (Xbox, Switch and generic pads,
-// whose buttons SDL reports by position, as an Xbox pad's).
+// DualShock 4 or no pad; Switch for Nintendo Switch pads; Xbox for the rest.
 GlyphStyle glyphStyleFor(input::PadKind kind);
 
 // The glyphs drawn now: the kind of the pad driving the menus (app_core
 // sets it; it never changes on the PS5).
+#if defined(__SWITCH__)
+inline std::atomic<GlyphStyle> g_glyphStyle{GlyphStyle::Switch};
+#else
 inline std::atomic<GlyphStyle> g_glyphStyle{GlyphStyle::PlayStation};
+#endif
 
 // A button by its place on the pad: the face buttons south, east, west,
 // north are Cross / A, Circle / B, Square / X, Triangle / Y.
@@ -61,5 +64,7 @@ void drawFaceButton(Canvas& c, const Font& letters, GlyphStyle style, PadButton 
 void drawPlayStationOptionsButton(Canvas& c, float cx, float cy, float r, Color color);
 void drawXboxMenuButton(Canvas& c, float cx, float cy, float r, Color color);
 void drawXboxViewButton(Canvas& c, float cx, float cy, float r, Color color);
+void drawSwitchPlusButton(Canvas& c, float cx, float cy, float r, Color color);
+void drawSwitchMinusButton(Canvas& c, float cx, float cy, float r, Color color);
 
 }  // namespace xc::ui

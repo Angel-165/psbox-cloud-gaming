@@ -92,6 +92,23 @@ bool pollPadRawGyro(int padIndex, float outGyro[3]) {
     return false;
 }
 
+void switchSixAxisToRawPad(const float angVelTurns[3], const float accelG[3],
+                           float outGyroRad[3], float outAccelG[3]) {
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    if (angVelTurns && outGyroRad) {
+        outGyroRad[0] = angVelTurns[0] * kTwoPi;   // pitch (+X right)
+        outGyroRad[1] = angVelTurns[2] * kTwoPi;   // yaw (+Z_sw -> +Y_pad)
+        outGyroRad[2] = -angVelTurns[1] * kTwoPi;  // roll (-Y_sw -> +Z_pad)
+    }
+    if (accelG && outAccelG) {
+        // Horizon OS reports gravity along -Z when flat face-up; negate for up-vector,
+        // then apply the same Switch -> RawPad rotation (x, y, z) -> (x, z, -y).
+        outAccelG[0] = -accelG[0];
+        outAccelG[1] = -accelG[2];  // flat face-up: accel.z == -1 -> outAccelG[1] == +1
+        outAccelG[2] = accelG[1];
+    }
+}
+
 namespace {
 
 bool isValidUnitQuat(const float* q, float outNormed[4]) {

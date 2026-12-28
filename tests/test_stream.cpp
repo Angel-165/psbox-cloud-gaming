@@ -1965,6 +1965,256 @@ static void testGfnSessionClient() {
         CHECK(putCalls == 0);
         sess.stopSession();
     }
+
+    // Stale load-balancer queue snapshot filter (e.g. ABYA replica stuck at initial queuePosition=579)
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://latam-south.aby.geforcenow.nvidiagrid.net";
+        int step = 0;
+        std::string lastPollUrl;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.method == "POST") {
+                r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                    "sessionControlInfo":{"ip":"npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"queuePosition":579}}})";
+                return r;
+            }
+            if (req.method == "GET" && req.url.find("/v2/session/") != std::string::npos) {
+                lastPollUrl = req.url;
+                ++step;
+                switch (step) {
+                    case 1:
+                        r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-01.aby.geforcenow.nvidiagrid.net","port":443},
+                            "seatSetupInfo":{"queuePosition":96}}})";
+                        break;
+                    case 2:
+                    case 3:
+                    case 4:
+                    case 5:
+                        // Repeated stale replica returning t=0 position (579) and old control host
+                        r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net","port":443},
+                            "seatSetupInfo":{"queuePosition":579}}})";
+                        break;
+                    case 6:
+                    case 7:
+                        // Near-initial stale snapshots (578) must also never revert
+                        r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net","port":443},
+                            "seatSetupInfo":{"queuePosition":578}}})";
+                        break;
+                    case 8:
+                        // Small legitimate upward shift (Priority users entering ahead)
+                        r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-01.aby.geforcenow.nvidiagrid.net","port":443},
+                            "seatSetupInfo":{"queuePosition":101}}})";
+                        break;
+                    case 9:
+                    case 10:
+                    case 11:
+                    case 12:
+                    case 13:
+                        // 5 consecutive polls confirming genuine non-initial jump (101 -> 180, < 2x)
+                        r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-01.aby.geforcenow.nvidiagrid.net","port":443},
+                            "seatSetupInfo":{"queuePosition":180}}})";
+                        break;
+                    case 14:
+                        // Mixed stale seatSetupInfo (579) and fresh sessionProgress (41) -> picks 41
+                        r.body = R"({"session":{"sessionId":"abya-q","status":1,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-01.aby.geforcenow.nvidiagrid.net","port":443},
+                            "sessionProgress":{"queuePosition":41},
+                            "seatSetupInfo":{"queuePosition":579}}})";
+                        break;
+                    default:
+                        r.body = R"({"session":{"sessionId":"abya-q","status":2,
+                            "sessionControlInfo":{"ip":"npa-aby-mvd-01.aby.geforcenow.nvidiagrid.net","port":443},
+                            "seatSetupInfo":{"queuePosition":0}}})";
+                        break;
+                }
+                return r;
+            }
+            r.body = "{}";
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        CHECK(sess.startSession("100", err) && sess.queuePosition() == 579);
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 96);
+        // 6 consecutive stale polls returning 579/578 never revert queuePosition,
+        // while controlBase_ still follows trusted sessionControlInfo.ip migrations.
+        for (int i = 0; i < 6; ++i) {
+            CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 96);
+            if (i == 0) {
+                CHECK(lastPollUrl.find("npa-aby-mvd-01.aby.geforcenow.nvidiagrid.net") != std::string::npos);
+            } else {
+                CHECK(lastPollUrl.find("npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net") != std::string::npos);
+            }
+        }
+        // Small legitimate upward shift applies immediately
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 101);
+        // Non-initial upward jump (101 -> 180) requires 5 consecutive consistent polls
+        for (int i = 0; i < 4; ++i) {
+            CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 101);
+        }
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 180);
+        // Fresher sessionProgress (41) wins over stale seatSetupInfo (579)
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 41);
+        CHECK(sess.pollSessionStatus(err) && sess.isReady() && sess.queuePosition() == 0);
+        sess.stopSession();
+    }
+
+    // requestStatus.serverId mismatch keeps queuePosition unchanged while still following sessionControlInfo.ip
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://latam-south.aby.geforcenow.nvidiagrid.net";
+        std::vector<std::string> hitUrls;
+        int pollStep = 0;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.method == "POST") {
+                r.body = R"({"session":{"sessionId":"abya-srv","status":1,
+                    "sessionControlInfo":{"ip":"npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"queuePosition":120}}})";
+                return r;
+            }
+            if (req.method == "GET" && req.url.find("/v2/session/") != std::string::npos) {
+                hitUrls.push_back(req.url);
+                ++pollStep;
+                if (pollStep == 1) {
+                    r.body = R"({"requestStatus":{"statusCode":1,"serverId":"npa-aby-mvd-01"},
+                        "session":{"sessionId":"abya-srv","status":1,
+                        "sessionControlInfo":{"ip":"npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net","port":443},
+                        "seatSetupInfo":{"queuePosition":300}}})";
+                    return r;
+                }
+                r.body = R"({"requestStatus":{"statusCode":1,"serverId":"npa-aby-mvd-03"},
+                    "session":{"sessionId":"abya-srv","status":1,
+                    "sessionControlInfo":{"ip":"npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"queuePosition":110}}})";
+                return r;
+            }
+            r.body = "{}";
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        CHECK(sess.startSession("100", err) && sess.queuePosition() == 120);
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 120);
+        CHECK(hitUrls.size() == 1 && hitUrls[0].find("npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net") != std::string::npos);
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 110);
+        CHECK(hitUrls.size() == 2 && hitUrls[1].find("npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net") != std::string::npos);
+        sess.stopSession();
+        net::setTestTransport({});
+    }
+
+    // HTTP 503 on assigned control node falls back once to regional endpoint and recovers
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://latam-south.aby.geforcenow.nvidiagrid.net";
+
+        std::vector<std::string> hitUrls;
+        int pollStep = 0;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url.find("/v2/serverInfo") != std::string::npos) {
+                r.body = R"({"metaData":[]})";
+                return r;
+            }
+            if (req.method == "POST" && req.url.find("/v2/session") != std::string::npos) {
+                r.body = R"({"session":{"sessionId":"abya-503","status":1,
+                    "sessionControlInfo":{"ip":"npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"queuePosition":242}}})";
+                return r;
+            }
+            if (req.method == "GET" && req.url.find("/v2/session/") != std::string::npos) {
+                hitUrls.push_back(req.url);
+                ++pollStep;
+                if (pollStep == 1) {
+                    r.status = 503;
+                    r.body = R"({"requestStatus":{"statusCode":503,"statusDescription":"SESSION_REQUEST_IN_QUEUE_ABANDONED 4A8C300F"}})";
+                    return r;
+                }
+                if (pollStep == 2) {
+                    r.body = R"({"session":{"sessionId":"abya-503","status":1,
+                        "sessionControlInfo":{"ip":"npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net","port":443},
+                        "seatSetupInfo":{"queuePosition":12}}})";
+                    return r;
+                }
+                r.body = R"({"session":{"sessionId":"abya-503","status":1,
+                    "sessionControlInfo":{"ip":"npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"queuePosition":10}}})";
+                return r;
+            }
+            r.body = "{}";
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        CHECK(sess.startSession("100", err) && sess.queuePosition() == 242);
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 12);
+        CHECK(hitUrls.size() == 2);
+        CHECK(hitUrls[0] == "https://npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net/v2/session/abya-503");
+        CHECK(hitUrls[1] == "https://latam-south.aby.geforcenow.nvidiagrid.net/v2/session/abya-503");
+        CHECK(sess.pollSessionStatus(err) && sess.queuePosition() == 10);
+        CHECK(hitUrls.size() == 3);
+        CHECK(hitUrls[2] == "https://npa-aby-mvd-02.aby.geforcenow.nvidiagrid.net/v2/session/abya-503");
+        sess.stopSession();
+        net::setTestTransport({});
+    }
+
+    // HTTP 503 on both control node and regional endpoint returns false with primary error details
+    {
+        GfnSessionConfig cfg;
+        cfg.accessToken = "tok";
+        cfg.streamingBaseUrl = "https://latam-south.aby.geforcenow.nvidiagrid.net";
+
+        std::vector<std::string> hitUrls;
+        net::setTestTransport([&](const net::Request& req) {
+            net::Response r;
+            r.status = 200;
+            if (req.url.find("/v2/serverInfo") != std::string::npos) {
+                r.body = R"({"metaData":[]})";
+                return r;
+            }
+            if (req.method == "POST" && req.url.find("/v2/session") != std::string::npos) {
+                r.body = R"({"session":{"sessionId":"abya-503-fail","status":1,
+                    "sessionControlInfo":{"ip":"npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net","port":443},
+                    "seatSetupInfo":{"queuePosition":242}}})";
+                return r;
+            }
+            if (req.method == "GET" && req.url.find("/v2/session/") != std::string::npos) {
+                hitUrls.push_back(req.url);
+                r.status = 503;
+                r.body = R"({"requestStatus":{"statusCode":503,"statusDescription":"SESSION_REQUEST_IN_QUEUE_ABANDONED 4A8C300F"}})";
+                return r;
+            }
+            r.body = "{}";
+            return r;
+        });
+
+        GfnSessionClient sess(cfg);
+        std::string err;
+        CHECK(sess.startSession("100", err) && sess.queuePosition() == 242);
+        CHECK(!sess.pollSessionStatus(err));
+        CHECK(hitUrls.size() == 2);
+        CHECK(hitUrls[0] == "https://npa-aby-mvd-03.aby.geforcenow.nvidiagrid.net/v2/session/abya-503-fail");
+        CHECK(hitUrls[1] == "https://latam-south.aby.geforcenow.nvidiagrid.net/v2/session/abya-503-fail");
+        CHECK(err.find("SESSION_REQUEST_IN_QUEUE_ABANDONED 4A8C300F") != std::string::npos);
+        sess.stopSession();
+        net::setTestTransport({});
+    }
 }
 
 namespace {

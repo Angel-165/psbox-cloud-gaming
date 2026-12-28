@@ -654,7 +654,7 @@ void drawDiegeticPromptTrigger(ui::Canvas& canvas,
     } else {
         std::string keyTxt = kb ? ui::keyLabelForButton(padBtn) : ui::shortButtonGlyph(style, padBtn);
         if (!kb && padBtn == ui::PadButton::Options) {
-            keyTxt = (style == ui::GlyphStyle::Xbox) ? "Menu" : "OPTIONS";
+            keyTxt = (style == ui::GlyphStyle::Switch) ? "+" : (style == ui::GlyphStyle::Xbox) ? "Menu" : "OPTIONS";
         }
         const int keyPx = (r.h >= 46) ? 13 : 11;
         const int keyW = std::max(26, fonts.bold.measure(keyTxt, keyPx) + 14);

@@ -58,6 +58,7 @@ struct GfnProfile {
 class GfnAuthManager {
 public:
     explicit GfnAuthManager(std::string filePath, GfnEndpoints endpoints = {});
+    ~GfnAuthManager();
 
     bool load();
     bool save() const;

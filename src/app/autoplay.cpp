@@ -1392,10 +1392,14 @@ void autoplayNav(ui::NavInput& nav, bool& menuCombo, uint64_t now) {
 void autoplayScreens(const ui::Canvas& canvas, uint64_t now) {
     // Autoplay: save the rendered home and loading screens.
     auto saveCanvas = [&](const char* name, const ui::Canvas* capture = nullptr) {
-        const auto* pixels = (capture ? capture : &canvas)->data();
-        std::string ppm = "P6\n1920 1080\n255\n";
-        ppm.reserve(ppm.size() + 1920u * 1080u * 3u);
-        for (size_t i = 0; i < 1920u * 1080u; ++i) {
+        const ui::Canvas* c = capture ? capture : &canvas;
+        const int w = c->bufferWidth();
+        const int h = c->bufferHeight();
+        const auto* pixels = c->data();
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        std::string ppm = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+        ppm.reserve(ppm.size() + n * 3u);
+        for (size_t i = 0; i < n; ++i) {
             uint32_t p = pixels[i];
             ppm += static_cast<char>(p & 0xFF);
             ppm += static_cast<char>((p >> 8) & 0xFF);

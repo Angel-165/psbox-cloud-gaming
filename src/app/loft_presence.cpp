@@ -130,7 +130,7 @@ LoftPresenceMeta collectPresenceMeta() {
     {
         std::lock_guard<std::mutex> lock(g_settingsMutex);
         gyroOn = g_settings.gyroMode != 0;
-        trophySyncOn = shell::caps().console && g_settings.syncTrophies;
+        trophySyncOn = shell::caps().trophies && g_settings.syncTrophies;
         micOn = g_settings.micEnabled;
     }
     bool usbPadOn = false;

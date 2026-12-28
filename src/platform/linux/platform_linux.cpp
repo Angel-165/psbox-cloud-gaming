@@ -403,6 +403,39 @@ void setThreadRealtimePriority() {
 
 void setLowLatencyNetwork(bool) {}
 
+std::string deviceHardwareId() {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    unsigned char uuid[16]{};
+    struct timespec ts{0, 0};
+    if (gethostuuid(uuid, &ts) == 0) {
+        char hex[33]{};
+        for (size_t i = 0; i < 16; ++i) {
+            std::snprintf(hex + i * 2, 3, "%02x", uuid[i]);
+        }
+        return std::string("macos:") + hex + ":" + std::to_string(static_cast<unsigned long>(::getuid()));
+    }
+    return "macos-uid:" + std::to_string(static_cast<unsigned long>(::getuid()));
+#elif defined(__APPLE__)
+    return "ios:" + std::to_string(static_cast<unsigned long>(::getuid()));
+#else
+    for (const char* path : {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
+        std::string id;
+        if (readFile(path, id)) {
+            while (!id.empty() && (id.back() == '\r' || id.back() == '\n' || id.back() == ' ' || id.back() == '\t')) {
+                id.pop_back();
+            }
+            if (id.size() >= 16) {
+                return "linux:" + id + ":" + std::to_string(static_cast<unsigned long>(::getuid()));
+            }
+        }
+    }
+    return "linux-uid:" + std::to_string(static_cast<unsigned long>(::getuid()));
+#endif
+}
+
+bool protectSecret(const std::string&, std::string&) { return false; }
+bool unprotectSecret(const std::string&, std::string&) { return false; }
+
 #ifdef __APPLE__
 void getCodeBounds(uintptr_t& base, uintptr_t& end) {
     const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
@@ -506,6 +539,10 @@ void extractSignalContext(void* uctx, void* siginfo, uintptr_t& pc, uintptr_t& r
         pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
         rbp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
         rsp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+#elif defined(__arm__)
+        pc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+        rbp = static_cast<uintptr_t>(uc->uc_mcontext.arm_fp);
+        rsp = static_cast<uintptr_t>(uc->uc_mcontext.arm_sp);
 #endif
     }
 }

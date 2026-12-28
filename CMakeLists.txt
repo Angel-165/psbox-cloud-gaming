@@ -15,7 +15,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(XCLOUD_PS5 "Build for the PS5 (payload SDK)" OFF)
 option(XC_TARGET_PS4 "Build for the PS4 (OpenOrbis)" OFF)
 option(XC_TARGET_WEBOS "Build for LG webOS Homebrew (ARMv7 SDL2)" OFF)
+option(XC_TARGET_SWITCH "Build for Nintendo Switch Homebrew (devkitA64 + libnx + SDL2)" OFF)
 include(cmake/platform.cmake)
+if(XC_TARGET_SWITCH)
+    if(NOT CMAKE_BUILD_TYPE)
+        set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+    endif()
+    add_compile_definitions(_GNU_SOURCE=1 __BSD_VISIBLE=1)
+    include_directories(BEFORE "${CMAKE_CURRENT_SOURCE_DIR}/switch/compat")
+endif()
 if(XC_TARGET_WEBOS)
     add_compile_definitions(XC_TARGET_WEBOS=1 XC_PLATFORM_LINUX=1 XC_PLATFORM_DESKTOP=1)
     add_compile_options(-O3 -fomit-frame-pointer -mtune=cortex-a55)
@@ -118,7 +126,7 @@ endif()
 # mbedTLS and libdatachannel are built from deps/ for both targets.
 include(cmake/deps/mbedtls.cmake)
 target_link_libraries(xcloud_core PUBLIC xc_mbedtls xc_platform)
-if(NOT XCLOUD_PS5 AND NOT XC_TARGET_PS4)
+if(NOT XCLOUD_PS5 AND NOT XC_TARGET_PS4 AND NOT XC_TARGET_SWITCH)
     find_package(Threads REQUIRED)
 endif()
 include(cmake/deps/libdatachannel.cmake)
@@ -130,6 +138,15 @@ if(WIN32 AND NOT MSVC AND TARGET datachannel-static)
     # Upstream libdatachannel/src/configuration.cpp uses std::transform without <algorithm>,
     # which fails on newer llvm-mingw libc++ toolchains.
     target_compile_options(datachannel-static PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include;algorithm>)
+endif()
+if(XC_TARGET_SWITCH AND TARGET datachannel-static)
+    target_compile_options(datachannel-static PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include;arpa/inet.h>)
+    if(TARGET usrsctp)
+        target_compile_definitions(usrsctp PRIVATE SCTP_USE_OPENSSL_RAND=1 OPENSSL_IS_BORINGSSL=1 ERESTART=85)
+    endif()
+    if(TARGET srtp2)
+        target_compile_options(srtp2 PRIVATE $<$<COMPILE_LANGUAGE:C>:-include;arpa/inet.h>)
+    endif()
 endif()
 
 # --- WebRTC streaming: SDP/ICE, data channels, input reports ----------------
@@ -299,7 +316,7 @@ add_library(xcloud_ui STATIC
     src/loft/minigames/tcg/tcg_ui.cpp
     extern/qrcodegen/qrcodegen.c
 )
-if(XCLOUD_PS5 OR ANDROID OR APPLE OR WIN32)
+if(XCLOUD_PS5 OR ANDROID OR APPLE OR WIN32 OR XC_TARGET_SWITCH)
     set_property(SOURCE src/loft/minigames/kart/kart_engine.cpp src/loft/minigames/kart/kart_tracks.cpp
                  APPEND PROPERTY COMPILE_DEFINITIONS XC_KART_WIDE_MATH=1)
 endif()
@@ -314,6 +331,13 @@ target_compile_definitions(xcloud_ui PUBLIC XC_APP_VERSION="${PROJECT_VERSION}")
 # The object runtime only links the Lua core. No OS, I/O, package or debug libraries.
 file(GLOB LOFT_LUA_CORE CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/extern/loft_lua/*.c")
 target_sources(xcloud_ui PRIVATE ${LOFT_LUA_CORE})
+if(XC_TARGET_SWITCH)
+    # newlib's <limits.h> may omit LLONG_MAX under strict -std=c++20; match loft_lua C's long long ABI.
+    set_property(SOURCE src/loft/object_behavior.cpp APPEND PROPERTY COMPILE_OPTIONS
+        "-DLLONG_MAX=__LONG_LONG_MAX__"
+        "-DLLONG_MIN=(-__LONG_LONG_MAX__-1LL)"
+        "-DULLONG_MAX=(__LONG_LONG_MAX__*2ULL+1ULL)")
+endif()
 target_include_directories(xcloud_ui PUBLIC extern/stb extern/qrcodegen PRIVATE extern/nanosvg extern/loft_lua)
 target_link_libraries(xcloud_ui PUBLIC xcloud_core)
 
@@ -445,6 +469,98 @@ elseif(XC_TARGET_PS4)
         -lSceNpTrophy
         -lkernel
     )
+elseif(XC_TARGET_SWITCH)
+    target_sources(xcloud_core PRIVATE
+        src/platform/posix_common.cpp
+        src/platform/switch/platform_switch.cpp
+    )
+    target_link_libraries(xcloud_core PUBLIC nx)
+    add_library(xcloud_backends_switch OBJECT
+        src/display/display_switch.cpp
+        src/input/controller_switch.cpp
+        src/input/kbm_switch.cpp
+        src/media/hw_decoder_null.cpp
+        src/media/audio_out_switch.cpp
+        src/media/audio_in_null.cpp
+        src/app/shell_switch.cpp
+    )
+    target_link_libraries(xcloud_backends_switch PUBLIC xcloud_core xcloud_media xcloud_ui)
+    target_include_directories(xcloud_backends_switch PUBLIC
+        /opt/devkitpro/portlibs/switch/include
+        /opt/devkitpro/portlibs/switch/include/SDL2)
+    target_compile_options(xcloud_backends_switch PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+    add_executable(psbox_switch
+        $<TARGET_OBJECTS:xcloud_appcore>
+        src/app/switch_main.cpp
+    )
+    target_link_libraries(psbox_switch PRIVATE
+        xcloud_backends_switch
+        xcloud_stream
+        xcloud_media
+        xcloud_ui
+        xc_ffmpeg
+        datachannel-static
+        /opt/devkitpro/portlibs/switch/lib/libSDL2.a
+        /opt/devkitpro/portlibs/switch/lib/libEGL.a
+        /opt/devkitpro/portlibs/switch/lib/libglapi.a
+        /opt/devkitpro/portlibs/switch/lib/libdrm_nouveau.a
+        /opt/devkitpro/libnx/lib/libdeko3d.a
+        nx
+        m
+    )
+    target_compile_options(psbox_switch PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_options(psbox_switch PRIVATE "-Wl,--wrap=pthread_detach" "-Wl,--wrap=getaddrinfo" "-Wl,--wrap=freeaddrinfo" "-Wl,--wrap=getnameinfo" "-Wl,--wrap=poll" "-Wl,--wrap=recvfrom" "-Wl,--wrap=sendto" "-Wl,--wrap=read" "-Wl,--wrap=write" "-Wl,--wrap=close")
+
+    set(XC_SWITCH_NACP "${CMAKE_BINARY_DIR}/psbox_switch.nacp")
+    set(XC_SWITCH_NRO "${CMAKE_BINARY_DIR}/psbox_switch.nro")
+    set(XC_SWITCH_ROMFS "${CMAKE_BINARY_DIR}/romfs")
+    set(XC_SWITCH_UAM "/opt/devkitpro/tools/bin/uam")
+    set(XC_SWITCH_SHADER_DIR "${XC_SWITCH_ROMFS}/shaders")
+    set(XC_SWITCH_SHADERS
+        "${XC_SWITCH_SHADER_DIR}/quad_vsh.dksh"
+        "${XC_SWITCH_SHADER_DIR}/video_fsh.dksh"
+        "${XC_SWITCH_SHADER_DIR}/rgba_fsh.dksh"
+    )
+    add_custom_command(
+        OUTPUT "${XC_SWITCH_SHADER_DIR}/quad_vsh.dksh"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${XC_SWITCH_SHADER_DIR}"
+        COMMAND "${XC_SWITCH_UAM}" -s vert -o "${XC_SWITCH_SHADER_DIR}/quad_vsh.dksh" "${CMAKE_SOURCE_DIR}/switch/shaders/quad_vsh.glsl"
+        DEPENDS "${CMAKE_SOURCE_DIR}/switch/shaders/quad_vsh.glsl"
+        COMMENT "Compiling Switch deko3d vertex shader (quad_vsh.dksh)"
+    )
+    add_custom_command(
+        OUTPUT "${XC_SWITCH_SHADER_DIR}/video_fsh.dksh"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${XC_SWITCH_SHADER_DIR}"
+        COMMAND "${XC_SWITCH_UAM}" -s frag -o "${XC_SWITCH_SHADER_DIR}/video_fsh.dksh" "${CMAKE_SOURCE_DIR}/switch/shaders/video_fsh.glsl"
+        DEPENDS "${CMAKE_SOURCE_DIR}/switch/shaders/video_fsh.glsl"
+        COMMENT "Compiling Switch deko3d fragment shader (video_fsh.dksh)"
+    )
+    add_custom_command(
+        OUTPUT "${XC_SWITCH_SHADER_DIR}/rgba_fsh.dksh"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${XC_SWITCH_SHADER_DIR}"
+        COMMAND "${XC_SWITCH_UAM}" -s frag -o "${XC_SWITCH_SHADER_DIR}/rgba_fsh.dksh" "${CMAKE_SOURCE_DIR}/switch/shaders/rgba_fsh.glsl"
+        DEPENDS "${CMAKE_SOURCE_DIR}/switch/shaders/rgba_fsh.glsl"
+        COMMENT "Compiling Switch deko3d fragment shader (rgba_fsh.dksh)"
+    )
+    add_custom_command(
+        OUTPUT "${XC_SWITCH_NRO}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${XC_SWITCH_ROMFS}/assets"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/assets/cacert.pem" "${XC_SWITCH_ROMFS}/assets/cacert.pem"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets/fonts" "${XC_SWITCH_ROMFS}/assets/fonts"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets/icons" "${XC_SWITCH_ROMFS}/assets/icons"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets/loft" "${XC_SWITCH_ROMFS}/assets/loft"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets/ui" "${XC_SWITCH_ROMFS}/assets/ui"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets/timers" "${XC_SWITCH_ROMFS}/assets/timers"
+        COMMAND ${NX_NACPTOOL_EXE} --create "PSBox" "RafaelNGP" "${PROJECT_VERSION}" "${XC_SWITCH_NACP}"
+        COMMAND ${NX_ELF2NRO_EXE} "$<TARGET_FILE:psbox_switch>" "${XC_SWITCH_NRO}"
+                --icon="${CMAKE_SOURCE_DIR}/switch/icon.jpg"
+                --nacp="${XC_SWITCH_NACP}"
+                --romfsdir="${XC_SWITCH_ROMFS}"
+        DEPENDS psbox_switch "${CMAKE_SOURCE_DIR}/switch/icon.jpg" ${XC_SWITCH_SHADERS}
+        COMMENT "Packaging Nintendo Switch Homebrew NRO (${XC_SWITCH_NRO})"
+    )
+    add_custom_target(psbox_switch_nro ALL DEPENDS "${XC_SWITCH_NRO}")
 else()
     target_link_libraries(xcloud_core PUBLIC Threads::Threads)
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -526,7 +642,8 @@ if(XC_TARGET_WEBOS)
     add_library(xcloud_backends_webos OBJECT
         src/display/display_webos.cpp
         src/input/controller_webos.cpp
-        src/input/kbm_null.cpp
+        src/input/pad_usb_webos.cpp
+        src/input/kbm_webos.cpp
         src/media/hw_decoder_webos.cpp
         src/media/audio_out_webos.cpp
         src/media/audio_in_null.cpp
@@ -556,7 +673,11 @@ if(XC_TARGET_WEBOS)
     )
     target_link_options(psbox PRIVATE -static-libstdc++ -static-libgcc -Wl,--as-needed)
     target_compile_options(psbox PRIVATE -Wall -Wextra -Wno-unused-parameter)
-elseif(NOT XCLOUD_PS5 AND NOT XC_TARGET_PS4)
+    set_target_properties(psbox PROPERTIES
+        BUILD_RPATH "\$ORIGIN/../lib/backports"
+        INSTALL_RPATH "\$ORIGIN/../lib/backports"
+    )
+elseif(NOT XCLOUD_PS5 AND NOT XC_TARGET_PS4 AND NOT XC_TARGET_SWITCH)
     include(cmake/deps/sdl3.cmake)
 endif()
 if(XC_DESKTOP_APP)

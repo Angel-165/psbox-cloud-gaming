@@ -229,4 +229,71 @@ bool touchpadAsMouse(const ControllerState& pad, uint64_t nowMs, TouchpadMouse& 
     return s.dragging;
 }
 
+void controllerAsMouse(const ControllerState& pad, uint64_t nowMs, ControllerMouse& state, KbmInput& io) {
+    constexpr float kDeadzone = 0.18f;
+    constexpr float kMaxSpeed = 650.0f;
+    float dt = 0.016f;
+    if (state.lastMs != 0 && nowMs >= state.lastMs) {
+        dt = std::clamp(static_cast<float>(nowMs - state.lastMs) / 1000.0f, 0.0f, 0.05f);
+    }
+    state.lastMs = nowMs;
+
+    const float lm = std::hypot(pad.leftStickX, pad.leftStickY);
+    const float rm = std::hypot(pad.rightStickX, pad.rightStickY);
+    const bool useRight = rm > lm;
+    const float sx = useRight ? pad.rightStickX : pad.leftStickX;
+    const float sy = useRight ? pad.rightStickY : pad.leftStickY;
+    const float mag = useRight ? rm : lm;
+    if (mag > kDeadzone) {
+        const float norm = std::clamp((mag - kDeadzone) / (1.0f - kDeadzone), 0.0f, 1.0f);
+        const float curve = std::pow(norm, 1.75f);
+        const float scale = curve * kMaxSpeed * dt / mag;
+        state.remX += sx * scale;
+        state.remY += sy * scale;
+        const int32_t dx = static_cast<int32_t>(state.remX);
+        const int32_t dy = static_cast<int32_t>(state.remY);
+        state.remX -= static_cast<float>(dx);
+        state.remY -= static_cast<float>(dy);
+        io.dx += dx;
+        io.dy += dy;
+    }
+
+    uint8_t buttons = 0;
+    if (pad.btnA || pad.triggerR2 > 0.35f || pad.btnR1) buttons |= 1;
+    if (pad.btnB || pad.triggerL2 > 0.35f || pad.btnL1) buttons |= 2;
+    if (pad.btnR3) buttons |= 4;
+    io.buttons |= buttons;
+
+    const int wheelDir = (pad.dpadUp ? 1 : 0) - (pad.dpadDown ? 1 : 0);
+    if (wheelDir != 0) {
+        if (state.lastWheelMs == 0 || (nowMs >= state.lastWheelMs && nowMs - state.lastWheelMs >= 110)) {
+            io.wheel += wheelDir;
+            state.lastWheelMs = nowMs;
+        }
+    } else {
+        state.lastWheelMs = 0;
+    }
+
+    const bool enterNow = pad.btnX;
+    const bool escNow = pad.btnY;
+    if (enterNow != state.prevEnter) {
+        io.keys.push_back({0x0D, enterNow});
+        state.prevEnter = enterNow;
+    }
+    if (escNow != state.prevEsc) {
+        io.keys.push_back({0x1B, escNow});
+        state.prevEsc = escNow;
+    }
+
+    if (io.dx != 0 || io.dy != 0 || io.wheel != 0 || buttons != state.prevButtons) io.moved = true;
+    state.prevButtons = buttons;
+}
+
+void releaseControllerMouse(ControllerMouse& state, KbmInput& io) {
+    if (state.prevButtons != 0) io.moved = true;
+    if (state.prevEnter) io.keys.push_back({0x0D, false});
+    if (state.prevEsc) io.keys.push_back({0x1B, false});
+    state = {};
+}
+
 }  // namespace xc::input

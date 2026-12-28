@@ -663,4 +663,8 @@ void extractSignalContext(void* uctx, void* siginfo, uintptr_t& pc, uintptr_t& r
     }
 }
 
+std::string deviceHardwareId() { return "ps5"; }
+bool protectSecret(const std::string&, std::string&) { return false; }
+bool unprotectSecret(const std::string&, std::string&) { return false; }
+
 } // namespace xc::platform

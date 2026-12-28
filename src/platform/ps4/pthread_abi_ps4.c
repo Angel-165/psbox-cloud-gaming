@@ -32,6 +32,7 @@ _Static_assert(sizeof(NativeOnce) == 16 && offsetof(NativeOnce, mutex) == 8,
                "native pthread_once layout (PS4 x86_64 ABI)");
 extern int32_t scePthreadOnce(NativeOnce* once, void (*init)(void));
 extern int32_t scePthreadGetthreadid(void);
+extern void scePthreadYield(void);
 
 long syscall(long number, ...) {
     if (number == 20) return (long)scePthreadGetthreadid();  // SYS_gettid for cxa_guard
@@ -55,7 +56,13 @@ static Attribute g_attrs[kAttrSlots];  // attributes live from init to destroy
 
 static atomic_flag g_lock = ATOMIC_FLAG_INIT;
 static void lock(void) {
+    int spins = 0;
     while (atomic_flag_test_and_set_explicit(&g_lock, memory_order_acquire)) {
+        if (++spins < 64) {
+            __asm__ volatile("pause");
+        } else {
+            scePthreadYield();
+        }
     }
 }
 static void unlock(void) { atomic_flag_clear_explicit(&g_lock, memory_order_release); }

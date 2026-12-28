@@ -30,6 +30,7 @@ void heartbeat();
 // (e.g. Android Activity paused with SDL_HINT_ANDROID_BLOCK_ON_PAUSE=1).
 void setSuspended(bool suspended);
 bool isSuspended();
+uint64_t resumeCount();
 void startWatchdog(uint32_t stallMs);
 
 struct Previous {

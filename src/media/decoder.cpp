@@ -50,6 +50,13 @@ extern "C" {
 #include <mutex>
 #include <string>
 
+#if defined(__SWITCH__)
+namespace xc::display {
+bool switchUseDeko3d();
+bool stageSwitchNvTegraFrame(void* avFrame);
+}
+#endif
+
 namespace xc::media {
 
 namespace {
@@ -98,7 +105,9 @@ struct HwAccelCandidate {
 
 const HwAccelCandidate* hwAccelCandidates(size_t& outCount) {
     static const HwAccelCandidate kHwConfigs[] = {
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__SWITCH__)
+        {AV_HWDEVICE_TYPE_NVTEGRA, AV_PIX_FMT_NVTEGRA},
+#elif defined(__linux__) && !defined(__ANDROID__)
         // On Linux / Steam Deck, probe VA-API before Vulkan Video:
         // 1. AMD (Mesa RadeonSI/Steam Deck) and Intel (iHD/i965) have mature,
         //    low-latency decode via VA-API over /dev/dri/renderD*.
@@ -188,6 +197,10 @@ bool d3d11DeviceSupportsHevc(AVBufferRef* hwCtx) {
 bool hwDeviceSupportsCodec(enum AVHWDeviceType devType, AVBufferRef* hwCtx, VideoCodec codec) {
     if (codec == VideoCodec::H264) return true;
     switch (devType) {
+#if defined(__SWITCH__)
+        case AV_HWDEVICE_TYPE_NVTEGRA:
+            return xc::display::switchUseDeko3d();
+#endif
         case AV_HWDEVICE_TYPE_VAAPI:
             return vaapiDeviceSupportsHevc(hwCtx);
         case AV_HWDEVICE_TYPE_VULKAN:
@@ -719,8 +732,18 @@ VideoDecoder::~VideoDecoder() {
     }
 }
 
+bool VideoDecoder::isVulkanHw() const {
+    return isHw_ && hwDeviceCtx_ != nullptr && hwPixFmt_ == AV_PIX_FMT_VULKAN;
+}
+
 bool VideoDecoder::supportsHardwareHevc() {
     if (const char* env = std::getenv("XC_DISABLE_HEVC"); env && env[0] == '1') return false;
+#if defined(__SWITCH__)
+    if (!xc::display::switchUseDeko3d()) {
+        XC_LOGI("hevc probe: Framebuffer+NEON mode active; using H.264 software decode");
+        return false;
+    }
+#endif
     static std::once_flag once;
     static bool supported = false;
     std::call_once(once, [] {
@@ -732,7 +755,11 @@ bool VideoDecoder::supportsHardwareHevc() {
         for (size_t i = 0; i < hwCount; ++i) {
             const auto& cfg = hwConfigs[i];
             if (cfg.devType != AV_HWDEVICE_TYPE_VAAPI && cfg.devType != AV_HWDEVICE_TYPE_VULKAN &&
-                cfg.devType != AV_HWDEVICE_TYPE_D3D11VA) {
+                cfg.devType != AV_HWDEVICE_TYPE_D3D11VA
+#if defined(__SWITCH__)
+                && cfg.devType != AV_HWDEVICE_TYPE_NVTEGRA
+#endif
+            ) {
                 continue;
             }
             if (!codecHasHwConfig(codec, cfg.devType, cfg.pixFmt)) continue;
@@ -797,18 +824,31 @@ bool VideoDecoder::init(int threads, bool preferHw, VideoCodec codec) {
         const HwAccelCandidate* hwConfigs = hwAccelCandidates(hwCount);
         for (size_t i = 0; i < hwCount; ++i) {
             const auto& cfg = hwConfigs[i];
+#if defined(__SWITCH__)
+            if (cfg.devType == AV_HWDEVICE_TYPE_NVTEGRA && !xc::display::switchUseDeko3d()) {
+                XC_LOGI("%s decoder: Framebuffer+NEON mode active; skipping NVTEGRA hardware decode", cname);
+                continue;
+            }
+#endif
             if (!codecHasHwConfig(avCodec, cfg.devType, cfg.pixFmt)) continue;
             AVBufferRef* hwCtx = nullptr;
             int rc = av_hwdevice_ctx_create(&hwCtx, cfg.devType, nullptr, nullptr, 0);
             if (rc >= 0 && hwCtx) {
                 if (!hwDeviceSupportsCodec(cfg.devType, hwCtx, codec_)) {
-                    XC_LOGD("%s decoder: FFmpeg hwaccel (%s) lacks codec support",
+                    XC_LOGW("%s decoder: FFmpeg hwaccel (%s) lacks codec support",
                             cname, av_hwdevice_get_type_name(cfg.devType));
                     av_buffer_unref(&hwCtx);
                     continue;
                 }
                 hwDeviceCtx_ = hwCtx;
                 hwPixFmt_ = cfg.pixFmt;
+#if defined(__SWITCH__)
+                if (cfg.devType == AV_HWDEVICE_TYPE_NVTEGRA) {
+                    // Headroom so NVDEC's surface pool isn't starved by zero-copy frames held
+                    // across the decode/swap/present slots (matches Green-NX).
+                    ctx_->extra_hw_frames = 6;
+                }
+#endif
                 swFrame_ = av_frame_alloc();
                 ctx_->hw_device_ctx = av_buffer_ref(hwCtx);
                 ctx_->opaque = this;
@@ -818,12 +858,27 @@ bool VideoDecoder::init(int threads, bool preferHw, VideoCodec codec) {
                         cname, av_hwdevice_get_type_name(cfg.devType));
                 break;
             }
-            XC_LOGD("%s decoder: FFmpeg hwaccel (%s) unavailable: %s",
+            XC_LOGW("%s decoder: FFmpeg hwaccel (%s) unavailable: %s",
                     cname, av_hwdevice_get_type_name(cfg.devType), averr(rc).c_str());
         }
     }
 
     ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
+#if defined(__SWITCH__)
+    if (isHw_ && hwDeviceCtx_) {
+        // Hardware NVDEC runs on the dedicated video engine; spawning FF_THREAD_SLICE
+        // worker threads or requesting SW block QP side data causes races/crashes on
+        // Horizon / Eden.
+        ctx_->thread_count = 1;
+        ctx_->thread_type = 0;
+        ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    } else {
+        ctx_->thread_count = std::max(1, threads);
+        ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        ctx_->thread_type = FF_THREAD_SLICE;
+        ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+    }
+#else
     ctx_->thread_count = std::max(1, threads);
     if (threads > 1 && !isHw_) {
         ctx_->thread_type = FF_THREAD_FRAME;
@@ -831,9 +886,10 @@ bool VideoDecoder::init(int threads, bool preferHw, VideoCodec codec) {
         ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx_->thread_type = FF_THREAD_SLICE;
     }
+    ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+#endif
     XC_LOGI("%s decoder: cpu flags 0x%x, %d thread(s), mode: %s",
             cname, av_get_cpu_flags(), ctx_->thread_count, isHw_ ? "Hardware" : "Software");
-    ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
     int rc = avcodec_open2(ctx_, avCodec, nullptr);
     if (rc < 0 && isHw_ && !hw_.ready()) {
         XC_LOGW("%s decoder: avcodec_open2 with hwaccel failed (%s), retrying software", cname, averr(rc).c_str());
@@ -859,6 +915,7 @@ bool VideoDecoder::init(int threads, bool preferHw, VideoCodec codec) {
         XC_LOGE("avcodec_open2(%s): %s", cname, averr(rc).c_str());
         if (!hw_.ready()) return false;
     }
+    XC_LOGI("%s decoder: ready (%s)", cname, isHw_ ? "Hardware" : "Software");
     return true;
 }
 
@@ -883,12 +940,17 @@ bool VideoDecoder::fallbackFfmpegHwToSoftware() {
     if (!ctx_) return false;
     ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
     ctx_->thread_count = std::max(1, threads_);
+#if defined(__SWITCH__)
+    ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx_->thread_type = FF_THREAD_SLICE;
+#else
     if (threads_ > 1) {
         ctx_->thread_type = FF_THREAD_FRAME;
     } else {
         ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx_->thread_type = FF_THREAD_SLICE;
     }
+#endif
     ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
     const int rc = avcodec_open2(ctx_, avCodec, nullptr);
     if (rc < 0) {
@@ -1050,6 +1112,18 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
         needsKeyframe_ = true;
         if (failuresLogged_++ == 0)
             XC_LOGD("%s send failed: %s (%zu bytes)", videoCodecName(codec_), averr(rc).c_str(), len);
+#if defined(__SWITCH__)
+        if (isHw_ && hwDeviceCtx_) {
+            ++consecutiveFfmpegHwErrors_;
+            const int limit = profileLogged_ ? 30 : 8;
+            if (consecutiveFfmpegHwErrors_ >= limit) {
+                XC_LOGW("%s decoder: %d NVTEGRA send errors in a row, falling back to software",
+                        videoCodecName(codec_), consecutiveFfmpegHwErrors_);
+                consecutiveFfmpegHwErrors_ = 0;
+                fallbackFfmpegHwToSoftware();
+            }
+        }
+#endif
         return false;
     }
     int sent = rc;
@@ -1066,8 +1140,23 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
             XC_LOGD("%s no picture: send=%d receive=%s (%zu bytes, first NAL type %d)", videoCodecName(codec_),
                     sent, averr(rc).c_str(), len, firstNal);
         }
+#if defined(__SWITCH__)
+        if (isHw_ && hwDeviceCtx_) {
+            ++consecutiveFfmpegHwErrors_;
+            const int limit = profileLogged_ ? 30 : 8;
+            if (consecutiveFfmpegHwErrors_ >= limit) {
+                XC_LOGW("%s decoder: %d NVTEGRA receive errors in a row, falling back to software",
+                        videoCodecName(codec_), consecutiveFfmpegHwErrors_);
+                consecutiveFfmpegHwErrors_ = 0;
+                fallbackFfmpegHwToSoftware();
+            }
+        }
+#endif
         return false;
     }
+#if defined(__SWITCH__)
+    consecutiveFfmpegHwErrors_ = 0;
+#endif
     if (sent == AVERROR(EAGAIN)) {
         int again = avcodec_send_packet(ctx_, packet_);
         if (again < 0) {
@@ -1075,6 +1164,46 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
             if (failuresLogged_++ == 0) XC_LOGD("h264 packet dropped: %s (%zu bytes)", averr(again).c_str(), len);
         }
     }
+
+#if defined(__SWITCH__)
+    if (hwDeviceCtx_ && frame_->format == AV_PIX_FMT_NVTEGRA) {
+        if (xc::display::stageSwitchNvTegraFrame(frame_)) {
+            double encQp = -1.0;
+            if (AVFrameSideData* sd = av_frame_get_side_data(frame_, AV_FRAME_DATA_VIDEO_ENC_PARAMS)) {
+                auto* par = reinterpret_cast<AVVideoEncParams*>(sd->data);
+                double sum = 0;
+                for (unsigned i = 0; i < par->nb_blocks; ++i) sum += par->qp + av_video_enc_params_block(par, i)->delta_qp;
+                encQp = par->nb_blocks ? sum / par->nb_blocks : par->qp;
+            }
+            if (encQp > 0.0) {
+                lastQp_ = encQp;
+            } else if (codec_ == VideoCodec::H264) {
+                double parsedQp = h264Parser_.parseAccessUnitQp(data, len);
+                if (parsedQp >= 0) lastQp_ = parsedQp;
+            }
+            if (frame_->decode_error_flags || (frame_->flags & AV_FRAME_FLAG_CORRUPT)) {
+                needsKeyframe_ = true;
+            } else if (frame_->flags & AV_FRAME_FLAG_KEY) {
+                needsKeyframe_ = false;
+            }
+            out.format = Picture::Format::Direct;
+            out.y = out.u = out.v = out.uv = nullptr;
+            out.strideY = out.strideU = out.strideV = out.uvPitchBytes = 0;
+            out.nv21 = false;
+            out.width = frame_->width;
+            out.height = frame_->height;
+            out.visibleHeight = frame_->height;
+            out.tag = frame_->pts == AV_NOPTS_VALUE ? 0 : static_cast<uint32_t>(frame_->pts);
+            if (!profileLogged_) {
+                profileLogged_ = true;
+                XC_LOGI("%s stream: profile %d, level %d (NVTEGRA zero-copy)",
+                        videoCodecName(codec_), ctx_->profile, ctx_->level);
+            }
+            return true;
+        }
+        // If zero-copy staging failed, fall through to av_hwframe_transfer_data() SW copy.
+    }
+#endif
 
     AVFrame* targetFrame = frame_;
     if (hwDeviceCtx_ && frame_->format == hwPixFmt_ && swFrame_) {
@@ -1089,7 +1218,8 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, Picture& out, uint32_
                 XC_LOGW("ffmpeg: av_hwframe_transfer_data failed (%s, consecutive: %d)",
                         averr(trans).c_str(), consecutiveFfmpegHwErrors_);
             }
-            if (consecutiveFfmpegHwErrors_ >= 30) {
+            const int limit = profileLogged_ ? 30 : 8;
+            if (consecutiveFfmpegHwErrors_ >= limit) {
                 XC_LOGE("h264 decoder: %d FFmpeg hw transfer errors in a row, falling back to CPU software decoder",
                         consecutiveFfmpegHwErrors_);
                 consecutiveFfmpegHwErrors_ = 0;

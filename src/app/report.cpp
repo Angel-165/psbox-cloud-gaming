@@ -66,6 +66,9 @@ std::string sanitize(const std::string& text, const std::vector<std::string>& pr
     out.reserve(s.size());
     static constexpr std::string_view kSecretKeys[] = {
         "authorization", "access_token", "refresh_token", "id_token",
+        "accesstoken", "refreshtoken", "idtoken", "clienttoken", "client_token",
+        "sessiontoken", "session_token", "xblauthorization", "psbox_token",
+        "device_key", "code_verifier", "gfnjwt",
         "device_code", "user_code", "password", "secret", "set-cookie",
         "cookie", "xuid", "gamertag", "a=ice-pwd", "a=ice-ufrag",
     };
@@ -73,6 +76,14 @@ std::string sanitize(const std::string& text, const std::vector<std::string>& pr
         // Bearer <token>
         if ((i == 0 || !std::isalnum(static_cast<unsigned char>(s[i - 1]))) && iequalsAt(s, i, "bearer ")) {
             out += "Bearer <token>";
+            i += 7;
+            while (i < s.size() && s[i] == ' ') ++i;
+            while (i < s.size() && !isValueStop(s[i])) ++i;
+            continue;
+        }
+        // GFNJWT <token>
+        if ((i == 0 || !std::isalnum(static_cast<unsigned char>(s[i - 1]))) && iequalsAt(s, i, "gfnjwt ")) {
+            out += "GFNJWT <token>";
             i += 7;
             while (i < s.size() && s[i] == ' ') ++i;
             while (i < s.size() && !isValueStop(s[i])) ++i;
@@ -103,7 +114,8 @@ std::string sanitize(const std::string& text, const std::vector<std::string>& pr
                     if (j < s.size() && s[j] == quote) ++j;
                 } else {
                     if (key == "authorization" &&
-                        (iequalsAt(s, j, "bearer ") || iequalsAt(s, j, "basic ") || iequalsAt(s, j, "xbl3.0 "))) {
+                        (iequalsAt(s, j, "bearer ") || iequalsAt(s, j, "basic ") ||
+                         iequalsAt(s, j, "xbl3.0 ") || iequalsAt(s, j, "gfnjwt "))) {
                         while (j < s.size() && !isValueStop(s[j])) ++j;
                         while (j < s.size() && s[j] == ' ') ++j;
                     }
@@ -153,9 +165,9 @@ std::string sanitize(const std::string& text, const std::vector<std::string>& pr
                 continue;
             }
         }
-        // A token: "eyJ..." (JWT) or what follows "XBL3.0 x=".
-        if (s.compare(i, 3, "eyJ") == 0 || s.compare(i, 9, "XBL3.0 x=") == 0) {
-            size_t j = i + (s[i] == 'X' ? 9 : 3);
+        // A token: "eyJ..." (JWT) or what follows "XBL3.0 x=" (case-insensitive).
+        if (s.compare(i, 3, "eyJ") == 0 || iequalsAt(s, i, "xbl3.0 x=")) {
+            size_t j = i + (iequalsAt(s, i, "xbl3.0 x=") ? 9 : 3);
             while (j < s.size() && (isTokenChar(s[j]) || s[j] == ';')) ++j;
             out += "<token>";
             i = j;
@@ -357,6 +369,40 @@ void saveReports(const json::Value::Array& pending) {
 
 }  // namespace
 
+SessionHeaderInfo parseSessionHeader(std::string_view logText) {
+    SessionHeaderInfo info;
+    size_t pos = 0;
+    size_t lines = 0;
+    const size_t limit = std::min<size_t>(logText.size(), 4096);
+    while (pos < limit && lines < 12) {
+        const size_t nl = logText.find('\n', pos);
+        const size_t end = (nl == std::string_view::npos || nl > limit) ? limit : nl;
+        const std::string_view line = logText.substr(pos, end - pos);
+        if (line.find(kSessionStart) != std::string_view::npos) {
+            info.hasOfficialBanner = true;
+        }
+        if (info.release.empty()) {
+            const size_t tag = line.find("PSBox ");
+            if (tag != std::string_view::npos) {
+                const size_t vStart = tag + 6;
+                const size_t bPos = line.find(" (build ", vStart);
+                if (bPos != std::string_view::npos && bPos > vStart &&
+                    std::isdigit(static_cast<unsigned char>(line[vStart]))) {
+                    const std::string_view ver = line.substr(vStart, bPos - vStart);
+                    const bool valid = std::all_of(ver.begin(), ver.end(), [](unsigned char c) {
+                        return std::isalnum(c) || c == '.' || c == '_' || c == '-';
+                    });
+                    if (valid) info.release.assign(ver);
+                }
+            }
+        }
+        if (nl == std::string_view::npos || nl >= limit) break;
+        pos = nl + 1;
+        ++lines;
+    }
+    return info;
+}
+
 void queueAutomatic(std::string_view kind, std::string_view stage, std::string_view context,
                     const std::string& logPath, const std::vector<std::string>& privateWords) {
     static const std::string_view knownStages[] = {
@@ -436,6 +482,19 @@ void queueAutomatic(std::string_view kind, std::string_view stage, std::string_v
             }
             lastUiErrorMs[std::string(safeStage)] = nowMs;
             ++sessionUiErrorCount;
+        }
+    }
+    std::string attachment = sessionAttachment(logPath, privateWords);
+    if (std::string_view(safeKind) != "ui-error" && !attachment.empty()) {
+        const SessionHeaderInfo hdr = parseSessionHeader(attachment);
+        if (!hdr.hasOfficialBanner) {
+            XC_LOGI("automatic report skipped: non-official session log");
+            return;
+        }
+        if (!hdr.release.empty() && hdr.release != XC_APP_VERSION) {
+            XC_LOGI("automatic report skipped: previous session was %s (current %s)",
+                    hdr.release.c_str(), XC_APP_VERSION);
+            return;
         }
     }
     uint8_t random[16];
@@ -545,7 +604,7 @@ void queueAutomatic(std::string_view kind, std::string_view stage, std::string_v
         excerpt += logLines[i];
     }
     if (!excerpt.empty()) report.set("log", excerpt);
-    if (auto attachment = sessionAttachment(logPath, privateWords); !attachment.empty())
+    if (!attachment.empty())
         report.set("session_log", std::move(attachment));
     if (report.dump().size() > 8 * 1024 * 1024) report.set("session_log", "");
     std::lock_guard<std::mutex> lock(automaticMutex);

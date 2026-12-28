@@ -794,4 +794,20 @@ constexpr Column kPortugueseBR = {
     "Entre no GeForce NOW primeiro para vincular lojas.", // GfnStoreSignInRequired
     "Cancelando...", // GfnStoreCancelling
     "Catálogo", // GfnStoreToggleCatalog
+    "Game Pass • Jogos Próprios • Remote Play", // OnboardingXboxSubtitle
+    "Jogos próprios da Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net e Gaijin", // OnboardingGfnSubtitle
+    "Falha na consulta DNS para os servidores da Microsoft. Verifique sua conexão com a internet e as configurações de DNS e tente novamente.", // DnsLookupFailedGeneric
+    "Renderizador de Vídeo", // SwitchRenderer
+    "Framebuffer + NEON (Emulador)", // SwitchRendererFramebuffer
+    "deko3d (Hardware)", // SwitchRendererDeko3d
+    "Escolhe o backend gráfico no Switch: Framebuffer + NEON (compatível com emuladores como o Eden) ou GPU deko3d (NVTEGRA zero-copy e nitidez no hardware do Switch). Requer reiniciar.", // SettingDescSwitchRenderer
+    "Mouse no controle", // MenuVirtualMouse
+    "Usa o controle como mouse em janelas de PC (Steam, Epic, etc.). Analógico: mover, A/RT: clique, B/LT: botão direito, X: Enter, Y: Esc.", // SettingDescVirtualMouse
+    "Mouse no controle ATIVO — Analógico: mover · A/RT: clicar · B/LT: dir. · X: Enter · Y: Esc", // VirtualMouseOnToast
+    "Mouse no controle DESATIVADO", // VirtualMouseOffToast
+    "Jogue minigames ou decore sua sala enquanto espera", // WaitInLoftSubtitle
+    "Nintendo Switch: mouse e teclado USB podem não funcionar corretamente. Use o Mouse no controle pelo menu in-game (+ e -).", // SwitchGfnKbmDisclaimer
+    "O GeForce NOW encerrou sua posição na fila (servidor sobrecarregado ou tempo esgotado). Tente entrar na fila novamente.", // GfnQueueAbandoned
+    "Somente login automático", // GfnStoreLinkOnly
+    "O GeForce NOW não sincroniza esta loja automaticamente. Marque seus jogos com '+ Meus jogos' na página do jogo.", // GfnStoreSyncUnsupported
 };

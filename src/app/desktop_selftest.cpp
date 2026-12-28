@@ -244,14 +244,14 @@ int desktopSelftest(const std::string& dir) {
                 status.gfnSyncedGamesTotal = 304;
                 status.gfnLinkedStores = {"steam", "epic", "ubisoft", "xbox", "gog"};
                 status.gfnLinkedStoreDetails = {
-                    {"steam", "STEAM", "Steam", true, true, "PlayerSteam", "7656119", "SYNC_SUCCESS", 210, "", 0},
-                    {"epic", "EPIC", "Epic Games", true, true, "PlayerEpic", "epic1", "SYNC_SUCCESS", 54, "", 0},
-                    {"ubisoft", "UPLAY", "Ubisoft", true, true, "PlayerUbi", "ubi1", "SYNC_SUCCESS", 22, "", 0},
-                    {"xbox", "XBOX", "Xbox", true, true, "PlayerXbox", "xuid1", "SYNC_SUCCESS", 18, "", 0},
-                    {"ea", "EA_APP", "EA", false, false, "", "", "", 0, "", 0},
-                    {"gog", "GOG", "GOG", true, true, "PlayerGOG", "gog1", "SYNC_SUCCESS", 0, "", 0},
-                    {"battlenet", "BATTLENET", "Battle.net", false, true, "", "", "", 0, "", 0},
-                    {"gaijin", "GAIJIN", "Gaijin", false, true, "", "", "", 0, "", 0},
+                    {"steam", "STEAM", "Steam", true, true, "PlayerSteam", "7656119", "SYNC_SUCCESS", 210, "", 0, true},
+                    {"epic", "EPIC", "Epic Games", true, true, "PlayerEpic", "epic1", "", 0, "", 0, false},
+                    {"ubisoft", "UPLAY", "Ubisoft", true, true, "PlayerUbi", "ubi1", "SYNC_SUCCESS", 22, "", 0, true},
+                    {"xbox", "XBOX", "Xbox", true, true, "PlayerXbox", "xuid1", "SYNC_SUCCESS", 18, "", 0, true},
+                    {"ea", "EA_APP", "EA", false, false, "", "", "", 0, "", 0, false},
+                    {"gog", "GOG", "GOG", true, true, "PlayerGOG", "gog1", "SYNC_SUCCESS", 0, "", 0, true},
+                    {"battlenet", "BATTLENET", "Battle.net", false, true, "", "", "", 0, "", 0, true},
+                    {"gaijin", "GAIJIN", "Gaijin", false, true, "", "", "", 0, "", 0, true},
                 };
             }
             ui.setAccountStatus(status);

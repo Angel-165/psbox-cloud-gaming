@@ -63,6 +63,44 @@ UiEvent AppUi::takeLoftSupportEvent(std::unique_lock<std::mutex>& lock) {
     return event;
 }
 
+void AppUi::moveHomeRowLocked(int nextRow) {
+    // Caller holds mutex_.
+    if (rows_.empty() || nextRow < 0 || nextRow >= static_cast<int>(rows_.size()) || nextRow == focusRow_) return;
+    constexpr int kGridW = kLibraryCols * kCardPitch - kCardGap;
+    constexpr int kGridLeft = (kW - kGridW) / 2;
+
+    const size_t srcIdx = static_cast<size_t>(focusRow_);
+    float srcX = 0.0f;
+    if (rows_[srcIdx].isGrid) {
+        srcX = static_cast<float>(kGridLeft + (focusCol_[srcIdx] % kLibraryCols) * kCardPitch);
+    } else {
+        const float srcScroll = (srcIdx < rowScroll_.size()) ? rowScroll_[srcIdx].target : 0.0f;
+        srcX = static_cast<float>(kMargin + focusCol_[srcIdx] * kCardPitch) - srcScroll;
+    }
+
+    const bool movingDown = nextRow > focusRow_;
+    focusRow_ = nextRow;
+    const size_t dstIdx = static_cast<size_t>(focusRow_);
+    const GameRow& dstRow = rows_[dstIdx];
+    if (dstRow.tiles.empty()) {
+        focusCol_[dstIdx] = 0;
+        return;
+    }
+    const int dstCount = static_cast<int>(dstRow.tiles.size());
+    if (dstRow.isGrid) {
+        int gridCol = static_cast<int>(std::lround((srcX - static_cast<float>(kGridLeft)) / static_cast<float>(kCardPitch)));
+        gridCol = std::clamp(gridCol, 0, kLibraryCols - 1);
+        const int target = movingDown
+            ? std::min(gridCol, dstCount - 1)
+            : std::min(((dstCount - 1) / kLibraryCols) * kLibraryCols + gridCol, dstCount - 1);
+        focusCol_[dstIdx] = std::max(0, target);
+    } else {
+        const float dstScroll = (dstIdx < rowScroll_.size()) ? rowScroll_[dstIdx].target : 0.0f;
+        const int dstCol = static_cast<int>(std::lround((srcX - static_cast<float>(kMargin) + dstScroll) / static_cast<float>(kCardPitch)));
+        focusCol_[dstIdx] = std::clamp(dstCol, 0, dstCount - 1);
+    }
+}
+
 void AppUi::handleHome(const NavInput& in, UiEvent& ev, std::function<void()>& outNudge) {
     // Caller holds mutex_.
     if ((in.scrollRows || in.scrollCards) && !(searching_ && searchOnKeys_)) {
@@ -243,32 +281,19 @@ void AppUi::handleHome(const NavInput& in, UiEvent& ev, std::function<void()>& o
 
             if (curRow.isGrid) {
                 if (in.up && col < kLibraryCols) {
-                    if (focusRow_ > 0) {
-                        --focusRow_;
-                        int upCols = static_cast<int>(rows_[static_cast<size_t>(focusRow_)].tiles.size());
-                        focusCol_[static_cast<size_t>(focusRow_)] = std::clamp(focusCol_[static_cast<size_t>(focusRow_)], 0, upCols - 1);
-                    }
+                    if (focusRow_ > 0) moveHomeRowLocked(focusRow_ - 1);
                 } else if (in.down && col + kLibraryCols >= count && col / kLibraryCols == (count - 1) / kLibraryCols) {
-                    if (focusRow_ + 1 < rows) {
-                        ++focusRow_;
-                        int downCols = static_cast<int>(rows_[static_cast<size_t>(focusRow_)].tiles.size());
-                        focusCol_[static_cast<size_t>(focusRow_)] = std::clamp(focusCol_[static_cast<size_t>(focusRow_)], 0, downCols - 1);
-                    }
+                    if (focusRow_ + 1 < rows) moveHomeRowLocked(focusRow_ + 1);
                 } else {
                     moveInGrid(col, count, kLibraryCols, in);
                 }
             } else {
-                if (in.down && focusRow_ + 1 < rows) {
-                    ++focusRow_;
-                    if (rows_[static_cast<size_t>(focusRow_)].isGrid) {
-                        int gCols = static_cast<int>(rows_[static_cast<size_t>(focusRow_)].tiles.size());
-                        int targetCol = std::min(col % kLibraryCols, gCols - 1);
-                        focusCol_[static_cast<size_t>(focusRow_)] = std::max(0, targetCol);
-                    }
-                }
-                if (in.up && focusRow_ > 0) --focusRow_;
-                if (in.right && col + 1 < count) ++col;
-                if (in.left && col > 0) --col;
+                if (in.down && focusRow_ + 1 < rows) moveHomeRowLocked(focusRow_ + 1);
+                else if (in.up && focusRow_ > 0) moveHomeRowLocked(focusRow_ - 1);
+                int& curCol = focusCol_[static_cast<size_t>(focusRow_)];
+                const int curCount = static_cast<int>(rows_[static_cast<size_t>(focusRow_)].tiles.size());
+                if (in.right && curCol + 1 < curCount) ++curCol;
+                if (in.left && curCol > 0) --curCol;
             }
             if (in.up || in.down || in.left || in.right) {
                 retarget();
@@ -604,12 +629,17 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
     if (screen_ == Screen::Streaming || screen_ == Screen::Splash) {
         return ev;
     }
-    if (button == 1 && canEnterQueueLoft() && x >= 740 && x < 1180 && y >= 700 && y < 760) {
-        std::function<void()> nudge;
-        enterQueueLoftLocked(nudge);
-        lock.unlock();
-        if (nudge) nudge();
-        return ev;
+    if (button == 1 && canEnterQueueLoft()) {
+        const Rect hit = (launchingLoftRect_.w > 0 && launchingLoftRect_.h > 0)
+            ? launchingLoftRect_
+            : Rect{740, 608, 440, 188};
+        if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) {
+            std::function<void()> nudge;
+            enterQueueLoftLocked(nudge);
+            lock.unlock();
+            if (nudge) nudge();
+            return ev;
+        }
     }
     if (queuedLoftFadeStart_ != 0) return ev;
     if (screen_ == Screen::Loft && !reportOpen_) {
@@ -872,9 +902,11 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
             }
             for (const auto& [idx, r] : gfnStoresUnlinkRects_) {
                 if (hit(r)) {
-                    gfnStoresModalFocus_ = idx;
-                    gfnStoresModalCol_ = 2;
                     const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[idx]);
+                    const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+                    const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
+                    gfnStoresModalFocus_ = idx;
+                    gfnStoresModalCol_ = syncable ? 2 : 1;
                     if (gfnStoresUnlinkConfirmStore_ == slug) {
                         gfnStoresUnlinkConfirmStore_.clear();
                         ev.action = Action::UnlinkGfnStore;
@@ -1180,10 +1212,6 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
         const auto hitR = [&](const Rect& r) {
             return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         };
-        if (isActiveMasterDisconnectedLocked() && hitR(masterConnectBtn_)) {
-            ev.action = (masterTab_ == MasterTab::GeForceNow) ? Action::SignInGfn : Action::SignInXbox;
-            return ev;
-        }
         const int masterCount = settings_.loftEnabled ? 3 : 2;
         for (int i = 0; i < masterCount; ++i) {
             if (hitR(masterTabRects_[i])) {
@@ -1223,6 +1251,17 @@ UiEvent AppUi::handlePointerDown(float x, float y, int button, bool showCursor) 
                 return ev;
             }
         }
+    }
+
+    if (screen_ == Screen::Home && !searching_ && !updatePrompt_ && !quitPrompt_ && !reportOpen_ &&
+        isActiveMasterDisconnectedLocked()) {
+        const Rect btn = (masterConnectBtn_.w > 0 && masterConnectBtn_.h > 0)
+            ? masterConnectBtn_
+            : Rect{(kW - 340) / 2, 574, 340, 62};
+        if (x >= btn.x && x < btn.x + btn.w && y >= btn.y && y < btn.y + btn.h) {
+            ev.action = (masterTab_ == MasterTab::GeForceNow) ? Action::SignInGfn : Action::SignInXbox;
+        }
+        return ev;
     }
 
     if (screen_ == Screen::Home && searching_) {
@@ -1790,7 +1829,7 @@ UiEvent AppUi::onMouseWheel(float dx, float dy) {
                     float maxScroll = std::max(0.0f, static_cast<float>(totalRows * kGridPitchY - (kH - kRowTop - 48)));
                     if (dy > 0 && rowScroll_[static_cast<size_t>(focusRow_)].target <= 0.0f) {
                         if (focusRow_ > 0) {
-                            --focusRow_;
+                            moveHomeRowLocked(focusRow_ - 1);
                             retarget();
                             animating_ = true;
                             dirty_ = true;
@@ -1805,7 +1844,7 @@ UiEvent AppUi::onMouseWheel(float dx, float dy) {
                     if (std::abs(dy) > std::abs(dx)) {
                         int nextRow = std::clamp(static_cast<int>(rowY_.target - dy), 0, static_cast<int>(rows_.size()) - 1);
                         if (nextRow != focusRow_) {
-                            focusRow_ = nextRow;
+                            moveHomeRowLocked(nextRow);
                             retarget();
                             animating_ = true;
                             dirty_ = true;
@@ -2103,6 +2142,14 @@ UiEvent AppUi::handle(const NavInput& in) {
 UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lock, std::function<void()>& outNudge) {
     UiEvent ev;
     if (screen_ == Screen::Splash) {
+        if (pendingSignInSplash_ && (in.back || in.esc)) {
+            ev.action = Action::CancelSignIn;
+            pendingSignInSplash_ = false;
+            screen_ = (accountStatus_.xboxConnected || accountStatus_.gfnConnected)
+                          ? Screen::AccountCenter
+                          : Screen::Onboarding;
+            dirty_ = true;
+        }
         return ev;
     }
     if (reportOpen_) {  // the report's QR code: Circle (or Cross) closes it
@@ -2247,8 +2294,9 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                         ev.url = codeUrl_;
                         dirty_ = true;
                     }
-                } else if (in.back) {
+                } else if (in.back || in.esc) {
                     ev.action = Action::CancelSignIn;
+                    pendingSignInSplash_ = false;
                     screen_ = (accountStatus_.xboxConnected || accountStatus_.gfnConnected)
                                   ? Screen::AccountCenter
                                   : Screen::Onboarding;
@@ -2267,8 +2315,9 @@ UiEvent AppUi::handleLocked(const NavInput& in, std::unique_lock<std::mutex>& lo
                     }
                     dirty_ = true;
                 }
-            } else if (in.back) {
+            } else if (in.back || in.esc) {
                 ev.action = Action::CancelSignIn;
+                pendingSignInSplash_ = false;
                 screen_ = (accountStatus_.xboxConnected || accountStatus_.gfnConnected)
                               ? Screen::AccountCenter
                               : Screen::Onboarding;
@@ -2878,7 +2927,9 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
             if (!linkable) return 0;
             const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
-            return linked ? 2 : 1;
+            if (!linked) return 1;
+            const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
+            return syncable ? 2 : 1;
         };
 
         gfnStoresModalFocus_ = std::clamp(gfnStoresModalFocus_, 0, kTotalRows - 1);
@@ -2902,7 +2953,11 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             const int maxCol = maxColForRow(gfnStoresModalFocus_);
             if (maxCol > 0) {
                 gfnStoresModalCol_ = (gfnStoresModalCol_ + (in.right ? 1 : maxCol)) % (maxCol + 1);
-                if (gfnStoresModalCol_ != 2) gfnStoresUnlinkConfirmStore_.clear();
+                const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[gfnStoresModalFocus_]);
+                const auto* detail = findGfnStoreDetail(accountStatus_, slug);
+                const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
+                const int unlinkCol = syncable ? 2 : 1;
+                if (gfnStoresModalCol_ != unlinkCol) gfnStoresUnlinkConfirmStore_.clear();
                 dirty_ = true;
             }
             return;
@@ -2918,7 +2973,9 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             const std::string slug = gfnStoreTokenLower(tok);
             const auto* detail = findGfnStoreDetail(accountStatus_, slug);
             const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
             const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
+            const int unlinkCol = syncable ? 2 : 1;
             if (gfnStoresModalCol_ == 0) {
                 gfnStoresUnlinkConfirmStore_.clear();
                 gfnPreferredStore_ = toggleGfnStoreInCsv(gfnPreferredStore_, tok);
@@ -2936,14 +2993,14 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
                 dirty_ = true;
                 return;
             }
-            if (linkable && linked && gfnStoresModalCol_ == 1) {
+            if (linkable && linked && syncable && gfnStoresModalCol_ == 1) {
                 gfnStoresUnlinkConfirmStore_.clear();
                 ev.action = Action::SyncGfnStore;
                 ev.gfnStoreTarget = slug;
                 dirty_ = true;
                 return;
             }
-            if (linkable && linked && gfnStoresModalCol_ == 2) {
+            if (linkable && linked && gfnStoresModalCol_ == unlinkCol) {
                 if (gfnStoresUnlinkConfirmStore_ == slug) {
                     gfnStoresUnlinkConfirmStore_.clear();
                     ev.action = Action::UnlinkGfnStore;
@@ -2966,12 +3023,15 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[gfnStoresModalFocus_]);
             const auto* detail = findGfnStoreDetail(accountStatus_, slug);
             const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
             const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
             if (!linkable) {
                 showToastLocked(tr(Str::GfnStoreCatalogOnly));
             } else if (!linked) {
                 ev.action = Action::LinkGfnStore;
                 ev.gfnStoreTarget = slug;
+            } else if (!syncable) {
+                showToastLocked(tr(Str::GfnStoreSyncUnsupported));
             } else {
                 ev.action = Action::SyncGfnStore;
                 ev.gfnStoreTarget = slug;
@@ -2983,14 +3043,16 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             const std::string slug = gfnStoreTokenLower(kGfnStoreChoices[gfnStoresModalFocus_]);
             const auto* detail = findGfnStoreDetail(accountStatus_, slug);
             const bool linkable = detail ? detail->linkingSupported : gfnStoreDefaultLinkable(slug);
+            const bool syncable = detail ? (detail->linkingSupported && detail->syncSupported) : gfnStoreDefaultSyncable(slug);
             const bool linked = detail ? detail->linked : isGfnStoreLinked(accountStatus_.gfnLinkedStores, slug);
             if (linkable && linked) {
+                const int unlinkCol = syncable ? 2 : 1;
                 if (gfnStoresUnlinkConfirmStore_ == slug) {
                     gfnStoresUnlinkConfirmStore_.clear();
                     ev.action = Action::UnlinkGfnStore;
                     ev.gfnStoreTarget = slug;
                 } else {
-                    gfnStoresModalCol_ = 2;
+                    gfnStoresModalCol_ = unlinkCol;
                     gfnStoresUnlinkConfirmStore_ = slug;
                 }
                 dirty_ = true;
@@ -3003,7 +3065,6 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     const auto leftRows = accountCenterLeftRowsLocked();
     const auto rightRows = accountCenterRightRowsLocked();
     const auto rows = visibleAccountCenterRowsLocked();
-    const bool hasBottom = gamertag_.empty();
     if (rows.empty()) {
         if (in.back) {
             accountCenterEditing_ = false;
@@ -3033,7 +3094,6 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
     const int rightIdx = indexIn(rightRows, rowId);
     const bool onLeft = leftIdx >= 0;
     const bool onRight = rightIdx >= 0;
-    const bool onBottom = (rowId == 7);
 
     if (in.options) {
         accountCenterEditing_ = false;
@@ -3057,14 +3117,10 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
         accountCenterEditing_ = false;
         if (onLeft) {
             if (leftIdx + 1 < static_cast<int>(leftRows.size())) setFocusRow(leftRows[static_cast<size_t>(leftIdx + 1)]);
-            else if (hasBottom) setFocusRow(7);
             else if (!leftRows.empty()) setFocusRow(leftRows.front());
         } else if (onRight) {
             if (rightIdx + 1 < static_cast<int>(rightRows.size())) setFocusRow(rightRows[static_cast<size_t>(rightIdx + 1)]);
-            else if (hasBottom) setFocusRow(7);
             else if (!rightRows.empty()) setFocusRow(rightRows.front());
-        } else if (onBottom && !leftRows.empty()) {
-            setFocusRow(leftRows.front());
         }
         return;
     }
@@ -3073,14 +3129,10 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
         accountCenterEditing_ = false;
         if (onLeft) {
             if (leftIdx > 0) setFocusRow(leftRows[static_cast<size_t>(leftIdx - 1)]);
-            else if (hasBottom) setFocusRow(7);
             else if (!leftRows.empty()) setFocusRow(leftRows.back());
         } else if (onRight) {
             if (rightIdx > 0) setFocusRow(rightRows[static_cast<size_t>(rightIdx - 1)]);
-            else if (hasBottom) setFocusRow(7);
             else if (!rightRows.empty()) setFocusRow(rightRows.back());
-        } else if (onBottom && !leftRows.empty()) {
-            setFocusRow(leftRows.back());
         }
         return;
     }
@@ -3203,15 +3255,6 @@ void AppUi::handleAccountCenter(const NavInput& in, UiEvent& ev) {
             break;
         case 6:
             ev.action = Action::SignOutGfn;
-            break;
-        case 7:
-            oskMode_ = OskMode::DisplayName;
-            oskBuffer_ = accountStatus_.psboxDisplayName;
-            if (oskBuffer_.empty()) oskBuffer_ = effectiveLoftDisplayNameLocked();
-            oskKeyRow_ = 1;
-            oskKeyCol_ = 0;
-            oskShift_ = false;
-            dirty_ = true;
             break;
         default:
             break;

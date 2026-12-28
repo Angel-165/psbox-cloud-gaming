@@ -22,6 +22,9 @@ SDL_Window* webosSdlWindow();
 namespace xc::input {
 void webosHandleControllerEvent(const SDL_Event& ev);
 void webosHandleRemoteKey(SDL_Keycode sym, SDL_Scancode scancode, bool down);
+void webosHandleKbmEvent(const SDL_Event& ev);
+bool webosKbmCaptured();
+void webosResetRemoteKeys();
 }
 
 namespace xc::media {
@@ -38,6 +41,40 @@ std::mutex g_textMutex;
 std::string g_typed;
 bool g_textInput = false;
 bool g_hasFocus = true;
+
+bool isDedicatedWebosRemoteKey(SDL_Keycode sym, SDL_Scancode scancode) {
+    switch (static_cast<int>(scancode)) {
+        case SDL_WEBOS_SCANCODE_BACK:
+        case SDL_WEBOS_SCANCODE_RED:
+        case SDL_WEBOS_SCANCODE_GREEN:
+        case SDL_WEBOS_SCANCODE_YELLOW:
+        case SDL_WEBOS_SCANCODE_BLUE:
+        case SDL_WEBOS_SCANCODE_CH_UP:
+        case SDL_WEBOS_SCANCODE_CH_DOWN:
+            return true;
+        default:
+            break;
+    }
+    switch (sym) {
+        case SDLK_AC_BACK:
+        case SDLK_SELECT:
+        case SDLK_MENU:
+        case SDLK_APPLICATION:
+        case 403:
+        case 404:
+        case 405:
+        case 406:
+        case 412:
+        case 417:
+        case 427:
+        case 428:
+        case 457:
+        case 461:
+            return true;
+        default:
+            return false;
+    }
+}
 
 void scaleToLogical(int rawX, int rawY, float& outX, float& outY) {
     int winW = 0, winH = 0;
@@ -79,13 +116,18 @@ bool pumpEvents() {
                 if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                     g_hasFocus = true;
                     media::webosNdlSetForeground(true);
+                    input::webosHandleKbmEvent(ev);
                 } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                     g_hasFocus = false;
                     media::webosNdlSetForeground(false);
+                    input::webosHandleKbmEvent(ev);
                 }
                 break;
+            case SDL_JOYDEVICEADDED:
+            case SDL_JOYDEVICEREMOVED:
             case SDL_CONTROLLERDEVICEADDED:
             case SDL_CONTROLLERDEVICEREMOVED:
+            case SDL_CONTROLLERDEVICEREMAPPED:
                 input::webosHandleControllerEvent(ev);
                 break;
             case SDL_KEYDOWN:
@@ -103,7 +145,11 @@ bool pumpEvents() {
                 if (g_textInput && isBack && down) {
                     setTextInput(false);
                 }
-                if (!g_textInput || isBack) {
+                if (!g_textInput) {
+                    input::webosHandleKbmEvent(ev);
+                }
+                if ((!g_textInput || isBack) &&
+                    (!input::webosKbmCaptured() || isDedicatedWebosRemoteKey(ev.key.keysym.sym, ev.key.keysym.scancode))) {
                     input::webosHandleRemoteKey(ev.key.keysym.sym, ev.key.keysym.scancode, down);
                 }
                 break;
@@ -115,7 +161,8 @@ bool pumpEvents() {
                 }
                 break;
             case SDL_MOUSEMOTION:
-                if (g_mouseHandler) {
+                input::webosHandleKbmEvent(ev);
+                if (g_mouseHandler && !input::webosKbmCaptured()) {
                     MouseEvent me{};
                     me.kind = MouseEvent::Kind::Move;
                     scaleToLogical(ev.motion.x, ev.motion.y, me.x, me.y);
@@ -124,7 +171,8 @@ bool pumpEvents() {
                 break;
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP:
-                if (g_mouseHandler) {
+                input::webosHandleKbmEvent(ev);
+                if (g_mouseHandler && !input::webosKbmCaptured()) {
                     MouseEvent me{};
                     me.kind = (ev.type == SDL_MOUSEBUTTONDOWN) ? MouseEvent::Kind::ButtonDown : MouseEvent::Kind::ButtonUp;
                     me.button = ev.button.button;
@@ -133,7 +181,8 @@ bool pumpEvents() {
                 }
                 break;
             case SDL_MOUSEWHEEL:
-                if (g_mouseHandler) {
+                input::webosHandleKbmEvent(ev);
+                if (g_mouseHandler && !input::webosKbmCaptured()) {
                     MouseEvent me{};
                     me.kind = MouseEvent::Kind::Wheel;
                     me.wheelX = static_cast<float>(ev.wheel.x);
@@ -154,7 +203,11 @@ bool isInstalledCopy(const std::string&) { return false; }
 [[noreturn]] void restartOrExit() { std::_Exit(0); }
 void beforeShutdown() {}
 
-Caps caps() { return Caps{}; }
+Caps caps() {
+    Caps c{};
+    c.systemPointer = true;
+    return c;
+}
 void setFullscreen(bool) {}
 bool fullscreenSwitched(bool&) { return false; }
 bool openUrl(const std::string&) { return false; }
@@ -179,6 +232,8 @@ void setMouseHandler(std::function<void(const MouseEvent&)> handler) { g_mouseHa
 void setTouchHandler(std::function<void(const TouchEvent&)> handler) { g_touchHandler = std::move(handler); }
 void setTextInputArea(int, int, int, int) {}
 
+bool cursorMetrics(float&, float&) { return false; }
+void setCursorImage(const uint32_t*, int, int, int, const uint32_t*, int, int) {}
 void setCursorVisible(bool visible) {
     SDL_ShowCursor(visible ? SDL_ENABLE : SDL_DISABLE);
     using Fn = void (*)(int);

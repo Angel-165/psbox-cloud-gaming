@@ -794,4 +794,20 @@ constexpr Column kItalian = {
     "Accedi prima a GeForce NOW per collegare gli store.", // GfnStoreSignInRequired
     "Annullamento...", // GfnStoreCancelling
     "Catalogo", // GfnStoreToggleCatalog
+    "Game Pass • Giochi propri • Remote Play", // OnboardingXboxSubtitle
+    "Giochi propri da Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net e Gaijin", // OnboardingGfnSubtitle
+    "Risoluzione DNS non riuscita per i server Microsoft. Controlla la connessione a Internet e le impostazioni DNS, poi riprova.", // DnsLookupFailedGeneric
+    "Renderer video", // SwitchRenderer
+    "Framebuffer + NEON (Emulatore)", // SwitchRendererFramebuffer
+    "deko3d (Hardware)", // SwitchRendererDeko3d
+    "Sceglie il backend grafico su Switch: Framebuffer + NEON (compatibile con emulatori come Eden) o GPU deko3d (NVTEGRA zero-copy e nitidezza su hardware Switch). Riavvio richiesto.", // SettingDescSwitchRenderer
+    "Mouse con controller", // MenuVirtualMouse
+    "Usa il controller come mouse per finestre PC (Steam, Epic, ecc.). Stick: muovi, A/RT: clic, B/LT: clic dx, X: Invio, Y: Esc.", // SettingDescVirtualMouse
+    "Mouse con controller ATTIVO — Stick: muovi · A/RT: clic · B/LT: clic dx · X: Invio · Y: Esc", // VirtualMouseOnToast
+    "Mouse con controller DISATTIVO", // VirtualMouseOffToast
+    "Gioca ai minigiochi o arreda la stanza mentre aspetti", // WaitInLoftSubtitle
+    "Nintendo Switch: mouse e tastiera USB potrebbero non funzionare bene. Usa Mouse con controller dal menu in gioco (+ e -).", // SwitchGfnKbmDisclaimer
+    "GeForce NOW ha annullato il tuo posto in coda (server occupato o timeout). Riprova a entrare in coda.", // GfnQueueAbandoned
+    "Solo accesso automatico", // GfnStoreLinkOnly
+    "GeForce NOW non sincronizza automaticamente questo negozio. Aggiungi i tuoi giochi con '+ I miei giochi' nella scheda del gioco.", // GfnStoreSyncUnsupported
 };

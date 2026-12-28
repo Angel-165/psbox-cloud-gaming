@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
+#include "app/crash_guard.h"
 #include "app/loft_rtc.h"
 #include <cstdint>
 #include "app/stream_player.h"
@@ -721,13 +722,19 @@ struct StreamPlayer::Impl {
                 o.beforeWrite = &display::waitVideoSlot;
             }
         }
-        auto decoder = std::make_unique<media::VideoDecoder>();
-        if (!decoder->init(decodeThreads, preferHwDecode, activeVideoCodec.load(std::memory_order_acquire))) {
-            end(std::string("could not start the ") +
-                media::videoCodecName(activeVideoCodec.load(std::memory_order_acquire)) + " decoder");
-            return;
+        const bool deferDecoderInit = signaling.transportConfig().remoteOffersFirst;
+        std::unique_ptr<media::VideoDecoder> decoder;
+        if (!deferDecoderInit) {
+            decoder = std::make_unique<media::VideoDecoder>();
+            if (!decoder->init(decodeThreads, preferHwDecode, activeVideoCodec.load(std::memory_order_acquire))) {
+                end(std::string("could not start the ") +
+                    media::videoCodecName(activeVideoCodec.load(std::memory_order_acquire)) + " decoder");
+                return;
+            }
+            isHwDecode = decoder->isHardware();
+        } else {
+            isHwDecode = false;
         }
-        isHwDecode = decoder->isHardware();
         const bool useAsyncPresent = display::caps().asyncPresent;
         platform::Thread presentThread;
         if (useAsyncPresent) {
@@ -763,8 +770,8 @@ struct StreamPlayer::Impl {
         // pictures can come out later than their input.
         std::deque<stream::FrameMetadata> inFlight;
         media::HwDecoder hw;
-        bool hwOk = hwProbe && !decoder->isHardware() && hw.init(1920, 1088);
-        if (hwProbe && !decoder->isHardware()) XC_LOGI("hwdec: probe %s", hwOk ? "running" : "failed to start");
+        bool hwOk = hwProbe && (!decoder || !decoder->isHardware()) && hw.init(1920, 1088);
+        if (hwProbe && (!decoder || !decoder->isHardware())) XC_LOGI("hwdec: probe %s", hwOk ? "running" : "failed to start");
         uint64_t hwUs = 0, hwMaxUs = 0, hwPictures = 0, hwCalls = 0, hwLogAt = platform::nowMs() + 1000;
         constexpr uint64_t kShownRing = 8;
         struct OnItsWay {
@@ -775,6 +782,7 @@ struct StreamPlayer::Impl {
         uint64_t lastFramePresentUs = 0;
         const uint64_t maxLagUs = uint64_t{display::caps().maxVideoLagMs} * 1000;
         bool lagAwaitingIdr = false;
+        uint64_t lastResumeCount = crash::resumeCount();
         // Display latency: from the frame's arrival (and from its first
         // packet) to the TV, once the GPU says it is on the screen.
         auto noteShown = [&] {
@@ -815,16 +823,37 @@ struct StreamPlayer::Impl {
                 }
                 cv.wait(lock, [&] { return !running || !frames.empty(); });
                 if (!running) break;
+                const uint64_t curResume = crash::resumeCount();
+                if (curResume != lastResumeCount) {
+                    lastResumeCount = curResume;
+                    frames.clear();
+                    queuedFrames.store(0, std::memory_order_relaxed);
+                    lagAwaitingIdr = true;
+                    keyframeWanted = true;
+                    lock.unlock();
+                    inFlight.clear();
+                    if (decoder && decoder->isHardware()) {
+                        hwRecreate.store(true, std::memory_order_release);
+                    }
+                    XC_LOGI("stream: resumed from suspend; draining queue and recreating hardware decoder");
+                    requestKeyframeIfWanted();
+                    continue;
+                }
                 frame = std::move(frames.front());
                 frames.pop_front();
+                bool lagReset = false;
                 if (maxLagUs && !lagAwaitingIdr && platform::nowUs() - frame.arrivalUs > maxLagUs) {
                     // Too far behind for this device: the backlog would only add delay.
                     ++queueResets;
                     frames.clear();
                     keyframeWanted = true;
                     lagAwaitingIdr = true;
+                    lagReset = true;
                 }
                 queuedFrames.store(frames.size(), std::memory_order_relaxed);
+                if (lagReset && decoder && decoder->isVulkanHw()) {
+                    hwRecreate.store(true, std::memory_order_release);
+                }
             }
             if (lagAwaitingIdr) {
                 // Frames before the next IDR reference pictures that were dropped.
@@ -876,7 +905,8 @@ struct StreamPlayer::Impl {
             // made again with HwDecoder::tuning(), the old one gone first so
             // the new one can take the same compute pipe.
             const media::VideoCodec wantCodec = activeVideoCodec.load(std::memory_order_acquire);
-            if (decoder->codec() != wantCodec) {
+            if (!decoder || decoder->codec() != wantCodec) {
+                const bool wasReinit = (decoder != nullptr);
                 decoder.reset();
                 auto next = std::make_unique<media::VideoDecoder>();
                 if (!next->init(decodeThreads, preferHwDecode, wantCodec)) {
@@ -885,19 +915,32 @@ struct StreamPlayer::Impl {
                 }
                 decoder = std::move(next);
                 isHwDecode = decoder->isHardware();
-                keyframeWanted = true;
-                requestKeyframeIfWanted();
-                XC_LOGI("stream: decoder reinitialized for %s (%s)", media::videoCodecName(wantCodec),
-                        decoder->isHardware() ? "hardware" : "software");
+                if (wasReinit) {
+                    keyframeWanted = true;
+                    requestKeyframeIfWanted();
+                }
+                XC_LOGI("stream: decoder %s for %s (%s)", wasReinit ? "reinitialized" : "initialized",
+                        media::videoCodecName(wantCodec), decoder->isHardware() ? "hardware" : "software");
             }
             if (hwRecreate.exchange(false)) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    frames.clear();
+                    queuedFrames.store(0, std::memory_order_relaxed);
+                }
+                inFlight.clear();
                 decoder.reset();
                 auto next = std::make_unique<media::VideoDecoder>();
-                next->init(decodeThreads, true, wantCodec);
+                next->init(decodeThreads, preferHwDecode, wantCodec);
                 decoder = std::move(next);
+                isHwDecode = decoder->isHardware();
                 keyframeWanted = true;
                 requestKeyframeIfWanted();
                 XC_LOGI("stream: decoder made again: %s", decoder->isHardware() ? "hardware" : "software (hardware failed)");
+                if (!hasIdrSlice(au)) {
+                    lagAwaitingIdr = true;
+                    continue;
+                }
             }
             if (int want = decoderSwitch.exchange(-1); want == 1 && decoder->isHardware()) {
                 // Already the hardware one: a second one made beside it would

@@ -36,6 +36,7 @@ SettingsChoice choiceFromSettings(const app::Settings& s) {
     c.deband = s.deband;
     c.upscaler = s.upscaler;
     c.videoDecoder = s.videoDecoder;
+    c.switchDeko3d = s.switchDeko3d;
     c.fpsLimit = s.fpsLimit;
     c.highRefresh = s.highRefresh;
     c.maxBitrateMbps = s.maxBitrateMbps;
@@ -91,6 +92,7 @@ void applyChoice(const SettingsChoice& c, app::Settings& s) {
     s.deband = c.deband;
     s.upscaler = c.upscaler;
     s.videoDecoder = c.videoDecoder;
+    s.switchDeko3d = c.switchDeko3d;
     s.fpsLimit = c.fpsLimit;
     s.highRefresh = c.highRefresh;
     s.maxBitrateMbps = c.maxBitrateMbps;

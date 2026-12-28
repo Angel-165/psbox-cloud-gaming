@@ -72,6 +72,7 @@ enum StatsIndicator : uint32_t {
 // Close: the menu went away (Circle, OPTIONS, or the Xbox button): a fresh key frame is asked for.
 enum class MenuAction {
     None, Close, Leave, Resolution, Stats, Sharpness, Deband, Upscaler, XboxButton,
+    VirtualMouseToggle,
     ProfileToggle, Triggers, Deadzone, ConfirmButton, MicToggle, Gyro, GyroCalibrate, PadSpeakerVolume,
     TouchpadShortcuts, Player, AudioHaptics, ReloadStream, GuitarStrum, GuitarTilt, GuitarBinding,
     VideoDecoder, FpsLimiter, BitrateLimiter, VrrToggle,
@@ -120,6 +121,9 @@ public:
     void setLoftGuest(bool guest) { loftGuest_ = guest; }
     void setGfnStream(bool gfn) { gfnStream_ = gfn; }
     bool isGfnStream() const { return gfnStream_; }
+    void setMouseKeyboard(bool mk) { mouseKeyboard_ = mk; }
+    bool virtualMouse() const { return virtualMouse_; }
+    void setVirtualMouse(bool on) { virtualMouse_ = on; }
     void close() { open_ = false; statsCustomizing_ = false; touchpadCustomizing_ = false; gyroDialog_.close(); stickDialog_.close(); triggerDialog_.close(); touchActive_ = false; touchDragging_ = false; }
     bool isOpen() const { return open_; }
     MenuAction handle(const NavInput& in);
@@ -305,6 +309,7 @@ public:
     enum Item {
         // Tab General
         XboxButton = 0,
+        VirtualMouseItem,
         TouchOverlayItem,
         TouchOpacityItem,
         TouchInvertSticksItem,
@@ -405,6 +410,8 @@ private:
     bool circleConfirms_ = false;
     bool homeConsole_ = false, allow1440_ = true;
     bool gfnStream_ = false;
+    bool mouseKeyboard_ = false;
+    bool virtualMouse_ = false;
     bool hasCustomProfile_ = false;
     int triggerStrength_ = 2;
     int triggerHz_ = 1;
@@ -452,6 +459,7 @@ private:
     // The Android unified menu: its rows in the exact user-requested order.
     static constexpr int kAndroidOrder[] = {
         XboxButton,
+        VirtualMouseItem,
         Stats,
         SessionItem,
         TouchOverlayItem,

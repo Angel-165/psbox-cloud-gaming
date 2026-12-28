@@ -365,6 +365,14 @@ bool SettingsManager::updateFromJson(const json::Value& root, bool fromWebUi) {
                 ev.affectsDisplay = true;
             }
         }
+        if (root.has("switchDeko3d")) {
+            bool v = root["switchDeko3d"].asBool(settings_.switchDeko3d);
+            if (v != settings_.switchDeko3d) {
+                settings_.switchDeko3d = v;
+                changed = true;
+                ev.affectsDisplay = true;
+            }
+        }
         if (root.has("padSpeakerVolume")) {
             int v = static_cast<int>(std::clamp<int64_t>(root["padSpeakerVolume"].asInt(settings_.padSpeakerVolume), 0, 100));
             if (v != settings_.padSpeakerVolume) {

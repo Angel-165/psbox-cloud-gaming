@@ -41,6 +41,13 @@ std::string sanitize(const std::string& text, const std::vector<std::string>& pr
 // `text` cut to `maxBytes` at most, not inside a UTF-8 character.
 std::string shorten(const std::string& text, size_t maxBytes);
 
+struct SessionHeaderInfo {
+    bool hasOfficialBanner = false;
+    std::string release;  // e.g. "1.9.9", "2.0.0"; empty if not found
+};
+// Parses the startup banner and "PSBox <version> (build ...)" header from a session log.
+SessionHeaderInfo parseSessionHeader(std::string_view logText);
+
 // Automatic reports use only allowlisted technical fields and a durable local queue.
 void queueAutomatic(std::string_view kind, std::string_view stage, std::string_view context = {},
                     const std::string& logPath = {}, const std::vector<std::string>& privateWords = {});

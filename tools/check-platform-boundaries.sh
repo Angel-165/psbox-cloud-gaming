@@ -96,6 +96,7 @@ allowed_net_fs=(
     'src/*_ps5.cpp'               # PS5 backends
     'ps5/*'                       # PS5 SDK stubs and headers
     'src/*_ps4.cpp'               # PS4 backends
+    'src/*_webos.cpp'             # LG webOS backends
     'src/app/ps4_main.cpp'        # PS4 entrypoint
     'ps4/*'                       # PS4 SDK stubs and headers
     'src/trophy/*'                # console-only trophy subsystems (PS5/PS4)

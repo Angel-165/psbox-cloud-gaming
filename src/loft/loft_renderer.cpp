@@ -1252,7 +1252,7 @@ void applyDynamicLighting(ui::Canvas& canvas,
     const int rh = ry1 - ry0;
     if (rw <= 0 || rh <= 0) return;
 
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
     constexpr int kStep = 16;
     constexpr int kStepShift = 4;
     constexpr int kStepMask = 15;
@@ -4288,7 +4288,7 @@ void LoftRenderer::renderRoom(ui::Canvas& canvas,
 
     // Cached static room shell (baked once per zoom/style; avoids redrawing walls & wood planks every frame!)
     const int effZoomQ = static_cast<int>(std::lround(effZoom * 256.0f));
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
     const int wantShellDiv = (canvas.scaleDiv() == 1) ? 2 : canvas.scaleDiv();
 #else
     const int wantShellDiv = canvas.scaleDiv();

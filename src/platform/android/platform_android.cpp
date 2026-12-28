@@ -584,6 +584,13 @@ void extractSignalContext(void* uctxPtr, void* infoPtr, uintptr_t& pc, uintptr_t
 #endif
 }
 
+std::string deviceHardwareId() {
+    return "android:" + std::to_string(static_cast<unsigned long>(::getuid()));
+}
+
+bool protectSecret(const std::string&, std::string&) { return false; }
+bool unprotectSecret(const std::string&, std::string&) { return false; }
+
 }  // namespace xc::platform
 
 #if defined(__ANDROID__)

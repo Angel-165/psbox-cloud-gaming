@@ -143,6 +143,7 @@ struct SettingsChoice {
     int deband = 3;
     int upscaler = 2;
     int videoDecoder = 0;      // 0 Hardware, 1 Software
+    bool switchDeko3d = false; // Switch: false = Framebuffer + NEON, true = deko3d GPU
     int fpsLimit = 0;          // 0 Unlimited, 30, 60, 120
     bool highRefresh = false;  // 120 Hz output while a game streams
     int maxBitrateMbps = 0;    // 0 automatic, else 5 / 10 / 15 / 20 / 25 / 30 / 35 / 40 / 45 / 50
@@ -230,6 +231,7 @@ constexpr int kSettingRows = 31;  // language, resolution, region, dead zone, tr
 
 constexpr int kAutoReconnectSetting = kSettingRows;
 constexpr int kAccountCenterSetting = kAutoReconnectSetting + 1;
+constexpr int kSwitchRendererSetting = kAccountCenterSetting + 1;
 struct SignInStage {
     std::string name;
     bool ok = false;
@@ -365,6 +367,12 @@ std::string formatPlaytime(uint64_t seconds);
 
 class GyroWheelDialog;
 
+// The mouse cursor as straight-alpha RGBA, for a system cursor; the tip is at (hot, hot).
+struct CursorImage {
+    int w = 0, h = 0, hot = 0;
+    std::vector<uint32_t> px;
+};
+
 class AppUi {
 public:
     AppUi(const Fonts& fonts, ImageCache& images);
@@ -385,6 +393,7 @@ public:
     void setGfnRegions(const std::vector<std::string>& regions);
     void setPendingAuthProvider(provider::ProviderKind provider);
     provider::ProviderKind pendingAuthProvider() const;
+    bool canCancelSignInSplash() const;
     void setOnlineLoftEnabled(bool enabled);
     std::string effectiveLoftDisplayName() const;
     void setPsboxDisplayName(const std::string& name);
@@ -674,6 +683,9 @@ public:
     float mouseCursorY() const { return mouseCursorY_; }
     bool mouseCursorVisible() const { return mouseCursorVisible_; }
     void setMouseCursor(float x, float y, bool visible = true);
+    // pixelsPerUnit: image pixels for one unit of the 1920x1080 picture.
+    CursorImage cursorImage(float pixelsPerUnit);
+    int textSizeChoice() { std::lock_guard<std::mutex> lock(mutex_); return settings_.uiScale; }
     void setHardwareCursor(bool on) { std::lock_guard<std::mutex> lock(mutex_); hardwareCursor_ = on; }
     // The keyboard keys' screen waits for a key: the main loop gives it the
     // next key or mouse button pressed (input::kMouseLeft..) instead of
@@ -699,6 +711,7 @@ private:
 
     const GameTile* focusedTile() const;
     void retarget();
+    void moveHomeRowLocked(int nextRow);
     void drawBackground(Canvas& c);
     // The game's backdrop; false (and nothing drawn) until its image is
     // there: never another game's art in the meantime.
@@ -884,6 +897,7 @@ private:
     std::string status_;
     std::string code_, codeUrl_;
     provider::ProviderKind signInProvider_ = provider::ProviderKind::XboxCloud;
+    bool pendingSignInSplash_ = false;
     AccountUiStatus accountStatus_;
     bool accountStatusInitialized_ = false;
     std::string gfnRegion_, gfnPreferredStore_, gfnProvider_;

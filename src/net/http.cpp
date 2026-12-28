@@ -684,6 +684,9 @@ Response exchange(const Request& req, const Url& url, bool reuse, bool& stale) {
         int rc = mbedtls_ssl_config_defaults(&conn->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                              MBEDTLS_SSL_PRESET_DEFAULT);
         if (rc) return finish("ssl_config_defaults: " + tlsError(rc));
+#if defined(__SWITCH__)
+        mbedtls_ssl_conf_max_tls_version(&conn->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+#endif
         mbedtls_ssl_conf_authmode(&conn->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         auto* ca = &g.ca;
         if (!req.privateCaPath.empty()) {

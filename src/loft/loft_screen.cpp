@@ -338,16 +338,16 @@ void drawHudHintsRight(ui::Canvas& c, const ui::Fonts& fonts, int rightX, int cy
 
     auto resolvePill = [&](std::string_view raw) -> std::string {
         if (raw == "L1/R1" || raw == "L1 / R1") {
-            return kb ? "Q / E" : (style == ui::GlyphStyle::Xbox ? "LB / RB" : "L1 / R1");
+            return kb ? "Q / E" : (style == ui::GlyphStyle::Switch ? "L / R" : style == ui::GlyphStyle::Xbox ? "LB / RB" : "L1 / R1");
         }
         if (raw == "R1") {
-            return kb ? "E" : (style == ui::GlyphStyle::Xbox ? "RB" : "R1");
+            return kb ? "E" : (style == ui::GlyphStyle::Switch ? "R" : style == ui::GlyphStyle::Xbox ? "RB" : "R1");
         }
         if (raw == "L1") {
-            return kb ? "Q" : (style == ui::GlyphStyle::Xbox ? "LB" : "L1");
+            return kb ? "Q" : (style == ui::GlyphStyle::Switch ? "L" : style == ui::GlyphStyle::Xbox ? "LB" : "L1");
         }
         if (raw == "OPTIONS" || raw == "Options" || raw == "ESC / TAB") {
-            return kb ? "Tab / Esc" : (style == ui::GlyphStyle::Xbox ? "Menu" : "OPTIONS");
+            return kb ? "Tab / Esc" : (style == ui::GlyphStyle::Switch ? "+" : style == ui::GlyphStyle::Xbox ? "Menu" : "OPTIONS");
         }
         if (raw == "</>") {
             return kb ? "← / →" : "</>";
@@ -356,7 +356,7 @@ void drawHudHintsRight(ui::Canvas& c, const ui::Fonts& fonts, int rightX, int cy
             return kb ? "↑↓←→" : "D-Pad";
         }
         if (raw == "Stick") {
-            return kb ? "WASD" : (style == ui::GlyphStyle::Xbox ? "L-Stick" : loftText("Analógico"));
+            return kb ? "WASD" : ((style == ui::GlyphStyle::Xbox || style == ui::GlyphStyle::Switch) ? "L-Stick" : loftText("Analógico"));
         }
         return std::string(raw);
     };
@@ -370,7 +370,9 @@ void drawHudHintsRight(ui::Canvas& c, const ui::Fonts& fonts, int rightX, int cy
         if (!kb && it->face == ui::PadButton::Options) {
             const float halfWidth = r + 4.0f;
             const float btnCx = static_cast<float>(x) - halfWidth;
-            if (style == ui::GlyphStyle::Xbox)
+            if (style == ui::GlyphStyle::Switch)
+                ui::drawSwitchPlusButton(c, btnCx, static_cast<float>(cy), r, kTextSecondary);
+            else if (style == ui::GlyphStyle::Xbox)
                 ui::drawXboxMenuButton(c, btnCx, static_cast<float>(cy), r, kTextSecondary);
             else
                 ui::drawPlayStationOptionsButton(c, btnCx, static_cast<float>(cy), r, kTextSecondary);
@@ -13799,52 +13801,59 @@ const char* LoftScreen::debugModeName() const {
 }
 
 uint32_t LoftScreen::recommendedFrameIntervalMs() const {
-    if (guestEntryFadeAt_ || guestExitFadeAt_ ||
-        (roomTvFocused_ ? roomTvZoomProgress_ < 1.0f : roomTvZoomProgress_ > 0.0f)) {
-        return 16;
-    }
-    if (mode_ == Mode::KartGame) {
-        const auto ks = kartUi_.screen();
-        return ((ks == kart::KartScreen::MainMenu || ks == kart::KartScreen::RoomLobby ||
-                 ks == kart::KartScreen::OnlineLobby) && !kartUi_.isGarageOpen()) ? 33 : 16;
-    }
-    if (mode_ == Mode::ArcadeGame || gifts_.isAnimating()) return 16; // 60 FPS for arcade & gift unboxing
-    if (mode_ == Mode::DailyWheel &&
-        (dailySpinPhase_ == DailySpinPhase::Requesting || dailySpinPhase_ == DailySpinPhase::Spinning)) {
-        return 16; // Smooth 60 FPS wheel spin
-    }
-    if (mode_ == Mode::TcgGame && tcgUi_.isBoosterEffectActive()) {
-        return 16; // Smooth 60 FPS booster flip, drag, fling & rarity particles
-    }
-    if (mode_ == Mode::TcgGame && tcgUi_.supportQrOpen()) {
-        return 100; // Smooth pulsing status badge & timely 4s payment confirmation poll
-    }
-    if (mode_ == Mode::UnoGame || mode_ == Mode::PokerGame ||
-        (mode_ == Mode::TcgGame && !tcgUi_.isSupportOnly())) {
-        return 33; // 30 FPS smooth card animations
-    }
-    if (loftGuestMap_ && mode_ == Mode::Explore) {
-        return (loftGuestAvatar_.isMoving() || loftGuestAvatar_.heldConsumable().active() ||
-                !loftGuestTvFrame_.px.empty() || !visiblePeers().empty()) ? 33 : 66;
-    }
-    // Static modal menus (StartMenu, Shop, Settings, AvatarEditor, Cart, Multiplayer, Feedback, etc.)
-    // redraw immediately on any input via AppUi::dirty_, so a 4 FPS ambient tick saves massive CPU/battery
-    // on both single-screen and dual-screen devices.
-    if (mode_ != Mode::Explore && mode_ != Mode::Inventory) {
-        return 250;
-    }
-    if (avatar_.isMoving() || carryingActive_ || !toastText_.empty() ||
-        avatar_.heldConsumable().active() ||
-        !pendingGoldCredits_.empty() || !visiblePeers().empty()) {
-        return 33; // 30 FPS smooth walking, placement & live peers
-    }
-    if (gifts_.pendingCount() > 0) {
-        return compact43_ ? 200 : 166; // Smooth doorstep gift bob (~5-6 FPS)
-    }
-    if (showsHomeOnTv()) {
-        return compact43_ ? 125 : 100; // 8-10 FPS ambient TV glow
-    }
-    return 333; // 3 FPS when completely static idle -> minimal CPU/GPU usage
+    auto compute = [&]() -> uint32_t {
+        if (guestEntryFadeAt_ || guestExitFadeAt_ ||
+            (roomTvFocused_ ? roomTvZoomProgress_ < 1.0f : roomTvZoomProgress_ > 0.0f)) {
+            return 16;
+        }
+        if (mode_ == Mode::KartGame) {
+            const auto ks = kartUi_.screen();
+            return ((ks == kart::KartScreen::MainMenu || ks == kart::KartScreen::RoomLobby ||
+                     ks == kart::KartScreen::OnlineLobby) && !kartUi_.isGarageOpen()) ? 33 : 16;
+        }
+        if (mode_ == Mode::ArcadeGame || gifts_.isAnimating()) return 16; // 60 FPS for arcade & gift unboxing
+        if (mode_ == Mode::DailyWheel &&
+            (dailySpinPhase_ == DailySpinPhase::Requesting || dailySpinPhase_ == DailySpinPhase::Spinning)) {
+            return 16; // Smooth 60 FPS wheel spin
+        }
+        if (mode_ == Mode::TcgGame && tcgUi_.isBoosterEffectActive()) {
+            return 16; // Smooth 60 FPS booster flip, drag, fling & rarity particles
+        }
+        if (mode_ == Mode::TcgGame && tcgUi_.supportQrOpen()) {
+            return 100; // Smooth pulsing status badge & timely 4s payment confirmation poll
+        }
+        if (mode_ == Mode::UnoGame || mode_ == Mode::PokerGame ||
+            (mode_ == Mode::TcgGame && !tcgUi_.isSupportOnly())) {
+            return 33; // 30 FPS smooth card animations
+        }
+        if (loftGuestMap_ && mode_ == Mode::Explore) {
+            return (loftGuestAvatar_.isMoving() || loftGuestAvatar_.heldConsumable().active() ||
+                    !loftGuestTvFrame_.px.empty() || !visiblePeers().empty()) ? 33 : 66;
+        }
+        // Static modal menus (StartMenu, Shop, Settings, AvatarEditor, Cart, Multiplayer, Feedback, etc.)
+        // redraw immediately on any input via AppUi::dirty_, so a 4 FPS ambient tick saves massive CPU/battery
+        // on both single-screen and dual-screen devices.
+        if (mode_ != Mode::Explore && mode_ != Mode::Inventory) {
+            return 250;
+        }
+        if (avatar_.isMoving() || carryingActive_ || !toastText_.empty() ||
+            avatar_.heldConsumable().active() ||
+            !pendingGoldCredits_.empty() || !visiblePeers().empty()) {
+            return 33; // 30 FPS smooth walking, placement & live peers
+        }
+        if (gifts_.pendingCount() > 0) {
+            return compact43_ ? 200 : 166; // Smooth doorstep gift bob (~5-6 FPS)
+        }
+        if (showsHomeOnTv()) {
+            return compact43_ ? 125 : 100; // 8-10 FPS ambient TV glow
+        }
+        return 333; // 3 FPS when completely static idle -> minimal CPU/GPU usage
+    };
+    const uint32_t interval = compute();
+#if defined(__SWITCH__)
+    if (platform::isHandheld() && interval < 33u) return 33u;
+#endif
+    return interval;
 }
 
 bool LoftScreen::needsSecondaryRedraw(uint64_t nowMs) const {

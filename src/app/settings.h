@@ -138,6 +138,7 @@ struct Settings {
     int upscaler = 2;
 #endif
     int videoDecoder = 0;  // 0 Hardware, 1 Software
+    bool switchDeko3d = false;  // Switch: use deko3d GPU renderer (real Switch / Ryujinx); false = Framebuffer + NEON (Eden-safe)
     // Controller: stick dead zone (percent), vibration in the triggers,
     // Circle as the confirm button (Xbox A).
     int deadzoneLeft = 15, deadzoneRight = 15;  // percent, each stick's own

@@ -457,7 +457,7 @@ int pollSockets(Socket* readSocks, size_t numRead, Socket* writeSocks, size_t nu
 ssize_t sendNoSignal(Socket s, const void* buf, size_t len) {
     if (!s.valid()) return -1;
     int flags = 0;
-#if defined(MSG_NOSIGNAL) && (MSG_NOSIGNAL != 0)
+#if defined(MSG_NOSIGNAL) && (MSG_NOSIGNAL != 0) && !defined(__SWITCH__)
     flags = MSG_NOSIGNAL;
 #endif
     return ::send(static_cast<int>(s.fd), buf, len, flags);

@@ -22,6 +22,7 @@
 #include "display/gpu.h"
 #include "input/controller.h"
 #include "input/gyro.h"
+#include "input/hid_mouse.h"
 #include "input/kbm.h"
 #include "input/keyboard_nav.h"
 #include "input/pad_map.h"
@@ -691,6 +692,136 @@ static void testTouchpadAsMouse() {
     io = {};
     CHECK(!touchpadAsMouse(pad, 740, tm, io));
     CHECK(io.buttons == 0 && !io.moved);
+}
+
+static void testControllerAsMouse() {
+    using namespace xc::input;
+    ControllerMouse cm;
+    ControllerState pad;
+    KbmInput io;
+
+    // 1. Stick within deadzone produces no movement.
+    pad.leftStickX = 0.15f;
+    pad.leftStickY = -0.10f;
+    controllerAsMouse(pad, 1000, cm, io);
+    CHECK(io.dx == 0 && io.dy == 0 && !io.moved && io.keys.empty());
+
+    // 2. Deflected left stick moves cursor right.
+    pad = {};
+    io = {};
+    pad.leftStickX = 1.0f;
+    controllerAsMouse(pad, 1016, cm, io);
+    CHECK(io.dx > 0 && io.dy == 0 && io.moved);
+
+    // 3. Right stick overrides when larger magnitude than left stick.
+    pad = {};
+    io = {};
+    pad.leftStickX = 0.25f;
+    pad.rightStickY = 1.0f;
+    controllerAsMouse(pad, 1032, cm, io);
+    CHECK(io.dy > 0 && io.dx == 0 && io.moved);
+
+    // 4. Mouse button mappings: A/RT/R1 left, B/LT/L1 right, R3 middle.
+    pad = {}; io = {}; pad.btnA = true;
+    controllerAsMouse(pad, 1048, cm, io);
+    CHECK((io.buttons & 1) != 0 && io.moved);
+    pad = {}; io = {}; pad.triggerR2 = 0.5f;
+    controllerAsMouse(pad, 1064, cm, io);
+    CHECK((io.buttons & 1) != 0);
+    pad = {}; io = {}; pad.btnR1 = true;
+    controllerAsMouse(pad, 1080, cm, io);
+    CHECK((io.buttons & 1) != 0);
+    pad = {}; io = {}; pad.btnB = true;
+    controllerAsMouse(pad, 1096, cm, io);
+    CHECK((io.buttons & 2) != 0);
+    pad = {}; io = {}; pad.triggerL2 = 0.5f;
+    controllerAsMouse(pad, 1112, cm, io);
+    CHECK((io.buttons & 2) != 0);
+    pad = {}; io = {}; pad.btnL1 = true;
+    controllerAsMouse(pad, 1128, cm, io);
+    CHECK((io.buttons & 2) != 0);
+    pad = {}; io = {}; pad.btnR3 = true;
+    controllerAsMouse(pad, 1144, cm, io);
+    CHECK((io.buttons & 4) != 0);
+
+    // 5. D-pad Up/Down wheel scroll with 110 ms throttle.
+    pad = {}; io = {}; pad.dpadUp = true;
+    controllerAsMouse(pad, 1200, cm, io);
+    CHECK(io.wheel == 1 && io.moved);
+    io = {};
+    controllerAsMouse(pad, 1250, cm, io);
+    CHECK(io.wheel == 0);
+    io = {};
+    controllerAsMouse(pad, 1320, cm, io);
+    CHECK(io.wheel == 1 && io.moved);
+    pad = {}; io = {};
+    controllerAsMouse(pad, 1330, cm, io);
+    pad.dpadDown = true; io = {};
+    controllerAsMouse(pad, 1340, cm, io);
+    CHECK(io.wheel == -1 && io.moved);
+
+    // 6. X = Enter (0x0D), Y = Esc (0x1B) press & release.
+    pad = {}; io = {}; pad.btnX = true;
+    controllerAsMouse(pad, 1360, cm, io);
+    CHECK(io.keys.size() == 1 && io.keys[0].vk == 0x0D && io.keys[0].pressed);
+    pad = {}; io = {}; pad.btnY = true;
+    controllerAsMouse(pad, 1376, cm, io);
+    CHECK(io.keys.size() == 2);
+    CHECK(io.keys[0].vk == 0x0D && !io.keys[0].pressed);
+    CHECK(io.keys[1].vk == 0x1B && io.keys[1].pressed);
+    pad = {}; io = {};
+    controllerAsMouse(pad, 1392, cm, io);
+    CHECK(io.keys.size() == 1 && io.keys[0].vk == 0x1B && !io.keys[0].pressed);
+
+    // 7. releaseControllerMouse() releases held button + key and resets state.
+    pad = {}; io = {}; pad.btnA = true; pad.btnX = true;
+    controllerAsMouse(pad, 1408, cm, io);
+    CHECK((io.buttons & 1) != 0 && cm.prevEnter);
+    io = {};
+    releaseControllerMouse(cm, io);
+    CHECK(io.moved && io.buttons == 0);
+    CHECK(io.keys.size() == 1 && io.keys[0].vk == 0x0D && !io.keys[0].pressed);
+    CHECK(cm.prevButtons == 0 && !cm.prevEnter && !cm.prevEsc && cm.lastMs == 0);
+}
+
+static void testSwitchSixAxisConversion() {
+    using namespace xc::input;
+    constexpr float kPi = 3.14159265358979323846f;
+    auto near = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+
+    float g[3]{}, a[3]{};
+
+    // 1. Flat face-up on table (accel = {0, 0, -1}) -> up vector {0, +1, 0}.
+    const float w0[3] = {0.0f, 0.0f, 0.0f};
+    const float aFlat[3] = {0.0f, 0.0f, -1.0f};
+    switchSixAxisToRawPad(w0, aFlat, g, a);
+    CHECK(near(g[0], 0.0f) && near(g[1], 0.0f) && near(g[2], 0.0f));
+    CHECK(near(a[0], 0.0f) && near(a[1], 1.0f) && near(a[2], 0.0f));
+
+    // 2. Upright facing player (accel = {0, -1, 0}) -> {0, 0, -1}.
+    const float aUp[3] = {0.0f, -1.0f, 0.0f};
+    switchSixAxisToRawPad(w0, aUp, g, a);
+    CHECK(near(a[0], 0.0f) && near(a[1], 0.0f) && near(a[2], -1.0f));
+
+    // 3. Left tilt (accel = {-1, 0, 0}) -> {+1, 0, 0}.
+    const float aLeft[3] = {-1.0f, 0.0f, 0.0f};
+    switchSixAxisToRawPad(w0, aLeft, g, a);
+    CHECK(near(a[0], 1.0f) && near(a[1], 0.0f) && near(a[2], 0.0f));
+
+    // 4. Pure pitch up 1.0 turn/s -> outGyro[0] = +2pi.
+    const float wPitch[3] = {1.0f, 0.0f, 0.0f};
+    switchSixAxisToRawPad(wPitch, aFlat, g, a);
+    CHECK(near(g[0], 2.0f * kPi) && near(g[1], 0.0f) && near(g[2], 0.0f));
+
+    // 5. Pure yaw left 0.5 turn/s -> outGyro[1] = +pi.
+    const float wYaw[3] = {0.0f, 0.0f, 0.5f};
+    switchSixAxisToRawPad(wYaw, aFlat, g, a);
+    CHECK(near(g[0], 0.0f) && near(g[1], kPi) && near(g[2], 0.0f));
+
+    // 6. Pure roll CCW 0.25 turn/s (Switch y = -0.25) -> outGyro[2] = +pi/2.
+    const float wRoll[3] = {0.0f, -0.25f, 0.0f};
+    switchSixAxisToRawPad(wRoll, aFlat, g, a);
+    CHECK(near(g[0], 0.0f) && near(g[1], 0.0f) && near(g[2], 0.5f * kPi));
 }
 
 // Keys chosen in Settings: one key moves off the input it was on.
@@ -2857,6 +2988,69 @@ static void testMilestone6UsbKeyboardMouseIsolation() {
         CHECK(!usbXrayWorthCapturing(hidPadConfig, sizeof hidPadConfig, nullptr, 0));  // not read: maybe a keyboard
         CHECK(!usbXrayWorthCapturing(bootKbdConfig, sizeof bootKbdConfig, gamepadReportDesc, sizeof gamepadReportDesc));
         CHECK(usbXrayWorthCapturing(vendorConfig, sizeof vendorConfig, nullptr, 0));
+
+        // Composite non-boot HID device (e.g. NKRO gaming keyboard + macro gamepad interface):
+        // must set hasKbm=true and clear captured gamepad report regardless of interface order.
+        const uint8_t compositeNonBootCfg[] = {
+            0x09, 0x02, 0x42, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32,
+            0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x80, 0x00,
+            0x07, 0x05, 0x81, 0x03, 0x40, 0x00, 0x0a,
+            0x09, 0x04, 0x01, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+            0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x89, 0x00,
+            0x07, 0x05, 0x82, 0x03, 0x40, 0x00, 0x0a,
+        };
+        auto copyDesc = [](const uint8_t* src, size_t srcLen, uint8_t* dst, uint16_t want) -> int {
+            const size_t n = std::min<size_t>(srcLen, want);
+            std::memcpy(dst, src, n);
+            return static_cast<int>(n);
+        };
+        // Order 1: interface 0 = non-boot keyboard, interface 1 = gamepad
+        {
+            std::vector<uint8_t> captured;
+            bool hasKbm = false;
+            usbPadXrayReadHidReports(
+                "test-kbm-first", compositeNonBootCfg, sizeof compositeNonBootCfg,
+                [&](uint8_t iface, uint8_t* buf, uint16_t want) {
+                    return iface == 0 ? copyDesc(kbdReportDesc, sizeof kbdReportDesc, buf, want)
+                                      : copyDesc(gamepadReportDesc, sizeof gamepadReportDesc, buf, want);
+                },
+                &captured, &hasKbm);
+            CHECK(hasKbm);
+            CHECK(captured.empty());
+            CHECK(!usbXrayWorthCapturing(compositeNonBootCfg, sizeof compositeNonBootCfg,
+                                         captured.empty() ? nullptr : captured.data(), captured.size()));
+        }
+        // Order 2: interface 0 = gamepad, interface 1 = non-boot keyboard
+        {
+            std::vector<uint8_t> captured;
+            bool hasKbm = false;
+            usbPadXrayReadHidReports(
+                "test-pad-first", compositeNonBootCfg, sizeof compositeNonBootCfg,
+                [&](uint8_t iface, uint8_t* buf, uint16_t want) {
+                    return iface == 0 ? copyDesc(gamepadReportDesc, sizeof gamepadReportDesc, buf, want)
+                                      : copyDesc(kbdReportDesc, sizeof kbdReportDesc, buf, want);
+                },
+                &captured, &hasKbm);
+            CHECK(hasKbm);
+            CHECK(captured.empty());
+            CHECK(!usbXrayWorthCapturing(compositeNonBootCfg, sizeof compositeNonBootCfg,
+                                         captured.empty() ? nullptr : captured.data(), captured.size()));
+        }
+        // Standalone non-boot HID gamepad still captures cleanly.
+        {
+            std::vector<uint8_t> captured;
+            bool hasKbm = false;
+            usbPadXrayReadHidReports(
+                "test-pad-only", hidPadConfig, sizeof hidPadConfig,
+                [&](uint8_t, uint8_t* buf, uint16_t want) {
+                    return copyDesc(gamepadReportDesc, sizeof gamepadReportDesc, buf, want);
+                },
+                &captured, &hasKbm);
+            CHECK(!hasKbm);
+            CHECK(!captured.empty());
+            CHECK(usbXrayWorthCapturing(hidPadConfig, sizeof hidPadConfig, captured.data(), captured.size()));
+        }
         const auto lines = usbXrayHexLines(gamepadReportDesc, sizeof gamepadReportDesc, 8);
         CHECK(!lines.empty() && lines[0] == "+000: 05 01 09 05 a1 01 09 01");
 
@@ -3467,14 +3661,183 @@ static void testPillar2Ps5UsbControllerExpansion() {
     }
 }
 
+static void testHidMouseParser() {
+    using xc::input::HidMouseLayout;
+    using xc::input::HidMouseSample;
+    using xc::input::parseHidMouseDescriptor;
+    using xc::input::parseHidMouseReport;
+
+    // 1. Standard boot/generic 4-byte USB mouse (no Report ID, 3 buttons + 5 pad bits, 8-bit X/Y/Wheel)
+    {
+        static const uint8_t kBootMouse[] = {
+            0x05, 0x01,       // Usage Page (Generic Desktop)
+            0x09, 0x02,       // Usage (Mouse)
+            0xA1, 0x01,       // Collection (Application)
+            0x09, 0x01,       //   Usage (Pointer)
+            0xA1, 0x00,       //   Collection (Physical)
+            0x05, 0x09,       //     Usage Page (Button)
+            0x19, 0x01,       //     Usage Minimum (1)
+            0x29, 0x03,       //     Usage Maximum (3)
+            0x15, 0x00,       //     Logical Minimum (0)
+            0x25, 0x01,       //     Logical Maximum (1)
+            0x95, 0x03,       //     Report Count (3)
+            0x75, 0x01,       //     Report Size (1)
+            0x81, 0x02,       //     Input (Data,Var,Abs)
+            0x95, 0x01,       //     Report Count (1)
+            0x75, 0x05,       //     Report Size (5)
+            0x81, 0x03,       //     Input (Const,Var,Abs)
+            0x05, 0x01,       //     Usage Page (Generic Desktop)
+            0x09, 0x30,       //     Usage (X)
+            0x09, 0x31,       //     Usage (Y)
+            0x09, 0x38,       //     Usage (Wheel)
+            0x15, 0x81,       //     Logical Minimum (-127)
+            0x25, 0x7F,       //     Logical Maximum (127)
+            0x75, 0x08,       //     Report Size (8)
+            0x95, 0x03,       //     Report Count (3)
+            0x81, 0x06,       //     Input (Data,Var,Rel)
+            0xC0,             //   End Collection
+            0xC0,             // End Collection
+        };
+        HidMouseLayout layout{};
+        CHECK(parseHidMouseDescriptor(kBootMouse, sizeof(kBootMouse), layout));
+        CHECK(layout.valid && !layout.usesReportId && layout.reportId == 0);
+        CHECK(layout.xBitOffset == 8 && layout.xBitSize == 8 && layout.xSigned);
+        CHECK(layout.yBitOffset == 16 && layout.yBitSize == 8 && layout.ySigned);
+        CHECK(layout.wheelBitOffset == 24 && layout.wheelBitSize == 8 && layout.wheelSigned);
+
+        const uint8_t rep1[4] = {0x05, 12, static_cast<uint8_t>(static_cast<int8_t>(-25)), 1};
+        HidMouseSample s{};
+        CHECK(parseHidMouseReport(layout, rep1, sizeof(rep1), s));
+        CHECK(s.buttons == 0x05 && s.dx == 12 && s.dy == -25 && s.wheel == 1);
+
+        const uint8_t rep2[4] = {0x02, static_cast<uint8_t>(static_cast<int8_t>(-127)), 127,
+                                 static_cast<uint8_t>(static_cast<int8_t>(-1))};
+        CHECK(parseHidMouseReport(layout, rep2, sizeof(rep2), s));
+        CHECK(s.buttons == 0x02 && s.dx == -127 && s.dy == 127 && s.wheel == -1);
+    }
+
+    // 2. Logitech Unifying-style multi-report receiver (Kbd ID 1, Mouse ID 2 with 16b btns + 12b packed X/Y + 8b wheel)
+    {
+        static const uint8_t kUnifyingDesc[] = {
+            // Keyboard (Report ID 1)
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+            0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x01,
+            0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
+            0xC0,
+            // Mouse (Report ID 2)
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02,
+            0x09, 0x01, 0xA1, 0x00,
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01,
+            0x95, 0x10, 0x75, 0x01, 0x81, 0x02,
+            0x05, 0x01, 0x16, 0x00, 0xF8, 0x26, 0xFF, 0x07,  // Logical Min -2048, Max +2047
+            0x75, 0x0C, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06,
+            0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06,
+            0xC0, 0xC0,
+            // Consumer (Report ID 3)
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03,
+            0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+            0xC0,
+        };
+        HidMouseLayout layout{};
+        CHECK(parseHidMouseDescriptor(kUnifyingDesc, sizeof(kUnifyingDesc), layout));
+        CHECK(layout.valid && layout.usesReportId && layout.reportId == 2);
+        CHECK(layout.xBitOffset == 16 && layout.xBitSize == 12 && layout.xSigned);
+        CHECK(layout.yBitOffset == 28 && layout.yBitSize == 12 && layout.ySigned);
+        CHECK(layout.wheelBitOffset == 40 && layout.wheelBitSize == 8 && layout.wheelSigned);
+
+        auto pack12 = [](uint8_t* out, uint8_t btns, int16_t dx, int16_t dy, int8_t wheel) {
+            const uint32_t ux = static_cast<uint32_t>(dx) & 0xFFFu;
+            const uint32_t uy = static_cast<uint32_t>(dy) & 0xFFFu;
+            out[0] = 0x02;
+            out[1] = btns;
+            out[2] = 0x00;
+            out[3] = static_cast<uint8_t>(ux & 0xFFu);
+            out[4] = static_cast<uint8_t>(((ux >> 8u) & 0x0Fu) | ((uy & 0x0Fu) << 4u));
+            out[5] = static_cast<uint8_t>((uy >> 4u) & 0xFFu);
+            out[6] = static_cast<uint8_t>(wheel);
+        };
+
+        HidMouseSample s{};
+        const uint8_t kbdRep[9] = {0x01, 0, 0, 0x04, 0, 0, 0, 0, 0};
+        const uint8_t hidppRep[7] = {0x10, 0, 0, 0, 0, 0, 0};
+        CHECK(!parseHidMouseReport(layout, kbdRep, sizeof(kbdRep), s));
+        CHECK(!parseHidMouseReport(layout, hidppRep, sizeof(hidppRep), s));
+
+        uint8_t mrep[7] = {};
+        pack12(mrep, 0x01, 300, -150, 2);
+        CHECK(parseHidMouseReport(layout, mrep, sizeof(mrep), s));
+        CHECK(s.buttons == 0x01 && s.dx == 300 && s.dy == -150 && s.wheel == 2);
+
+        pack12(mrep, 0x18, -1, 2047, -1);
+        CHECK(parseHidMouseReport(layout, mrep, sizeof(mrep), s));
+        CHECK(s.buttons == 0x18 && s.dx == -1 && s.dy == 2047 && s.wheel == -1);
+
+        pack12(mrep, 0x00, -2048, 0, 0);
+        CHECK(parseHidMouseReport(layout, mrep, sizeof(mrep), s));
+        CHECK(s.buttons == 0x00 && s.dx == -2048 && s.dy == 0 && s.wheel == 0);
+    }
+
+    // 3. 16-bit gaming mouse (Report ID 1, 5 buttons + 3 pad bits, 16-bit X/Y, 8-bit Wheel)
+    {
+        static const uint8_t kGamingMouse[] = {
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01,
+            0x09, 0x01, 0xA1, 0x00,
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+            0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
+            0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+            0x05, 0x01, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F,  // -32768..32767
+            0x75, 0x10, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06,
+            0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06,
+            0xC0, 0xC0,
+        };
+        HidMouseLayout layout{};
+        CHECK(parseHidMouseDescriptor(kGamingMouse, sizeof(kGamingMouse), layout));
+        CHECK(layout.valid && layout.usesReportId && layout.reportId == 1);
+        const int16_t dx = 1200;
+        const int16_t dy = -950;
+        const uint8_t rep[7] = {
+            0x01,
+            0x18,  // side buttons (Back=0x08 | Forward=0x10)
+            static_cast<uint8_t>(dx & 0xFF),
+            static_cast<uint8_t>((static_cast<uint16_t>(dx) >> 8) & 0xFF),
+            static_cast<uint8_t>(dy & 0xFF),
+            static_cast<uint8_t>((static_cast<uint16_t>(dy) >> 8) & 0xFF),
+            0x00,
+        };
+        HidMouseSample s{};
+        CHECK(parseHidMouseReport(layout, rep, sizeof(rep), s));
+        CHECK(s.buttons == 0x18 && s.dx == 1200 && s.dy == -950 && s.wheel == 0);
+    }
+
+    // 4. Keyboard-only descriptor must return false
+    {
+        static const uint8_t kKeyboardOnly[] = {
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+            0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+            0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+            0x95, 0x06, 0x75, 0x08, 0x81, 0x00,
+            0xC0,
+        };
+        HidMouseLayout layout{};
+        CHECK(!parseHidMouseDescriptor(kKeyboardOnly, sizeof(kKeyboardOnly), layout));
+        CHECK(!layout.valid);
+    }
+}
+
 void runInputTests() {
     testControllerTuning();
+    testHidMouseParser();
     testUsbPadRumblePacket();
     testUsbInstruments();
     testHidToVk();
     testKeyboardNav();
     testKeyboardAsGamepad();
     testTouchpadAsMouse();
+    testControllerAsMouse();
+    testSwitchSixAxisConversion();
     testKeyMap();
     testPadMap();
     testGyroCalibration();

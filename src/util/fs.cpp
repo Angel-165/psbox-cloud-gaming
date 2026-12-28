@@ -346,7 +346,14 @@ bool removeTree(const std::string& path) {
 }
 
 bool renameReplace(const std::string& from, const std::string& to) {
-    return ::rename(from.c_str(), to.c_str()) == 0;
+    if (::rename(from.c_str(), to.c_str()) == 0) return true;
+#if defined(__SWITCH__)
+    if (errno == EEXIST) {
+        ::unlink(to.c_str());
+        return ::rename(from.c_str(), to.c_str()) == 0;
+    }
+#endif
+    return false;
 }
 
 std::vector<std::string> listDir(const std::string& path) {
@@ -390,7 +397,7 @@ bool writeFile(const std::string& path, const std::string& data) {
     ok = (std::fflush(f) == 0) && ok;
     int fd = ::fileno(f);
     if (fd >= 0) {
-        ok = (::fsync(fd) == 0) && ok;
+        if (::fsync(fd) != 0 && errno != EINVAL && errno != ENOSYS) ok = false;
     }
     ok = (std::fclose(f) == 0) && ok;
     return ok;

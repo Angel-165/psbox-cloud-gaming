@@ -90,7 +90,15 @@ bool hasFocus() { return true; }
 
 bool canSelfUpdate() { return true; }
 void beforeShutdown() {}
-Caps caps() { return {true, false, true}; }
+Caps caps() {
+    Caps c{};
+    c.console = true;
+    c.openUrl = false;
+    c.selfUpdate = true;
+    c.window = false;
+    c.trophies = true;
+    return c;
+}
 void setFullscreen(bool) {}
 bool fullscreenSwitched(bool&) { return false; }
 // No browser to send a link to: the screens show a QR code instead.
@@ -101,6 +109,8 @@ std::string takeTextInput() { return {}; }
 void setMouseHandler(std::function<void(const MouseEvent&)>) {}
 void setTouchHandler(std::function<void(const TouchEvent&)>) {}
 void setTextInputArea(int, int, int, int) {}
+bool cursorMetrics(float&, float&) { return false; }
+void setCursorImage(const uint32_t*, int, int, int, const uint32_t*, int, int) {}
 void setCursorVisible(bool) {}
 
 bool isInstalledCopy(const std::string& dir) {

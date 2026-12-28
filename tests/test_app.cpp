@@ -2571,6 +2571,9 @@ static void testBloco3Corrections() {
                 }
                 r.body = "[]";
                 return r;
+            } else if (req.url.find("/titles/mru") != std::string::npos) {
+                r.body = R"({"results":[]})";
+                return r;
             } else if (req.url.find("titles") != std::string::npos) {
                 r.body = titlesV2Body;
                 return r;
@@ -4704,6 +4707,56 @@ static void testMultiProviderAccountSwitchingFlows() {
     }
 }
 
+static void testParseSessionHeaderAndVersionFilter() {
+    using namespace xc::app;
+    {
+        const auto h = report::parseSessionHeader(
+            "00:00:01 [I] === PSBox Cloud Gaming starting ===\n"
+            "00:00:01 [I] firmware , PSBox 2.0.0 (build abc1234, Linux)\n");
+        CHECK(h.hasOfficialBanner);
+        CHECK(h.release == "2.0.0");
+    }
+    {
+        const auto h = report::parseSessionHeader(
+            "01:47:41 [I] === PSBox Cloud Gaming starting ===\n"
+            "01:47:41 [I] firmware , PSBox 1.8.0 (build e4e33fe, Android)\n");
+        CHECK(h.hasOfficialBanner);
+        CHECK(h.release == "1.8.0");
+    }
+    {
+        const auto h = report::parseSessionHeader("00:00:01 [I] Nawaf 2.55.0 starting\n");
+        CHECK(!h.hasOfficialBanner);
+        CHECK(h.release.empty());
+    }
+    // Verify queueAutomatic skips stale/fork logs and queues current-version logs.
+    const std::string dataDir = xc::platform::dataDir();
+    const std::string staleLog = dataDir + "/test_stale_session.log";
+    const std::string forkLog = dataDir + "/test_fork_session.log";
+    const std::string curLog = dataDir + "/test_current_session.log";
+    const std::string pendingPath = dataDir + "/pending-reports.json";
+    report::clearAutomatic();
+    CHECK(xc::platform::writeFileAtomic(
+        staleLog, "01:00:00 [I] === PSBox Cloud Gaming starting ===\n"
+                  "01:00:00 [I] firmware , PSBox 1.8.0 (build e4e33fe, Android)\n"));
+    CHECK(xc::platform::writeFileAtomic(
+        forkLog, "01:00:00 [I] Nawaf 2.55.0\ncrash: SIGSEGV pc=0x0\n"));
+    CHECK(xc::platform::writeFileAtomic(
+        curLog, std::string("01:00:00 [I] === PSBox Cloud Gaming starting ===\n"
+                            "01:00:00 [I] firmware , PSBox ") + XC_APP_VERSION +
+                    " (build test123, Linux)\n"));
+    report::queueAutomatic("signal 11 (SIGSEGV)", "loft", "crash: SIGSEGV pc=0x1 addr=0x0", staleLog);
+    report::queueAutomatic("signal 11 (SIGSEGV)", "loft", "crash: SIGSEGV pc=0x1 addr=0x0", forkLog);
+    std::string pendingText;
+    CHECK(!xc::platform::readFile(pendingPath, pendingText));
+    report::queueAutomatic("signal 11 (SIGSEGV)", "loft", "crash: SIGSEGV pc=0x1 addr=0x0", curLog);
+    CHECK(xc::platform::readFile(pendingPath, pendingText));
+    CHECK(pendingText.find(XC_APP_VERSION) != std::string::npos);
+    report::clearAutomatic();
+    std::remove(staleLog.c_str());
+    std::remove(forkLog.c_str());
+    std::remove(curLog.c_str());
+}
+
 void runAppTests() {
     testVersions();
     testSessionOptions();
@@ -4730,4 +4783,5 @@ void runAppTests() {
     testLoftMultiplatformDetectionAndPrivacy();
     testIssue820DetailSyncAndProductIdNormalization();
     testMultiProviderAccountSwitchingFlows();
+    testParseSessionHeaderAndVersionFilter();
 }

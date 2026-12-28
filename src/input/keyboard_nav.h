@@ -79,4 +79,23 @@ struct TouchpadMouse {
 // controller doesn't also press View).
 bool touchpadAsMouse(const ControllerState& pad, uint64_t nowMs, TouchpadMouse& state, KbmInput& io);
 
+// Virtual mouse driven by a game controller (for Steam/Epic/Ubisoft/GOG
+// launcher dialogs in GeForce NOW and mouse-only menus on consoles/handhelds):
+//   Left/Right stick  move cursor (deadzone + smooth curve, clock-timed)
+//   A / RT / R1       left click        B / LT / L1   right click
+//   R3                middle click      D-pad Up/Down scroll wheel
+//   X                 Enter key         Y             Escape key
+struct ControllerMouse {
+    float remX = 0.0f, remY = 0.0f;
+    uint64_t lastMs = 0;
+    uint64_t lastWheelMs = 0;
+    uint8_t prevButtons = 0;
+    bool prevEnter = false;
+    bool prevEsc = false;
+};
+// Converts `pad` into mouse movement/clicks/wheel and Enter/Esc keys in `io`.
+void controllerAsMouse(const ControllerState& pad, uint64_t nowMs, ControllerMouse& state, KbmInput& io);
+// Releases any held mouse buttons or Enter/Esc keys and resets `state`.
+void releaseControllerMouse(ControllerMouse& state, KbmInput& io);
+
 }  // namespace xc::input

@@ -11,6 +11,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 namespace xc::gfn {
@@ -52,6 +53,26 @@ std::string upperAscii(std::string s) {
 std::string trimTrailingSlash(std::string s) {
     while (!s.empty() && s.back() == '/') s.pop_back();
     return s;
+}
+
+std::string hostFromBaseUrl(const std::string& base) {
+    net::Url u;
+    return net::Url::parse(base, u) ? u.host : base;
+}
+
+bool responseMatchesHost(const std::string& polledHost, const std::string& serverId) {
+    if (polledHost.empty() || serverId.empty()) return true;
+    const auto dot = polledHost.find('.');
+    const std::string hostLabel = (dot == std::string::npos) ? polledHost : polledHost.substr(0, dot);
+    auto normalize = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c != '-') out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        return out;
+    };
+    return normalize(hostLabel) == normalize(serverId);
 }
 
 // Only follow control hosts issued by CloudMatch under the NVIDIA grid
@@ -376,7 +397,7 @@ std::string GfnSessionClient::sessionUrl() const {
     return (controlBase_.empty() ? cfg_.streamingBaseUrl : controlBase_) + "/v2/session/" + net::urlEncode(sessionId_);
 }
 
-void GfnSessionClient::applySessionJson(const std::string& body) {
+void GfnSessionClient::applySessionJson(const std::string& body, const std::string& polledHost) {
     auto parsed = json::parse(body);
     if (!parsed || !parsed->isObject()) return;
 
@@ -389,30 +410,101 @@ void GfnSessionClient::applySessionJson(const std::string& body) {
     }
 
     // After allocation, the region load balancer may return an old queue
-    // position. Poll and release the session on the assigned control host.
+    // position. Always follow sessionControlInfo to the host that owns the queue,
+    // even when the response's queuePosition looks stale — staying on the old
+    // host causes CloudMatch to reply 503 SESSION_REQUEST_IN_QUEUE_ABANDONED.
     const auto& control = sess["sessionControlInfo"];
     const auto host = control["ip"].isArray() ? control["ip"][0].str() : control["ip"].str();
     const int64_t ctrlPort = control["port"].asInt(443);
-    if (!sessionId_.empty() && (ctrlPort == 443 || ctrlPort <= 0) && trustedGridHost(host))
-        controlBase_ = "https://" + host;
+    if (!sessionId_.empty() && (ctrlPort == 443 || ctrlPort <= 0) && trustedGridHost(host)) {
+        const std::string nextBase = "https://" + host;
+        if (!controlBase_.empty() && controlBase_ != nextBase) {
+            XC_LOGI("GFN control host changed: %s -> %s",
+                    hostFromBaseUrl(controlBase_).c_str(), host.c_str());
+        }
+        controlBase_ = nextBase;
+    }
+
+    const std::string serverId = root["requestStatus"]["serverId"].str();
+    const bool replicaHostMismatch = !polledHost.empty() && !responseMatchesHost(polledHost, serverId);
 
     // ABYA's seatSetupEta stays at 30000 throughout long queues. Never
     // display that provisioning value or a previous poll's ETA as wait time.
     queueEtaSeconds_ = -1;
+    int rawQueuePos = -1;
+    auto considerQueuePos = [&](int v) {
+        if (v > 0) {
+            if (rawQueuePos <= 0 || v < rawQueuePos) rawQueuePos = v;
+        } else if (v == 0) {
+            if (rawQueuePos < 0) rawQueuePos = 0;
+        }
+    };
     if (sess["sessionProgress"]["queuePosition"].isNumber())
-        queuePosition_ = static_cast<int>(sess["sessionProgress"]["queuePosition"].asInt(-1));
+        considerQueuePos(static_cast<int>(sess["sessionProgress"]["queuePosition"].asInt(-1)));
     if (sess["queuePosition"].isNumber())
-        queuePosition_ = static_cast<int>(sess["queuePosition"].asInt(-1));
+        considerQueuePos(static_cast<int>(sess["queuePosition"].asInt(-1)));
     if (sess["seatSetupInfo"].isObject()) {
         const auto& seat = sess["seatSetupInfo"];
         if (seat["queuePosition"].isNumber()) {
-            queuePosition_ = static_cast<int>(seat["queuePosition"].asInt(-1));
+            considerQueuePos(static_cast<int>(seat["queuePosition"].asInt(-1)));
         }
         if (seat["seatSetupEtaSeconds"].isNumber()) {
             queueEtaSeconds_ = static_cast<int>(seat["seatSetupEtaSeconds"].asInt(-1));
         } else if (seat["seatSetupEtaMs"].isNumber()) {
             queueEtaSeconds_ = static_cast<int>(seat["seatSetupEtaMs"].asInt(0) / 1000);
         }
+    }
+
+    // Filter stale load-balancer snapshots (e.g. ABYA nodes stuck on the t=0 queuePosition).
+    // Once the queue has advanced at least 3 positions below initialQueuePosition_, never snap
+    // back to the initial position (even for repeated stale polls). Non-initial upward jumps
+    // >= 20 require 5 consecutive consistent polls; smaller legitimate shifts apply immediately.
+    bool staleQueueJump = false;
+    if (replicaHostMismatch && queuePosition_ > 0 && rawQueuePos > 0) {
+        staleQueueJump = true;
+    } else if (rawQueuePos > 0) {
+        if (initialQueuePosition_ <= 0) {
+            initialQueuePosition_ = rawQueuePos;
+            lowestQueuePosition_ = rawQueuePos;
+            queuePosition_ = rawQueuePos;
+            pendingSpikeCount_ = 0;
+            pendingSpikePosition_ = -1;
+        } else if (queuePosition_ <= 0 || rawQueuePos <= queuePosition_) {
+            queuePosition_ = rawQueuePos;
+            lowestQueuePosition_ = (lowestQueuePosition_ <= 0) ? rawQueuePos : std::min(lowestQueuePosition_, rawQueuePos);
+            pendingSpikeCount_ = 0;
+            pendingSpikePosition_ = -1;
+        } else {
+            const int delta = rawQueuePos - queuePosition_;
+            const bool backToInitial = (initialQueuePosition_ > 0 && lowestQueuePosition_ > 0 &&
+                                        lowestQueuePosition_ <= initialQueuePosition_ - 3 &&
+                                        rawQueuePos >= initialQueuePosition_ - 2);
+            if (backToInitial) {
+                staleQueueJump = true;
+            } else if (delta >= 20) {
+                if (pendingSpikePosition_ > 0 && std::abs(rawQueuePos - pendingSpikePosition_) <= 10) {
+                    ++pendingSpikeCount_;
+                } else {
+                    pendingSpikeCount_ = 1;
+                }
+                pendingSpikePosition_ = rawQueuePos;
+                if (pendingSpikeCount_ < 5) {
+                    staleQueueJump = true;
+                } else {
+                    queuePosition_ = rawQueuePos;
+                    pendingSpikeCount_ = 0;
+                    pendingSpikePosition_ = -1;
+                }
+            } else {
+                queuePosition_ = rawQueuePos;
+                pendingSpikeCount_ = 0;
+                pendingSpikePosition_ = -1;
+            }
+        }
+    } else if (rawQueuePos == 0) {
+        queuePosition_ = 0;
+        pendingSpikeCount_ = 0;
+        pendingSpikePosition_ = -1;
     }
 
     // CloudMatch may return several endpoints. Usage 14 is signaling, while
@@ -563,13 +655,39 @@ void GfnSessionClient::applySessionJson(const std::string& body) {
         ready_ = false;
     }
 
-    if (signal || media || ready_ || failed_) {
+    if ((!staleQueueJump || ready_ || failed_) && (signal || media || ready_ || failed_)) {
         const size_t connCount = connections.isArray() ? connections.size() : (connections.isObject() ? 1u : 0u);
-        XC_LOGI("GFN session state: ready=%d failed=%d queue=%d conns=%zu sig(usage=%d proto=%d port=%d path=%s) "
-                "media(port=%d) ice=%zu hasWs=%d",
-                ready_ ? 1 : 0, failed_ ? 1 : 0, queuePosition_, connCount,
-                sigUsage, sigProto, sigPort, sigPathLog.c_str(),
-                mediaPort_, iceServers_.size(), wsUrl_.empty() ? 0 : 1);
+        char keyBuf[256];
+        std::snprintf(keyBuf, sizeof keyBuf, "%d|%d|%d|%zu|%d|%d|%d|%s|%d|%zu|%d",
+                      ready_ ? 1 : 0, failed_ ? 1 : 0, queuePosition_, connCount,
+                      sigUsage, sigProto, sigPort, sigPathLog.c_str(),
+                      mediaPort_, iceServers_.size(), wsUrl_.empty() ? 0 : 1);
+        const std::string stateKey(keyBuf);
+        if (stateKey != lastLoggedStateKey_) {
+            lastLoggedStateKey_ = stateKey;
+            XC_LOGI("GFN session state: ready=%d failed=%d queue=%d conns=%zu sig(usage=%d proto=%d port=%d path=%s) "
+                    "media(port=%d) ice=%zu hasWs=%d",
+                    ready_ ? 1 : 0, failed_ ? 1 : 0, queuePosition_, connCount,
+                    sigUsage, sigProto, sigPort, sigPathLog.c_str(),
+                    mediaPort_, iceServers_.size(), wsUrl_.empty() ? 0 : 1);
+        }
+    }
+
+    const std::string activeHost =
+        hostFromBaseUrl(!controlBase_.empty() ? controlBase_ : (!regionalBase_.empty() ? regionalBase_ : cfg_.streamingBaseUrl));
+    if (!staleQueueJump && queuePosition_ > 0) {
+        const bool shouldLog = (lastLoggedQueuePos_ < 0) || (activeHost != lastLoggedControlHost_) ||
+                               (queuePosition_ <= 15 && queuePosition_ != lastLoggedQueuePos_) ||
+                               (std::abs(queuePosition_ - lastLoggedQueuePos_) >= 25);
+        if (shouldLog) {
+            lastLoggedQueuePos_ = queuePosition_;
+            lastLoggedControlHost_ = activeHost;
+            XC_LOGI("GFN queue progress: pos=%d host=%s", queuePosition_, activeHost.c_str());
+        }
+    } else if (!staleQueueJump && queuePosition_ == 0 && lastLoggedQueuePos_ > 0) {
+        lastLoggedQueuePos_ = 0;
+        lastLoggedControlHost_ = activeHost;
+        XC_LOGI("GFN queue progress: pos=0 (allocating) host=%s", activeHost.c_str());
     }
 }
 
@@ -578,9 +696,17 @@ bool GfnSessionClient::startSession(const std::string& appId, std::string& err, 
         std::lock_guard<std::mutex> lock(mutex_);
         sessionId_.clear();
         controlBase_.clear();
+        regionalBase_.clear();
         lastStatus_ = 0;
         queuePosition_ = -1;
+        initialQueuePosition_ = -1;
+        lowestQueuePosition_ = -1;
+        pendingSpikePosition_ = -1;
+        pendingSpikeCount_ = 0;
         queueEtaSeconds_ = -1;
+        lastLoggedQueuePos_ = -1;
+        lastLoggedControlHost_.clear();
+        lastLoggedStateKey_.clear();
         ready_ = false;
         failed_ = false;
         errorMessage_.clear();
@@ -759,6 +885,11 @@ bool GfnSessionClient::startSession(const std::string& appId, std::string& err, 
     json::Value root = json::Value::object();
     root.set("sessionRequestData", std::move(srd));
 
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        regionalBase_ = cfgCopy.streamingBaseUrl;
+    }
+
     net::Request req;
     req.method = "POST";
     req.url = cfgCopy.streamingBaseUrl + "/v2/session?keyboardLayout=en-US&languageCode=en_US";
@@ -796,13 +927,25 @@ bool GfnSessionClient::startSession(const std::string& appId, std::string& err, 
 }
 
 bool GfnSessionClient::pollSessionStatus(std::string& err) {
-    std::string url = sessionUrl();
+    std::string sid;
+    std::string activeControl;
+    std::string regionalBase;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (sessionId_.empty()) {
-            err = "GFN session is not active";
-            return false;
-        }
+        sid = sessionId_;
+        activeControl = controlBase_;
+        regionalBase = !regionalBase_.empty() ? regionalBase_ : cfg_.streamingBaseUrl;
+    }
+    if (sid.empty()) {
+        err = "GFN session is not active";
+        return false;
+    }
+
+    const std::string encodedSid = net::urlEncode(sid);
+    std::string url = (activeControl.empty() ? regionalBase : activeControl) + "/v2/session/" + encodedSid;
+    std::string fallbackUrl;
+    if (!activeControl.empty() && !regionalBase.empty() && activeControl != regionalBase) {
+        fallbackUrl = regionalBase + "/v2/session/" + encodedSid;
     }
 
     net::Request req;
@@ -816,12 +959,46 @@ bool GfnSessionClient::pollSessionStatus(std::string& err) {
         std::lock_guard<std::mutex> lock(mutex_);
         lastStatus_ = r.status;
     }
+    if (!r.ok() && r.status == 503 && !fallbackUrl.empty()) {
+        const std::string primaryErr = describeError(r);
+        XC_LOGW("GFN session poll 503 on %s (%s); retrying via regional host %s",
+                hostFromBaseUrl(activeControl).c_str(), primaryErr.c_str(),
+                hostFromBaseUrl(regionalBase).c_str());
+        net::Request fallbackReq;
+        fallbackReq.method = "GET";
+        fallbackReq.url = std::move(fallbackUrl);
+        fallbackReq.headers = buildHeaders(false);
+        fallbackReq.timeoutMs = 15000;
+
+        net::Response r2 = net::perform(fallbackReq);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            lastStatus_ = r2.status;
+        }
+        if (r2.ok()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                controlBase_ = regionalBase;
+            }
+            XC_LOGI("GFN session poll recovered via regional host %s", hostFromBaseUrl(regionalBase).c_str());
+            applySessionJson(r2.body, hostFromBaseUrl(regionalBase));
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (failed_ && !errorMessage_.empty()) {
+                err = errorMessage_;
+            }
+            return true;
+        }
+        XC_LOGW("GFN regional fallback poll failed on %s: %s",
+                hostFromBaseUrl(regionalBase).c_str(), describeError(r2).c_str());
+        err = "GFN session poll failed: " + (!primaryErr.empty() ? primaryErr : describeError(r2));
+        return false;
+    }
     if (!r.ok()) {
         err = "GFN session poll failed: " + describeError(r);
         return false;
     }
 
-    applySessionJson(r.body);
+    applySessionJson(r.body, hostFromBaseUrl(activeControl.empty() ? regionalBase : activeControl));
     std::lock_guard<std::mutex> lock(mutex_);
     if (failed_ && !errorMessage_.empty()) {
         err = errorMessage_;

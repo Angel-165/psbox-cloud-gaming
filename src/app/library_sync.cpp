@@ -88,6 +88,39 @@ size_t Library::syncDelta(xcloud::GssvClient& gssv, const Changed& changed, std:
         }
     }
 
+    // 1b. Refresh recently played ("Jump back in") so missing/stale cache heals automatically
+    {
+        std::vector<xcloud::Title> recentTitles;
+        std::string recentErr;
+        if (gssv.listTitles(recentTitles, recentErr, true)) {
+            std::vector<std::string> freshRecent;
+            for (const auto& t : recentTitles) {
+                const std::string pid = xcloud::normalizeProductId(t.productId);
+                if (pid.empty()) continue;
+                indexTitleProduct(pid, t);
+                if (std::find(freshRecent.begin(), freshRecent.end(), pid) == freshRecent.end()) {
+                    freshRecent.push_back(pid);
+                }
+            }
+            for (const auto& pid : recent_) {
+                if (!pid.empty() && std::find(freshRecent.begin(), freshRecent.end(), pid) == freshRecent.end()) {
+                    freshRecent.push_back(pid);
+                }
+            }
+            recent_ = std::move(freshRecent);
+            for (const auto& pid : acquiredProducts_) {
+                auto it = std::find(recent_.begin(), recent_.end(), pid);
+                if (it != recent_.end()) recent_.erase(it);
+                recent_.insert(recent_.begin(), pid);
+            }
+        }
+        for (const auto& pid : recent_) {
+            if (!pid.empty() && !products_.count(pid)) {
+                newProducts.push_back(pid);
+            }
+        }
+    }
+
     // 2. Fetch updated shelf feeds (Recently Added, Most Popular, Free to Play, Leaving Soon)
     const struct ShelfSpec {
         const char* sigl;
@@ -228,7 +261,33 @@ size_t Library::syncDelta(xcloud::GssvClient& gssv, const Changed& changed, std:
         else ++it;
     }
 
-    // Refresh shelf rows in layout_
+    // Ensure "Jump back in" row exists and is up to date
+    if (!recent_.empty()) {
+        std::vector<Item> recentItems;
+        recentItems.reserve(recent_.size());
+        for (const auto& pid : recent_) {
+            if (isPcOnly(pid)) continue;
+            std::string tid = cloudTitleOf_.count(pid) ? cloudTitleOf_[pid] : "";
+            recentItems.emplace_back(pid, tid);
+        }
+        if (!recentItems.empty()) {
+            bool foundRecent = false;
+            for (auto& row : layout_) {
+                if (row.recent) {
+                    row.title = ui::tr(ui::Str::JumpBackIn);
+                    row.items = std::move(recentItems);
+                    foundRecent = true;
+                    break;
+                }
+            }
+            if (!foundRecent) {
+                layout_.insert(layout_.begin(),
+                               RowIds{ui::tr(ui::Str::JumpBackIn), false, false, std::move(recentItems), true, {}});
+            }
+        }
+    }
+
+    // Refresh shelf rows in layout_ (and self-heal any missing shelves)
     for (const auto& fs : fetchedShelves) {
         if (!fs.ok) continue;
         bool found = false;
@@ -256,7 +315,7 @@ size_t Library::syncDelta(xcloud::GssvClient& gssv, const Changed& changed, std:
 
             size_t curShelf = 0;
             for (auto& row : layout_) {
-                if (row.isGrid || row.recent) continue;
+                if (row.isGrid || row.recent || !row.siglId.empty()) continue;
                 if (curShelf == shelfIdx) {
                     row.siglId = fs.siglId;
                     if (row.title.empty() && !fs.list.title.empty()) row.title = fs.list.title;
@@ -271,11 +330,32 @@ size_t Library::syncDelta(xcloud::GssvClient& gssv, const Changed& changed, std:
                 ++curShelf;
             }
         }
+        if (!found && !fs.list.productIds.empty()) {
+            const bool badges = (fs.siglId != xcloud::sigl::kFreeToPlay);
+            RowIds newRow{fs.list.title, badges, false, {}, false, fs.siglId};
+            newRow.items.reserve(fs.list.productIds.size());
+            for (const auto& pid : fs.list.productIds) {
+                if (isPcOnly(pid)) continue;
+                std::string tid = cloudTitleOf_.count(pid) ? cloudTitleOf_[pid] : "";
+                newRow.items.emplace_back(pid, tid);
+            }
+            if (!newRow.items.empty()) {
+                auto gridIt = std::find_if(layout_.begin(), layout_.end(),
+                                           [](const RowIds& r) { return r.isGrid; });
+                if (gridIt != layout_.end()) {
+                    layout_.insert(gridIt, std::move(newRow));
+                } else {
+                    layout_.push_back(std::move(newRow));
+                }
+            }
+        }
     }
     std::vector<FetchedShelf>().swap(fetchedShelves);
 
+    bool hasGrid = false;
     for (auto& row : layout_) {
         if (row.isGrid) {
+            hasGrid = true;
             row.siglId = xcloud::sigl::kAllGames;
             row.items.clear();
             for (const auto& pid : allGames_) {
@@ -290,6 +370,18 @@ size_t Library::syncDelta(xcloud::GssvClient& gssv, const Changed& changed, std:
                             row.items.end());
         }
     }
+    if (!hasGrid && !allGames_.empty()) {
+        std::vector<Item> allItems;
+        allItems.reserve(allGames_.size());
+        for (const auto& pid : allGames_) {
+            std::string tid = cloudTitleOf_.count(pid) ? cloudTitleOf_[pid] : "";
+            allItems.emplace_back(pid, tid);
+        }
+        layout_.push_back(RowIds{"All games", true, true, std::move(allItems), false, xcloud::sigl::kAllGames});
+    }
+    // Publish and persist repaired Game Pass shelves immediately before slower metadata passes run.
+    saveCache();
+    if (changed) changed();
 
     for (const auto& pid : allGames_) knownGamePass_.insert(pid);
     for (const auto& [pid, _] : products_) knownProducts_.insert(pid);

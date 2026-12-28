@@ -54,6 +54,8 @@ struct Caps {
     bool openUrl = false;     // openUrl() works: a link on screen opens in the browser
     bool selfUpdate = false;  // canSelfUpdate()
     bool window = false;      // the app is a window: it can go fullscreen (setFullscreen())
+    bool trophies = false;       // PlayStation consoles only (PS5 / PS4): native trophy sync & management
+    bool systemPointer = false;  // OS draws its own pointer & shell delivers MouseEvent (desktop, webOS)
 };
 Caps caps();
 // A desktop's window fullscreen or not (Settings > Display mode); nothing
@@ -99,5 +101,11 @@ void setTouchHandler(std::function<void(const TouchEvent&)> handler);
 void setTextInputArea(int x, int y, int w, int h);
 // Shows or hides the native OS hardware cursor on desktop targets (no-op elsewhere).
 void setCursorVisible(bool visible);
+// How large the picture is in the window: window points per unit of 1920x1080, and pixels per
+// point. False where there is no system cursor to replace.
+bool cursorMetrics(float& pointsPerUnit, float& density);
+// Replaces the system cursor while it is over the window. `hi` is the same picture at `density`
+// times the size, for high-DPI screens (null when the density is 1).
+void setCursorImage(const uint32_t* px, int w, int h, int hot, const uint32_t* hi, int hiW, int hiH);
 
 }  // namespace xc::app::shell

@@ -43,6 +43,12 @@ std::vector<SettingsRowPos> visibleSettingsRows(const UiCaps& caps, bool xboxCon
         case 24: return caps.trophies;
         case 25: return caps.trophies;
         case 30: return caps.frameInterpolation;
+        case kSwitchRendererSetting:
+#if defined(__SWITCH__)
+            return true;
+#else
+            return false;
+#endif
         default: return true;
         }
     });
@@ -74,6 +80,7 @@ std::vector<SettingsRowPos> visibleGameSettingsRows(const UiCaps& caps, bool cus
         case 10: return custom;
         case 12: return caps.gyro;
         case 13: return caps.touchpad && mouseSupported;
+        case 18: return caps.trophies;
         default: return true;
         }
     });
@@ -156,6 +163,7 @@ void AppUi::showSignInProvider(provider::ProviderKind provider, const std::strin
     leaveLoftIfOpenLocked();
     screen_ = Screen::SignIn;
     signInProvider_ = provider;
+    pendingSignInSplash_ = false;
     code_ = code;
     codeUrl_ = url;
     oskMode_ = OskMode::None;
@@ -168,6 +176,7 @@ void AppUi::showOnboarding() {
     std::lock_guard<std::mutex> lock(mutex_);
     leaveLoftIfOpenLocked();
     screen_ = Screen::Onboarding;
+    pendingSignInSplash_ = false;
     onboardingFocus_ = 0;
     onboardingAnimT_ = 0.0f;
     onboardingAnimLastMs_ = 0;
@@ -183,6 +192,7 @@ void AppUi::showAccountCenter() {
     accountCenterReturnScreen_ = Screen::Home;
     signInCheckFromAccountCenter_ = false;
     screen_ = Screen::AccountCenter;
+    pendingSignInSplash_ = false;
     accountCenterFocus_ = 0;
     accountCenterScrollY_ = 0.0f;
     oskMode_ = OskMode::None;
@@ -306,12 +316,18 @@ void AppUi::setGfnRegions(const std::vector<std::string>& regions) {
 void AppUi::setPendingAuthProvider(provider::ProviderKind provider) {
     std::lock_guard<std::mutex> lock(mutex_);
     signInProvider_ = provider;
+    pendingSignInSplash_ = true;
     dirty_ = true;
 }
 
 provider::ProviderKind AppUi::pendingAuthProvider() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return signInProvider_;
+}
+
+bool AppUi::canCancelSignInSplash() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return screen_ == Screen::Splash && pendingSignInSplash_;
 }
 
 void AppUi::setOnlineLoftEnabled(bool enabled) {
@@ -409,7 +425,6 @@ std::vector<int> AppUi::visibleAccountCenterRowsLocked() const {
     std::vector<int> rows = accountCenterLeftRowsLocked();
     const auto right = accountCenterRightRowsLocked();
     rows.insert(rows.end(), right.begin(), right.end());
-    if (gamertag_.empty()) rows.push_back(7);
     return rows;
 }
 
@@ -2036,6 +2051,7 @@ void AppUi::setPassiveGoldUtcDateForTesting(std::string utcDate) {
 }
 
 void AppUi::resetLoftUsageLocked() {
+    launchingAvatarReady_ = false;
     activeBasePlaySeconds_ = 0;
     activeBaseGoldRemainder_ = 0;
     activeBasePassiveDate_.clear();
@@ -2092,6 +2108,7 @@ void AppUi::bindLoftWriterLocked() {
             (snapshot["goldLedgerVersion"].isNumber() && loftSnapshot_["goldLedgerVersion"].isNumber() &&
              snapshot["goldLedgerVersion"].asInt() < loftSnapshot_["goldLedgerVersion"].asInt())) return false;
         loftSnapshot_ = snapshot;
+        launchingAvatarReady_ = false;
         dirty_ = true;
         return true;
     };
@@ -2101,6 +2118,7 @@ void AppUi::bindLoftWriterLocked() {
         auto reply = loftWriter_(std::move(edit));
         if (reply.has("revision")) {
             loftSnapshot_ = reply;
+            launchingAvatarReady_ = false;
             dirty_ = true;
         }
         return reply;
@@ -2132,6 +2150,7 @@ void AppUi::setOnlineLoftSnapshot(json::Value snapshot, LoftWriter writer) {
     bindLoftWriterLocked();
     onlineLoft_ = true;
     loftSnapshot_ = std::move(snapshot);
+    launchingAvatarReady_ = false;
     if (loft_ && loft_->isOpened()) {
         const bool liveCheckout = loftSnapshot_["stripeLiveCheckout"].asBool();
         loft_->tcgUi().setSupportCheckoutEnabled(
@@ -2301,6 +2320,7 @@ void AppUi::leaveLoftIfOpenLocked() {
     if (loft_ && loft_->isOpened()) {
         loft_->saveProfile();
         loft_->close();
+        launchingAvatarReady_ = false;
         syncActiveBaseFromWalletLocked(loft_->map().wallet());
         pendingActiveSeconds_ = 0;
         pendingGoldEligibleSeconds_ = 0;
@@ -2633,6 +2653,7 @@ void AppUi::refreshDetail() {
 
 void AppUi::showHome(const std::string& toast) {
     std::lock_guard<std::mutex> lock(mutex_);
+    pendingSignInSplash_ = false;
     if (!returnFromLoftTvLocked()) {
         leaveLoftIfOpenLocked();
         if (screen_ == Screen::Details) {

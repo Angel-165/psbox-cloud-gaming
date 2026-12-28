@@ -94,11 +94,13 @@ UsbPadInterface usbPadXrayInterface(const uint8_t* config, size_t configLen);
 
 // Walk HID descriptors in a raw USB configuration descriptor, fetch each non-boot interface's
 // HID report descriptor via `readReportDesc(iface, outBuf, wantBytes) -> bytesRead (<=0 on error)`,
-// log it via usbXrayReportDescriptor(), and optionally capture the first gamepad descriptor.
+// log it via usbXrayReportDescriptor(), optionally capture the first gamepad descriptor, and
+// report whether any non-boot HID interface exposes a keyboard or mouse collection.
 void usbPadXrayReadHidReports(
     const std::string& where, const uint8_t* config, size_t configLen,
     const std::function<int(uint8_t iface, uint8_t* buf, uint16_t want)>& readReportDesc,
-    std::vector<uint8_t>* outGamepadReport = nullptr);
+    std::vector<uint8_t>* outGamepadReport = nullptr,
+    bool* outHasKeyboardOrMouse = nullptr);
 
 // Process one raw USB interrupt IN report: X-ray capture, GIP ACKs, Xbox 360 wireless receiver
 // link/unlink/capabilities/subtype messages, report parsing, slot publication, and logging.

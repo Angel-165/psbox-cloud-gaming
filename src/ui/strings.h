@@ -803,6 +803,22 @@ enum class Str {
     GfnStoreSignInRequired,
     GfnStoreCancelling,
     GfnStoreToggleCatalog,
+    OnboardingXboxSubtitle,
+    OnboardingGfnSubtitle,
+    DnsLookupFailedGeneric,
+    SwitchRenderer,
+    SwitchRendererFramebuffer,
+    SwitchRendererDeko3d,
+    SettingDescSwitchRenderer,
+    MenuVirtualMouse,
+    SettingDescVirtualMouse,
+    VirtualMouseOnToast,
+    VirtualMouseOffToast,
+    WaitInLoftSubtitle,
+    SwitchGfnKbmDisclaimer,
+    GfnQueueAbandoned,
+    GfnStoreLinkOnly,
+    GfnStoreSyncUnsupported,
     Count
 };
 

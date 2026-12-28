@@ -5927,14 +5927,19 @@ void KartUi::renderSecondary(ui::Canvas& canvas, const ui::Fonts& fonts, float n
         angled(ctrlBox, 8, ink);
         pixel.draw(canvas, loftText("CONTROLES"), ctrlBox.x + 16, ctrlBox.y + 14, 15, light);
         const bool kbLegend = ui::g_keyboardHints.load();
-        const bool xboxLegend = (ui::g_glyphStyle.load() == ui::GlyphStyle::Xbox);
+        const ui::GlyphStyle legendStyle = ui::g_glyphStyle.load();
+        const bool switchLegend = (legendStyle == ui::GlyphStyle::Switch);
+        const bool xboxLegend = (legendStyle == ui::GlyphStyle::Xbox);
         const char* accelLine = kbLegend ? "W / Enter: Acelerar   •   S / Esc: Freiar"
+                              : switchLegend ? "A / ZR: Acelerar   •   B / ZL: Freiar"
                               : xboxLegend ? "A / RT: Acelerar   •   B / LT: Freiar"
                                            : "Cross / R2: Acelerar   •   Circle / L2: Freiar";
         const char* driftLine = kbLegend ? "Shift / E: Drift / Turbo   •   Space / Q: Item"
+                              : switchLegend ? "R: Drift / Turbo   •   Y / L: Item"
                               : xboxLegend ? "RB: Drift / Turbo   •   X / LB: Item"
                                            : "R1: Drift / Turbo   •   Square / L1: Item";
         const char* pauseLine = kbLegend ? "Tab / Esc: Pausa"
+                              : switchLegend ? "+: Pausa"
                               : xboxLegend ? "Menu: Pausa"
                                            : "OPTIONS: Pausa";
         fonts.semibold.draw(canvas, loftText(accelLine),

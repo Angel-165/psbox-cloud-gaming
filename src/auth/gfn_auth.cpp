@@ -10,6 +10,7 @@
 #include "util/log.h"
 
 #include <mbedtls/base64.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 
 #include <algorithm>
@@ -67,16 +68,8 @@ bool base64UrlDecode(std::string_view in, std::string& out) {
     return true;
 }
 
-void fillRandomBytes(uint8_t* dst, size_t len) {
-    if (platform::randomBytes(dst, len)) return;
-    uint64_t seed = platform::nowUs() ^ (static_cast<uint64_t>(platform::currentProcessId()) << 32) ^
-                    reinterpret_cast<uintptr_t>(dst);
-    for (size_t i = 0; i < len; ++i) {
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        dst[i] = static_cast<uint8_t>((seed * 0x2545F4914F6CDD1DULL) >> 56);
-    }
+bool fillRandomBytes(uint8_t* dst, size_t len) {
+    return platform::randomBytes(dst, len);
 }
 
 int64_t tryDecodeJwtExp(const std::string& jwt) {
@@ -221,12 +214,21 @@ GfnAuthManager::GfnAuthManager(std::string filePath, GfnEndpoints endpoints)
     load();
 }
 
+GfnAuthManager::~GfnAuthManager() {
+    clearPendingSubmission();
+    secureZero(profile_.accessToken);
+    secureZero(profile_.refreshToken);
+    secureZero(profile_.idToken);
+    secureZero(profile_.clientToken);
+}
+
 bool GfnAuthManager::load() {
     std::string text;
     if (!platform::readFile(filePath_, text)) {
         return false;
     }
     const bool sealed = isSealedAccount(text);
+    const bool legacySealed = isLegacySealedAccount(text);
     if (sealed) {
         std::string plain;
         if (!unsealAccount(text, plain)) {
@@ -236,6 +238,7 @@ bool GfnAuthManager::load() {
         text = std::move(plain);
     }
     auto j = json::parse(text);
+    secureZero(text);
     if (!j || !j->isObject()) {
         XC_LOGW("gfn auth: ignoring unreadable token store %s", filePath_.c_str());
         return false;
@@ -298,8 +301,9 @@ bool GfnAuthManager::load() {
     }
 
     profile_ = std::move(loaded);
-    if (!sealed && hasStoredAccount() && save()) {
-        XC_LOGI("gfn auth: sealed stored sign-in for this device");
+    if ((!sealed || legacySealed) && hasStoredAccount() && save()) {
+        XC_LOGI("%s", legacySealed ? "gfn auth: upgraded stored sign-in to seal v3 for this device"
+                                   : "gfn auth: sealed stored sign-in for this device");
     }
     return hasStoredAccount();
 }
@@ -343,10 +347,24 @@ bool GfnAuthManager::save() const {
     }
     v.set("linkedStoreDetails", std::move(storeDetails));
 
+    std::string plain = v.dump();
+    std::string stored;
+#if !defined(NDEBUG)
     const char* plainWanted = std::getenv("XC_ACCOUNT_PLAIN");
-    std::string stored = (plainWanted && *plainWanted == '1') ? std::string() : sealAccount(v.dump());
-    if (plainWanted && *plainWanted == '1') stored = v.dump();
-    if (stored.empty()) { saved_ = false; return false; }
+    if (plainWanted && *plainWanted == '1') {
+        stored = plain;
+    } else {
+        stored = sealAccount(plain);
+    }
+#else
+    stored = sealAccount(plain);
+#endif
+    secureZero(plain);
+    if (stored.empty()) {
+        XC_LOGE("gfn auth: could not seal token store %s (refusing plaintext fallback)", filePath_.c_str());
+        saved_ = false;
+        return false;
+    }
     if (!platform::writeFileAtomic(filePath_, stored)) {
         XC_LOGE("gfn auth: could not write token store %s (errno %d)", filePath_.c_str(), errno);
         saved_ = false;
@@ -394,9 +412,9 @@ void GfnAuthManager::submitPendingTokens(const std::string& accessToken, const s
 
 void GfnAuthManager::clearPendingSubmission() {
     std::lock_guard<std::mutex> lock(pendingMutex_);
-    pendingCode_.clear();
-    pendingAccessToken_.clear();
-    pendingRefreshToken_.clear();
+    secureZero(pendingCode_);
+    secureZero(pendingAccessToken_);
+    secureZero(pendingRefreshToken_);
 }
 
 bool GfnAuthManager::profileMatchesProvider(const std::string& preferredProvider) const {
@@ -583,15 +601,26 @@ bool GfnAuthManager::signIn(const std::function<void(const std::string& code, co
     if (cancel && cancel->load()) { err = "sign-in cancelled"; return false; }
     if (endpoints_.authUrl.empty()) return signInDevice(onCode, err, cancel, preferredProvider);
     uint8_t verifierBytes[32]{};
-    fillRandomBytes(verifierBytes, sizeof(verifierBytes));
-    const std::string codeVerifier = base64UrlEncode(verifierBytes, sizeof(verifierBytes));
+    uint8_t stateBytes[16]{};
+    if (!fillRandomBytes(verifierBytes, sizeof(verifierBytes)) ||
+        !fillRandomBytes(stateBytes, sizeof(stateBytes))) {
+        mbedtls_platform_zeroize(verifierBytes, sizeof(verifierBytes));
+        mbedtls_platform_zeroize(stateBytes, sizeof(stateBytes));
+        err = "secure random generator unavailable";
+        XC_LOGE("gfn auth: CSPRNG unavailable for PKCE sign-in");
+        return false;
+    }
+    std::string codeVerifier = base64UrlEncode(verifierBytes, sizeof(verifierBytes));
+    mbedtls_platform_zeroize(verifierBytes, sizeof(verifierBytes));
+    struct StringWiper {
+        std::string& s;
+        ~StringWiper() { secureZero(s); }
+    } verifierWiper{codeVerifier};
 
     uint8_t challengeHash[32]{};
     mbedtls_sha256(reinterpret_cast<const unsigned char*>(codeVerifier.data()), codeVerifier.size(), challengeHash, 0);
     const std::string codeChallenge = base64UrlEncode(challengeHash, sizeof(challengeHash));
 
-    uint8_t stateBytes[16]{};
-    fillRandomBytes(stateBytes, sizeof(stateBytes));
     const std::string state = base64UrlEncode(stateBytes, sizeof(stateBytes));
 
     std::string pairingHint;
@@ -600,6 +629,7 @@ bool GfnAuthManager::signIn(const std::function<void(const std::string& code, co
         std::snprintf(buf, sizeof(buf), "%02X", stateBytes[i]);
         pairingHint += buf;
     }
+    mbedtls_platform_zeroize(stateBytes, sizeof(stateBytes));
 
     net::Socket listenSock = net::kInvalidSocket;
     std::string redirectUri = endpoints_.consoleRedirectUri;
@@ -1162,6 +1192,10 @@ void GfnAuthManager::signOut() {
     signedIn_ = false;
     lastStatus_ = 0;
     lastAuthRejected_ = false;
+    secureZero(profile_.accessToken);
+    secureZero(profile_.refreshToken);
+    secureZero(profile_.idToken);
+    secureZero(profile_.clientToken);
     profile_ = GfnProfile{};
     profile_.streamingBaseUrl = endpoints_.cloudMatchBase;
     std::remove(filePath_.c_str());

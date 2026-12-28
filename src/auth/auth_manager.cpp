@@ -29,24 +29,34 @@ AuthManager::AuthManager(std::string storePath, MsaConfig cfg)
     load();
 }
 
+AuthManager::~AuthManager() {
+    secureZero(tokens_.accessToken);
+    secureZero(tokens_.refreshToken);
+    secureZero(profile_.xblAuthorization);
+    secureZero(gssvXsts_.token);
+    secureZero(marketplaceXsts_.token);
+}
+
 bool AuthManager::load() {
     std::string text;
     if (!platform::readFile(storePath_, text)) {
         XC_LOGI("no saved sign-in (%s)", storePath_.c_str());  // the reports tell "asked again" apart
         return false;
     }
-    // Sealed for this device (account_seal.h). One from before that is read as it is and
-    // sealed below; a sealed one this device cannot open (copied from another) is no sign-in.
+    // Sealed for this device (account_seal.h). Unsealed or legacy v2 files are upgraded to v3 below;
+    // a sealed one this device cannot open (copied from another or altered) is no sign-in.
     const bool sealed = isSealedAccount(text);
+    const bool legacySealed = isLegacySealedAccount(text);
     if (sealed) {
         std::string plain;
         if (!unsealAccount(text, plain)) {
             XC_LOGW("the saved sign-in was sealed on another device (or altered): asking again");
             return false;
         }
-        text = plain;
+        text = std::move(plain);
     }
     auto j = json::parse(text);
+    secureZero(text);
     if (!j) {
         XC_LOGW("ignoring unreadable token store %s", storePath_.c_str());
         return false;
@@ -65,7 +75,10 @@ bool AuthManager::load() {
     tokens_.userId = (*j)["userId"].str();
     profile_.gamertag = (*j)["gamertag"].str();
     profile_.xuid = (*j)["xuid"].str();
-    if (!sealed && !tokens_.refreshToken.empty() && save()) XC_LOGI("the saved sign-in is now sealed for this device");
+    if ((!sealed || legacySealed) && !tokens_.refreshToken.empty() && save()) {
+        XC_LOGI("%s", legacySealed ? "the saved sign-in was upgraded to seal v3 for this device"
+                                   : "the saved sign-in is now sealed for this device");
+    }
     return !tokens_.refreshToken.empty();
 }
 
@@ -77,10 +90,25 @@ bool AuthManager::save() const {
     v.set("userId", tokens_.userId);
     v.set("gamertag", profile_.gamertag);
     v.set("xuid", profile_.xuid);
-    // XC_ACCOUNT_PLAIN=1 (development: an account file made on the PC and shipped to a console).
+    std::string plain = v.dump();
+    std::string stored;
+#if !defined(NDEBUG)
+    // XC_ACCOUNT_PLAIN=1 (debug development only: an account file made on PC for bring-up).
     const char* plainWanted = std::getenv("XC_ACCOUNT_PLAIN");
-    std::string stored = (plainWanted && *plainWanted == '1') ? std::string() : sealAccount(v.dump());
-    if (stored.empty()) stored = v.dump();  // no key to be had: as before, readable
+    if (plainWanted && *plainWanted == '1') {
+        stored = plain;
+    } else {
+        stored = sealAccount(plain);
+    }
+#else
+    stored = sealAccount(plain);
+#endif
+    secureZero(plain);
+    if (stored.empty()) {
+        XC_LOGE("could not seal token store %s (refusing plaintext fallback)", storePath_.c_str());
+        saved_ = false;
+        return false;
+    }
     if (!platform::writeFileAtomic(storePath_, stored)) {
         XC_LOGE("could not write token store %s (errno %d)", storePath_.c_str(), errno);
         saved_ = false;
@@ -95,6 +123,11 @@ void AuthManager::signOut() {
     signedIn_ = false;
     redirectUrl_.clear();
     msa_ = MsaClient(defaultMsaCfg_);
+    secureZero(tokens_.accessToken);
+    secureZero(tokens_.refreshToken);
+    secureZero(profile_.xblAuthorization);
+    secureZero(gssvXsts_.token);
+    secureZero(marketplaceXsts_.token);
     tokens_ = {};
     profile_ = {};
     gssvXsts_ = {};

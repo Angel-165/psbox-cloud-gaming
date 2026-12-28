@@ -524,7 +524,7 @@ bool createDevice() {
     return true;
 }
 
-bool buildSwapchain(bool first) {
+bool buildSwapchain(bool first, VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE) {
     VkSurfaceCapabilitiesKHR caps{};
     VkResult capRes = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical, g.surface, &caps);
     if (capRes != VK_SUCCESS) {
@@ -638,6 +638,7 @@ bool buildSwapchain(bool first) {
     g.mailboxActive = (info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
                        info.presentMode == kPresentModeFifoLatestReady);
     info.clipped = VK_TRUE;
+    info.oldSwapchain = oldSwapchain;
     VkResult r = vkCreateSwapchainKHR(g.device, &info, nullptr, &g.swapchain);
     if (r != VK_SUCCESS) {
         if ((r == VK_ERROR_SURFACE_LOST_KHR || r == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) && g.wsi.createSurface)
@@ -1003,13 +1004,13 @@ bool recreateSwapchain() {
         g.views[i] = VK_NULL_HANDLE;
     }
     g.imageCount = 0;
-    if (g.swapchain) {
-        vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
-        g.swapchain = VK_NULL_HANDLE;
-    }
+    VkSwapchainKHR oldSc = g.swapchain;
+    g.swapchain = VK_NULL_HANDLE;
     destroyImage(g.upscaled);
     destroyBuffer(g.readback);
-    if (!buildSwapchain(false)) {
+    const bool built = buildSwapchain(false, oldSc);
+    if (oldSc) vkDestroySwapchainKHR(g.device, oldSc, nullptr);
+    if (!built) {
         g.needSwapchain = true;
         return false;
     }

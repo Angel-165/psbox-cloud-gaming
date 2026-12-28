@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
-// LG webOS audio output backend using SDL2 (48 kHz float stereo, 20 ms period).
+// LG webOS audio output backend using SDL2 (48 kHz S16LE stereo, 20 ms period).
 #include "media/audio_out.h"
 #include "media/audio_queue.h"
 #include "util/log.h"
@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -27,19 +28,27 @@ SDL_AudioDeviceID g_dev = 0;
 bool g_initedAudio = false;
 std::atomic<bool> g_paused{false};
 std::atomic<int> g_padSpeakerVolume{100};
+std::vector<float> g_pullScratch;
 
 void SDLCALL audioCallback(void*, Uint8* stream, int len) {
     if (len <= 0) return;
-    const size_t frames = static_cast<size_t>(len) / (2 * sizeof(float));
-    float* out = reinterpret_cast<float*>(stream);
-    audioQueue().pull(out, frames);
+    const size_t samples = static_cast<size_t>(len) / sizeof(int16_t);
+    const size_t frames = samples / 2;
+    if (g_pullScratch.size() < samples) g_pullScratch.resize(samples);
+    audioQueue().pull(g_pullScratch.data(), frames);
     const int hapticsLvl = audioHapticsLevel();
     if (hapticsLvl > 0) {
-        audioToHaptics().process(out, frames, hapticsLvl);
+        audioToHaptics().process(g_pullScratch.data(), frames, hapticsLvl);
     }
     if (webosNdlAudioActive()) {
-        webosNdlPlayAudio(out, frames);
+        webosNdlPlayAudio(g_pullScratch.data(), frames);
         std::memset(stream, 0, static_cast<size_t>(len));
+        return;
+    }
+    int16_t* out = reinterpret_cast<int16_t*>(stream);
+    for (size_t i = 0; i < samples; ++i) {
+        const float s = std::clamp(g_pullScratch[i], -1.0f, 1.0f);
+        out[i] = static_cast<int16_t>(s * 32767.0f);
     }
 }
 
@@ -57,10 +66,11 @@ bool audioStart() {
     }
     SDL_AudioSpec want{}, have{};
     want.freq = AudioQueue::kRate;
-    want.format = AUDIO_F32SYS;
+    want.format = AUDIO_S16SYS;
     want.channels = 2;
     want.samples = 960;  // 20 ms matches PulseAudio/Opus frame period on LG TVs
     want.callback = audioCallback;
+    g_pullScratch.resize(static_cast<size_t>(want.samples) * 2);
     g_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (g_dev == 0) {
         XC_LOGE("webos audio: SDL_OpenAudioDevice: %s", SDL_GetError());
@@ -70,9 +80,9 @@ bool audioStart() {
     }
     audioQueue().open();
     SDL_PauseAudioDevice(g_dev, 0);
-    XC_LOGI("webos audio: open (driver=%s freq=%d ch=%d samples=%d)",
+    XC_LOGI("webos audio: open (driver=%s freq=%d fmt=0x%x ch=%d samples=%d)",
             SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
-            have.freq, have.channels, have.samples);
+            have.freq, static_cast<unsigned>(have.format), have.channels, have.samples);
     return true;
 }
 
@@ -111,7 +121,7 @@ bool playPadSpeakerAudio(const float* interleavedStereo, size_t frames) {
     if (!interleavedStereo || frames == 0) return false;
     const int vol = g_padSpeakerVolume.load();
     if (vol <= 0) return true;
-    audioStart();
+    if (!audioStart()) return false;
     const float gain = vol / 100.0f;
     std::vector<float> pcm(frames * 2);
     for (size_t i = 0; i < frames * 2; ++i) pcm[i] = interleavedStereo[i] * gain;

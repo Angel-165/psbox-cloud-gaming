@@ -133,7 +133,11 @@ std::string playStreamCore(stream::IStreamSignaling& signaling, xcloud::GssvClie
     media::LoftMusicStreamGuard loftMusicGuard;
     app::StreamPlayer player(signaling);
     if (g_autoplay.dump) player.dumpVideo(platform::dataDir() + "/stream.aus", g_autoplay.seconds + 15);
+#if defined(__SWITCH__)
+    player.setDecodeThreads(g_autoplay.decodeThreads > 1 ? g_autoplay.decodeThreads : 3);
+#else
     player.setDecodeThreads(g_autoplay.decodeThreads);
+#endif
     player.setSimulatedLoss(g_autoplay.videoLoss);
     player.setHwDecodeProbe(g_autoplay.hwDecode);
     {
@@ -1375,6 +1379,13 @@ std::string playGfn(auth::GfnAuthManager& gfnAm, const ui::GameTile& game, bool&
         return "ERROR: " + ui::trf(ui::Str::StreamFailed, err);
     }
 
+    auto formatGfnError = [](const std::string& raw) -> std::string {
+        if (raw.find("SESSION_REQUEST_IN_QUEUE_ABANDONED") != std::string::npos) {
+            return "ERROR: " + std::string(ui::tr(ui::Str::GfnQueueAbandoned));
+        }
+        return "ERROR: " + ui::trf(ui::Str::StreamFailed, raw.empty() ? std::string("GFN session failed") : raw);
+    };
+
     bool wasQueued = false;
     int pollErrors = 0;
     uint64_t nextRefreshCheck = platform::nowMs() + 60000;
@@ -1397,14 +1408,13 @@ std::string playGfn(auth::GfnAuthManager& gfnAm, const ui::GameTile& game, bool&
                 continue;
             }
             failed = true;
-            result = "ERROR: " + ui::trf(ui::Str::StreamFailed, err);
+            result = formatGfnError(err);
             break;
         }
         pollErrors = 0;
         if (gfnSession.isFailed()) {
             failed = true;
-            const std::string& msg = gfnSession.errorMessage();
-            result = "ERROR: " + ui::trf(ui::Str::StreamFailed, msg.empty() ? std::string("GFN session failed") : msg);
+            result = formatGfnError(gfnSession.errorMessage());
             break;
         }
         if (gfnSession.isReady()) {

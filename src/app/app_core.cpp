@@ -55,6 +55,9 @@
 #include "trophy/trophy_sync.h"
 #include "trophy/trophy_registry.h"
 #include "trophy/trophy_rules.h"
+#if defined(__SWITCH__)
+#include "loft/loft_screen.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -350,6 +353,22 @@ void openReport(const std::string& what, bool previousSession, const std::string
     g_ui->showReport(url, heading, detail);
 }
 
+// The system cursor is the game's arrow, redrawn when the window or the text size changes.
+void syncSystemCursor() {
+    float points = 0.f, density = 1.f;
+    if (!g_ui || !shell::cursorMetrics(points, density)) return;
+    static float s_points = 0.f, s_density = 0.f;
+    static int s_textSize = -1;
+    const int textSize = g_ui->textSizeChoice();
+    if (points == s_points && density == s_density && textSize == s_textSize) return;
+    s_points = points;
+    s_density = density;
+    s_textSize = textSize;
+    const ui::CursorImage lo = g_ui->cursorImage(points);
+    const ui::CursorImage hi = density > 1.f ? g_ui->cursorImage(points * density) : ui::CursorImage{};
+    shell::setCursorImage(lo.px.data(), lo.w, lo.h, lo.hot, hi.px.empty() ? nullptr : hi.px.data(), hi.w, hi.h);
+}
+
 // Dead zone, trigger vibration and confirm button from g_settings.
 void applyControllerSettings() {
     std::lock_guard<std::mutex> lock(g_settingsMutex);
@@ -452,7 +471,17 @@ struct Core {
         const bool sizeValid = (physW > 0 && physH > 0);
         const int effW = sizeValid ? physW : lastPhysW;
         const int effH = sizeValid ? physH : lastPhysH;
-        const ui::DisplayLayoutMetrics layout = ui::classifyDisplayLayout(effW, effH);
+        ui::DisplayLayoutMetrics layout = ui::classifyDisplayLayout(effW, effH);
+#if defined(__SWITCH__)
+        auto switchWantsHalfResUi = []() -> bool {
+            if (!g_ui || g_ui->screen() != ui::Screen::Loft) return false;
+            auto* loft = g_ui->loftScreen();
+            return loft && loft->mode() == xc::loft::LoftScreen::Mode::KartGame;
+        };
+        if (switchWantsHalfResUi()) {
+            layout.uiScaleDiv = std::max(layout.uiScaleDiv, 2);
+        }
+#endif
         const bool rebuildCanvas = forceRebuild || !canvas.has_value() || (layout.uiScaleDiv != lastUiScaleDiv);
         const bool layoutChanged = forceRebuild || (layout.compact43 != compact43) || rebuildCanvas;
         compact43 = layout.compact43;
@@ -569,7 +598,7 @@ ui::UiCaps uiCaps() {
     c.openUrl = sc.openUrl;
     c.selfUpdate = sc.selfUpdate;
     c.desktopWindow = sc.window;
-    c.trophies = sc.console;
+    c.trophies = sc.trophies;
     return c;
 }
 
@@ -650,7 +679,11 @@ bool coreStartup() {
         while (shell::pumpEvents()) platform::sleepMs(1000);  // the PS5 stays here, as it never quits
         return false;
     }
+#if defined(__SWITCH__)
+    bool haveDisplay = display::init(!g_autoplay.cpuDisplay && g_settings.switchDeko3d);
+#else
     bool haveDisplay = display::init(!g_autoplay.cpuDisplay);
+#endif
     if (!shell::afterDisplay(haveDisplay)) return false;  // the desktop: its window to the input backend
     int physW = 0, physH = 0;
     if (haveDisplay) {
@@ -1540,6 +1573,7 @@ bool coreStartup() {
                     obj.set("displayName", d.displayName);
                     obj.set("linked", d.linked);
                     obj.set("linkingSupported", d.linkingSupported);
+                    obj.set("syncSupported", d.syncSupported);
                     obj.set("syncState", d.syncState);
                     obj.set("syncedGames", d.syncedGames);
                     obj.set("userDisplayName", d.userDisplayName);
@@ -1596,7 +1630,8 @@ bool coreStartup() {
         startWebServer();
     }
     g_ui->setWebUrl(webServerUrl());
-    g_ui->setHardwareCursor(shell::caps().window);
+    g_ui->setHardwareCursor(shell::caps().systemPointer);
+    syncSystemCursor();
     {
         g_ui->setAllow1440(allow1440Locked());
         std::string displayVer = std::string(XC_APP_VERSION) + " (" + XC_BUILD_ID + ")";
@@ -1680,6 +1715,7 @@ bool coreStartup() {
             s_lastMy = mev.y;
             activateKb = true;
         }
+        syncSystemCursor();
         if (activateKb) {
             shell::setCursorVisible(true);
             if (g_core) g_core->keyboardActiveAt = Core::now0();
@@ -2114,8 +2150,14 @@ bool Core::frame() {
             std::lock_guard<std::mutex> lock(g_settingsMutex);
             curSafeArea = std::clamp(g_settings.safeArea, 0, 2);
         }
-        if ((curPhysW > 0 && curPhysH > 0 && (curPhysW != lastPhysW || curPhysH != lastPhysH)) ||
-            curSafeArea != lastSafeArea) {
+        bool layoutDirty = (curPhysW > 0 && curPhysH > 0 && (curPhysW != lastPhysW || curPhysH != lastPhysH)) ||
+                           curSafeArea != lastSafeArea;
+#if defined(__SWITCH__)
+        auto* loftPtr = (g_ui && g_ui->screen() == ui::Screen::Loft) ? g_ui->loftScreen() : nullptr;
+        const int wantSwitchDiv = (loftPtr && loftPtr->mode() == xc::loft::LoftScreen::Mode::KartGame) ? 2 : 1;
+        if (wantSwitchDiv != lastUiScaleDiv) layoutDirty = true;
+#endif
+        if (layoutDirty) {
             applyDisplayLayout(curPhysW, curPhysH, curSafeArea);
         }
     }
@@ -2208,7 +2250,7 @@ bool Core::frame() {
     const ui::Screen curScr = g_ui->screen();
     static ui::Screen s_prevShrinkScreen = ui::Screen::Splash;
     if (curScr != s_prevShrinkScreen) {
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
         constexpr bool kShrinkOnEnter = true;
 #else
         const bool kShrinkOnEnter = g_ui->isCompact43();
@@ -2300,6 +2342,9 @@ bool Core::frame() {
                 g_ui->setMouseCursor(g_ui->mouseCursorX(), g_ui->mouseCursorY(), false);
             }
         }
+#if defined(__SWITCH__)
+        if (!keyPressed) keyboard = false;
+#endif
         if (keyboard != ui::g_keyboardHints) {
             ui::g_keyboardHints = keyboard;
             g_ui->invalidate();
@@ -2308,6 +2353,14 @@ bool Core::frame() {
         // The controller's glyphs: those of the pad driving the menus (the
         // first connected one, which input::poll() reads), kept while none
         // is connected. The PS5's pads are DualSense: always PlayStation.
+#if defined(__SWITCH__)
+        const ui::GlyphStyle style = ui::GlyphStyle::Switch;
+        if (style != ui::g_glyphStyle) {
+            ui::g_glyphStyle = style;
+            g_ui->invalidate();
+            streamScreen->redrawMenu();
+        }
+#else
         const input::PadKind kind = tcgPad >= 0 ? input::padCaps(tcgPad).kind : input::anyPadCaps().kind;
         const ui::GlyphStyle style = ui::glyphStyleFor(kind);
         if (kind != input::PadKind::None && style != ui::g_glyphStyle) {
@@ -2315,6 +2368,7 @@ bool Core::frame() {
             g_ui->invalidate();
             streamScreen->redrawMenu();
         }
+#endif
     }
     // Keys 1-4 (off a game, or with the app's menu open in one): the
     // player the keyboard and mouse play as. 1 native with player 1;
@@ -2328,7 +2382,7 @@ bool Core::frame() {
             if (k.pressed) g_ui->captureKey(k.vk), swallowedKeys.push_back(k.vk);
         for (int b = 0; b < 5; ++b)
             if ((kbm.buttons & ~mouseButtonsBefore) & (1 << b)) g_ui->captureKey(static_cast<uint8_t>(input::kMouseLeft + b));
-    } else if ((!inGame || streamScreen->menuOpen()) && !shell::caps().window) {
+    } else if ((!inGame || streamScreen->menuOpen()) && !shell::caps().systemPointer) {
         static float s_mouseCursorX = 960.0f;
         static float s_mouseCursorY = 540.0f;
         if (kbm.dx != 0 || kbm.dy != 0) {
@@ -2470,6 +2524,13 @@ bool Core::frame() {
         std::vector<uint8_t> navKeys;
         for (uint8_t vk : kbm.held)
             if (std::find(swallowedKeys.begin(), swallowedKeys.end(), vk) == swallowedKeys.end()) navKeys.push_back(vk);
+        for (const auto& k : kbm.keys) {
+            if (k.pressed &&
+                std::find(swallowedKeys.begin(), swallowedKeys.end(), k.vk) == swallowedKeys.end() &&
+                std::find(navKeys.begin(), navKeys.end(), k.vk) == navKeys.end()) {
+                navKeys.push_back(k.vk);
+            }
+        }
         if (shell::caps().window && typing && g_ui->screen() != ui::Screen::Loft) {
             if (modalTyping && !modalConfirmedByText) {
                 navKeys.erase(std::remove_if(navKeys.begin(), navKeys.end(),
@@ -2651,7 +2712,7 @@ bool Core::frame() {
     nav.rightHeld = pad.dpadRight;
     nav.accept = pad.btnA && !prev.btnA;
     nav.acceptHeld = pad.btnA;
-    nav.back = (pad.btnB && !prev.btnB) || (!inGame && backPressed);
+    nav.back = (pad.btnB && !prev.btnB) || (!inGame && (backPressed || escPressed));
     if (kartPhysicalButtons) {
         nav.accept = kartCross && !prev.btnB;
         nav.acceptHeld = kartCross || kartKeyboardConfirm;
@@ -2764,8 +2825,14 @@ bool Core::frame() {
     streamScreen->idle();
 
     if (g_ui->screen() == ui::Screen::Splash) {
-        // Discard controller navigation input while the loading/splash screen is active.
+        // Discard controller navigation input while the loading/splash screen is active,
+        // except Back/Esc during a cancellable sign-in splash.
+        const bool allowCancel = g_ui->canCancelSignInSplash();
+        const bool back = allowCancel && nav.back;
+        const bool esc = allowCancel && nav.esc;
         nav = ui::NavInput{};
+        nav.back = back;
+        nav.esc = esc;
     }
 
     const bool dsAttached = platform::isSecondaryDisplayAttached();
@@ -2823,7 +2890,11 @@ bool Core::frame() {
     }
 #endif
     static uint64_t lastUiPresentUs = 0;
+#if defined(__SWITCH__)
+    const uint64_t kMinUiFrameUs = platform::isHandheld() ? 33333ull : 16667ull;  // 30 FPS handheld, 60 FPS docked
+#else
     constexpr uint64_t kMinUiFrameUs = 16667ull;  // 60 FPS cap across all platforms
+#endif
     if (drawMenu && g_ui->needsRedraw(now)) {
         const uint64_t nowUs = platform::nowUs();
         if (lastUiPresentUs != 0 && nowUs >= lastUiPresentUs && (nowUs - lastUiPresentUs) < kMinUiFrameUs) {
@@ -2837,14 +2908,14 @@ bool Core::frame() {
         }
         lastUiPresentUs = platform::nowUs();
         uint64_t t0 = platform::nowMs();
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
         const uint64_t perfRenderStartUs = platform::nowUs();
 #endif
         if (postStreamFramePending) crash::setStage("catalog render");
         crash::setStep("ui.render");
         g_ui->render(*canvas, now);
         uint64_t t1 = platform::nowMs();
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
         const uint64_t perfRenderEndUs = platform::nowUs();
         uint64_t perfUploadUs = 0;
 #endif
@@ -2862,7 +2933,7 @@ bool Core::frame() {
             crash::setStep("display.drawRgba");
             const int bw = canvas->bufferWidth();
             const int bh = canvas->bufferHeight();
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
             const uint64_t perfUpStartUs = platform::nowUs();
 #endif
             if (compact43 && !fullFrame && bw == 960 && bh == 540) {
@@ -2883,29 +2954,42 @@ bool Core::frame() {
             } else {
                 display::drawRgba(canvas->data(), bw, bh);
             }
-#if defined(XC_TARGET_WEBOS)
-            perfUploadUs = platform::nowUs() - perfUpStartUs;
-#endif
             crash::setStep("display.present");
             display::present();  // paced by the next draw waiting for a free buffer
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
+            perfUploadUs = platform::nowUs() - perfUpStartUs;
+#endif
         }
-#if defined(XC_TARGET_WEBOS)
+#if defined(XC_TARGET_WEBOS) || defined(__SWITCH__)
         static uint64_t s_winStartMs = 0;
         static uint32_t s_frames = 0;
         static uint64_t s_sumRenderUs = 0;
         static uint64_t s_sumUploadUs = 0;
         static const char* s_lastMode = nullptr;
+        auto logLoftPerf = [&](const char* modeName, uint64_t elapsedMs) {
+            const double elapsedSec = std::max(0.1, static_cast<double>(elapsedMs) / 1000.0);
+#if defined(__SWITCH__)
+            XC_LOGI("switch loft perf: mode=%s canvas=%dx%d docked=%d fps=%.1f render=%.1fms upload=%.1fms (n=%u)",
+                    modeName, canvas->bufferWidth(), canvas->bufferHeight(),
+                    platform::isHandheld() ? 0 : 1,
+                    static_cast<double>(s_frames) / elapsedSec,
+                    (static_cast<double>(s_sumRenderUs) / static_cast<double>(s_frames)) / 1000.0,
+                    (static_cast<double>(s_sumUploadUs) / static_cast<double>(s_frames)) / 1000.0,
+                    s_frames);
+#else
+            XC_LOGI("webos loft perf: mode=%s canvas=%dx%d fps=%.1f render=%.1fms upload=%.1fms (n=%u)",
+                    modeName, canvas->bufferWidth(), canvas->bufferHeight(),
+                    static_cast<double>(s_frames) / elapsedSec,
+                    (static_cast<double>(s_sumRenderUs) / static_cast<double>(s_frames)) / 1000.0,
+                    (static_cast<double>(s_sumUploadUs) / static_cast<double>(s_frames)) / 1000.0,
+                    s_frames);
+#endif
+        };
         if (g_ui->screen() == ui::Screen::Loft) {
             const char* curMode = g_ui->loftDebugModeName();
             if (s_lastMode && curMode && std::strcmp(s_lastMode, curMode) != 0) {
                 if (s_frames > 0 && now > s_winStartMs) {
-                    const double elapsedSec = static_cast<double>(now - s_winStartMs) / 1000.0;
-                    XC_LOGI("webos loft perf: mode=%s canvas=%dx%d fps=%.1f render=%.1fms upload=%.1fms (n=%u)",
-                            s_lastMode, canvas->bufferWidth(), canvas->bufferHeight(),
-                            static_cast<double>(s_frames) / std::max(0.1, elapsedSec),
-                            (static_cast<double>(s_sumRenderUs) / static_cast<double>(s_frames)) / 1000.0,
-                            (static_cast<double>(s_sumUploadUs) / static_cast<double>(s_frames)) / 1000.0,
-                            s_frames);
+                    logLoftPerf(s_lastMode, now - s_winStartMs);
                 }
                 s_winStartMs = now;
                 s_frames = 0;
@@ -2918,13 +3002,7 @@ bool Core::frame() {
             s_sumRenderUs += (perfRenderEndUs - perfRenderStartUs);
             s_sumUploadUs += perfUploadUs;
             if (now >= s_winStartMs + 5000ull && s_frames > 0) {
-                const double elapsedSec = static_cast<double>(now - s_winStartMs) / 1000.0;
-                XC_LOGI("webos loft perf: mode=%s canvas=%dx%d fps=%.1f render=%.1fms upload=%.1fms (n=%u)",
-                        curMode ? curMode : "?", canvas->bufferWidth(), canvas->bufferHeight(),
-                        static_cast<double>(s_frames) / std::max(0.1, elapsedSec),
-                        (static_cast<double>(s_sumRenderUs) / static_cast<double>(s_frames)) / 1000.0,
-                        (static_cast<double>(s_sumUploadUs) / static_cast<double>(s_frames)) / 1000.0,
-                        s_frames);
+                logLoftPerf(curMode ? curMode : "?", now - s_winStartMs);
                 s_winStartMs = now;
                 s_frames = 0;
                 s_sumRenderUs = 0;

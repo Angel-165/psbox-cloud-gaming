@@ -677,6 +677,8 @@ std::vector<std::string> AppUi::settingOptions(int row) const {
         out = {tr(Str::SupportKoFi)};
     } else if (row == 20) {
         out = {tr(Str::VideoDecoderHw), tr(Str::VideoDecoderSw)};
+    } else if (row == kSwitchRendererSetting) {
+        out = {tr(Str::SwitchRendererFramebuffer), tr(Str::SwitchRendererDeko3d)};
     } else if (row == 21) {
         out = {tr(Str::Off), tr(Str::SharpLow), tr(Str::SharpMedium), tr(Str::SharpHigh)};
     } else if (row == 23) {
@@ -723,6 +725,7 @@ int AppUi::settingSelected(int row) const {
     if (row == 30) return settings_.frameInterpolation ? 1 : 0;
     if (row == kAutoReconnectSetting) return settings_.sessionPrefs.general[app::Reconnect];
     if (row == kAccountCenterSetting) return 0;
+    if (row == kSwitchRendererSetting) return settings_.switchDeko3d ? 1 : 0;
     if (row == 24) return settings_.syncTrophies ? 1 : 0;
     if (row == 26) {
         if (settings_.fpsLimit == 30) return 1;
@@ -858,6 +861,8 @@ void AppUi::applySetting(int row, int index) {
         settings_.queueReadyAlert = (index == 1);
     } else if (row == 20) {
         settings_.videoDecoder = index;
+    } else if (row == kSwitchRendererSetting) {
+        settings_.switchDeko3d = (index == 1);
     } else if (row == 22) {
         settings_.automaticReports = (index == 1);
     } else if (row == 21) {
@@ -1275,7 +1280,7 @@ void AppUi::drawSettings(Canvas& c) {
     const int kGroupGap = settingsGroupGap(settings_.uiScale);
     constexpr int kListTop = kSettingsListTop, kClipTop = kSettingsClipTop;
     const int clipBottom = settingsClipBottom(settings_.uiScale);
-    Rect rows[kAccountCenterSetting + 1];  // by row id
+    Rect rows[kSwitchRendererSetting + 1];  // by row id
     int y = kListTop - static_cast<int>(std::lround(settingsScrollY_));
     c.setClip({margin - 8, kClipTop, kRowW + 16, clipBottom - kClipTop});
     for (const auto& [i, groupStart] : visibleSettingsRows(caps_, xboxConnectedForUiLocked())) {  // what caps_ rules out is hidden
@@ -1309,7 +1314,8 @@ void AppUi::drawSettings(Canvas& c) {
             if (focused && !dropdownOpen_) c.strokeRect({r.x - 4, r.y - 4, r.w + 8, r.h + 8}, kWhite, 3, 16);
             const char* rowLabel = (i == kAccountCenterSetting) ? tr(Str::AccountCenter)
                                  : (i == kAutoReconnectSetting) ? tr(Str::AutoReconnect)
-                                                                : labels[i];
+                                 : (i == kSwitchRendererSetting) ? tr(Str::SwitchRenderer)
+                                                                 : labels[i];
             int labelEnd = fonts_.semibold.drawTruncated(c, rowLabel, r.x + 32, ty, kRowPx, r.w / 2 + 100, kWhite);
             float cx = static_cast<float>(r.x + r.w - 40), cy = static_cast<float>(r.y + r.h / 2);
             const bool isSubmenuRow = (i == 3 || i == 4 || i == 12 || i == 14 || i == 15 || i == kAccountCenterSetting);
@@ -1424,10 +1430,11 @@ void AppUi::drawSettings(Canvas& c) {
         Str::LoftSettingDescription,
         Str::SettingDescSmoothMotion,
     };
-    if (settingsRow_ >= 0 && settingsRow_ <= kAccountCenterSetting) {
+    if (settingsRow_ >= 0 && settingsRow_ <= kSwitchRendererSetting) {
         const char* desc = settingsRow_ < kSettingRows ? tr(kSettingDescs[settingsRow_])
             : (settingsRow_ == kAccountCenterSetting ? tr(Str::SettingDescAccountCenter)
-               : tr(Str::SettingDescAutoReconnect));
+            : (settingsRow_ == kSwitchRendererSetting ? tr(Str::SettingDescSwitchRenderer)
+               : tr(Str::SettingDescAutoReconnect)));
         const int descMaxW = settings_.uiScale > 0 ? (kRowW - 20) : (kRowW - 40);
         auto lines = fonts_.regular.wrap(desc, 22, descMaxW, 2);
         const int hintBaseline = kH - 64;
@@ -2204,13 +2211,16 @@ void AppUi::drawKeysTester(Canvas& c) {
         "A", "B", "X", "Y", "L1  (LB)", "R1  (RB)", "L2  (LT)", "R2  (RT)", "L3", "R3", "View", "Menu"};
     const int faceIcon[4] = {kIconCross, kIconCircle, kIconSquare, kIconTriangle};  // A B X Y
     // An Xbox pad: its own names alone.
-    const bool xbox = g_glyphStyle == GlyphStyle::Xbox;
-    std::string xboxNames[input::kKeyActions];
-    if (xbox) {
+    const GlyphStyle curStyle = g_glyphStyle;
+    const bool xbox = curStyle == GlyphStyle::Xbox;
+    const bool nintendo = curStyle == GlyphStyle::Switch;
+    const bool altPad = xbox || nintendo;
+    std::string altNames[input::kKeyActions];
+    if (altPad) {
         static constexpr PadButton kShoulders[6] = {PadButton::L1, PadButton::R1, PadButton::L2,
                                                     PadButton::R2, PadButton::L3, PadButton::R3};
         for (int i = 0; i < 6; ++i)
-            xboxNames[static_cast<int>(input::KeyAction::LB) + i] = buttonName(GlyphStyle::Xbox, kShoulders[i]);
+            altNames[static_cast<int>(input::KeyAction::LB) + i] = buttonName(curStyle, kShoulders[i]);
     }
     constexpr int kRowH = 52, kGap = 8, kChipW = 185, kChipGap = 16, kColGap = 40;
     const int colW = (panel.w - 112 - kColGap) / 2;
@@ -2224,9 +2234,9 @@ void AppUi::drawKeysTester(Canvas& c) {
         if (a >= static_cast<int>(input::KeyAction::A) && a <= static_cast<int>(input::KeyAction::Y)) {
             int k = a - static_cast<int>(input::KeyAction::A);
             drawFaceButton(c, fonts_.bold, faceIcon[k], r.x + 36.0f, r.y + r.h / 2.0f, 16);
-            if (!xbox) fonts_.semibold.draw(c, "(" + names[a] + ")", r.x + 64, ty, 24, kGray);
+            if (!altPad) fonts_.semibold.draw(c, "(" + names[a] + ")", r.x + 64, ty, 24, kGray);
         } else {
-            fonts_.semibold.draw(c, xbox && !xboxNames[a].empty() ? xboxNames[a] : names[a], r.x + 20, ty, 24, kWhite);
+            fonts_.semibold.draw(c, altPad && !altNames[a].empty() ? altNames[a] : names[a], r.x + 20, ty, 24, kWhite);
         }
         for (int slot = 0; slot < 2; ++slot) {
             int chipX = (slot == 0) ? (r.x + 274) : (r.x + 274 + kChipW + kChipGap);

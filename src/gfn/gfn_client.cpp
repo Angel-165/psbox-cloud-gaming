@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string_view>
@@ -140,16 +141,17 @@ struct CanonicalStoreMeta {
     const char* alsPlatform;
     const char* displayName;
     bool linkingSupported;
+    bool syncSupported;
 };
 
 constexpr CanonicalStoreMeta kLinkableStoreMetas[] = {
-    {"steam",     "STEAM",     "Steam",      true},
-    {"epic",      "EPIC",      "Epic Games", true},
-    {"ubisoft",   "UPLAY",     "Ubisoft",    true},
-    {"xbox",      "XBOX",      "Xbox",       true},
-    {"gog",       "GOG",       "GOG",        true},
-    {"battlenet", "BATTLENET", "Battle.net", true},
-    {"gaijin",    "GAIJIN",    "Gaijin",     true},
+    {"steam",     "STEAM",     "Steam",      true, true},
+    {"epic",      "EPIC",      "Epic Games", true, false},
+    {"ubisoft",   "UPLAY",     "Ubisoft",    true, true},
+    {"xbox",      "XBOX",      "Xbox",       true, true},
+    {"gog",       "GOG",       "GOG",        true, true},
+    {"battlenet", "BATTLENET", "Battle.net", true, true},
+    {"gaijin",    "GAIJIN",    "Gaijin",     true, true},
 };
 
 const char* defaultStoreDisplayName(const std::string& tok) {
@@ -594,6 +596,14 @@ bool isStoreLinkingSupported(const std::string& storeOrPlatform) {
     return false;
 }
 
+bool isStoreSyncSupported(const std::string& storeOrPlatform) {
+    const std::string tok = canonicalStoreToken(storeOrPlatform);
+    for (const auto& m : kLinkableStoreMetas) {
+        if (tok == m.store) return m.syncSupported;
+    }
+    return false;
+}
+
 GfnClient::GfnClient(auth::GfnEndpoints endpoints)
     : endpoints_(std::move(endpoints)) {}
 
@@ -778,6 +788,7 @@ static std::vector<provider::GfnLinkedStoreInfo> seedLinkableStoreDetails() {
         info.displayName = m.displayName;
         info.linked = false;
         info.linkingSupported = m.linkingSupported;
+        info.syncSupported = m.syncSupported;
         out.push_back(std::move(info));
     }
     return out;
@@ -802,6 +813,7 @@ static bool parseAlsStoreObject(const json::Value& item, provider::GfnLinkedStor
     out.alsPlatform = !rawPlat.empty() ? toUpperAscii(rawPlat) : defaultAlsPlatformForStore(tok);
     out.displayName = defaultStoreDisplayName(tok);
     out.linkingSupported = isStoreLinkingSupported(tok);
+    out.syncSupported = isStoreSyncSupported(tok);
     out.userDisplayName = item["display_name"].str(
         item["displayName"].str(item["userDisplayName"].str(item["username"].str())));
     out.userIdentifier = item["user_id"].str(
@@ -896,6 +908,7 @@ bool GfnClient::parseUserAccountStores(const std::string& responseBody,
     // Optional appStoreDefinitions metadata (AccountLinkingSso.supported || AccountGamesSyncing.supported).
     // Never gate on accountLinkingMetadata.isSupported (which is false for STEAM in live GetStaticAppData).
     std::map<std::string, bool> defLinkable;
+    std::map<std::string, bool> defSyncable;
     std::map<std::string, std::string> defDisplayNames;
     const json::Value* defs = nullptr;
     if (data["appStoreDefinitions"].isArray()) defs = &data["appStoreDefinitions"];
@@ -912,6 +925,9 @@ bool GfnClient::parseUserAccountStores(const std::string& responseBody,
             const auto& sync = def.has("AccountGamesSyncing") ? def["AccountGamesSyncing"] : def["accountGamesSyncing"];
             const bool supported = sso["supported"].asBool(false) || sync["supported"].asBool(false);
             defLinkable[tok] = supported;
+            if (sync.isObject() && sync.has("supported")) {
+                defSyncable[tok] = sync["supported"].asBool(false);
+            }
             const std::string dname = def["displayName"].str(def["name"].str());
             if (!dname.empty()) defDisplayNames[tok] = dname;
         }
@@ -920,6 +936,7 @@ bool GfnClient::parseUserAccountStores(const std::string& responseBody,
     std::vector<provider::GfnLinkedStoreInfo> details = seedLinkableStoreDetails();
     for (auto& d : details) {
         if (auto it = defLinkable.find(d.store); it != defLinkable.end()) d.linkingSupported = it->second;
+        if (auto it = defSyncable.find(d.store); it != defSyncable.end()) d.syncSupported = it->second;
         if (auto it = defDisplayNames.find(d.store); it != defDisplayNames.end()) d.displayName = it->second;
     }
 
@@ -964,6 +981,7 @@ bool GfnClient::parseUserAccountStores(const std::string& responseBody,
             extra.alsPlatform = !rawStore.empty() ? toUpperAscii(rawStore) : defaultAlsPlatformForStore(tok);
             extra.displayName = defDisplayNames.count(tok) ? defDisplayNames[tok] : defaultStoreDisplayName(tok);
             extra.linkingSupported = defLinkable.count(tok) ? defLinkable[tok] : isStoreLinkingSupported(tok);
+            extra.syncSupported = defSyncable.count(tok) ? defSyncable[tok] : isStoreSyncSupported(tok);
             details.push_back(std::move(extra));
             existing = &details.back();
         }
@@ -1134,6 +1152,7 @@ bool GfnClient::fetchUserAccountStores(const std::string& accessToken,
             if (!a.syncState.empty()) dst->syncState = a.syncState;
             if (!a.syncDate.empty()) dst->syncDate = a.syncDate;
             if (a.syncedGames > dst->syncedGames) dst->syncedGames = a.syncedGames;
+            if (!gqlOk) dst->syncSupported = a.syncSupported;
         }
     }
 
@@ -1164,6 +1183,10 @@ bool GfnClient::syncStoreLibrary(const std::string& alsToken,
     const std::string alsPlatform = storeToAlsPlatform(storeOrPlatform);
     if (alsPlatform.empty()) {
         err = "Store sync is not supported for this storefront";
+        return false;
+    }
+    if (!isStoreSyncSupported(storeOrPlatform)) {
+        err = "Library sync is not supported by GeForce NOW for this storefront (auto-login only)";
         return false;
     }
     if (cancel && cancel->load()) {
@@ -1377,14 +1400,16 @@ bool GfnClient::linkStore(const std::string& alsToken,
                                     err = "Store link verification failed";
                                     return false;
                                 }
-                                std::string syncErr;
-                                if (!syncStoreLibrary(alsToken, alsPlatform, syncErr, cancel)) {
-                                    if (cancelled()) {
-                                        err = "Store linking cancelled";
-                                        return false;
+                                if (isStoreSyncSupported(alsPlatform)) {
+                                    std::string syncErr;
+                                    if (!syncStoreLibrary(alsToken, alsPlatform, syncErr, cancel)) {
+                                        if (cancelled()) {
+                                            err = "Store linking cancelled";
+                                            return false;
+                                        }
+                                        XC_LOGW("gfn als: post-link sync warning for %s: %s",
+                                                alsPlatform.c_str(), syncErr.c_str());
                                     }
-                                    XC_LOGW("gfn als: post-link sync warning for %s: %s",
-                                            alsPlatform.c_str(), syncErr.c_str());
                                 }
                                 err.clear();
                                 return true;
@@ -1504,14 +1529,16 @@ bool GfnClient::linkStore(const std::string& alsToken,
                 err = "Store link verification failed";
                 return false;
             }
-            std::string syncErr;
-            if (!syncStoreLibrary(alsToken, alsPlatform, syncErr, cancel)) {
-                if (cancelled()) {
-                    err = "Store linking cancelled";
-                    return false;
+            if (isStoreSyncSupported(alsPlatform)) {
+                std::string syncErr;
+                if (!syncStoreLibrary(alsToken, alsPlatform, syncErr, cancel)) {
+                    if (cancelled()) {
+                        err = "Store linking cancelled";
+                        return false;
+                    }
+                    XC_LOGW("gfn als: post-link sync warning for %s: %s",
+                            alsPlatform.c_str(), syncErr.c_str());
                 }
-                XC_LOGW("gfn als: post-link sync warning for %s: %s",
-                        alsPlatform.c_str(), syncErr.c_str());
             }
             err.clear();
             return true;

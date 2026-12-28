@@ -10,6 +10,11 @@ set(NO_TESTS ON CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(BUILD_WITH_WARNINGS OFF CACHE BOOL "" FORCE)
 set(ENABLE_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+if(XC_TARGET_SWITCH)
+    set(sctp_inet6 OFF CACHE BOOL "" FORCE)
+    set(sctp_werror OFF CACHE BOOL "" FORCE)
+    set(sctp_build_programs OFF CACHE BOOL "" FORCE)
+endif()
 
 # cmake/modules/FindMbedTLS.cmake maps find_package(MbedTLS) to deps/mbedtls.
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake/modules")
@@ -31,4 +36,15 @@ if(XC_TARGET_PS4)
                    ${CMAKE_SOURCE_DIR}/ps4/patches/libdatachannel-dtls-recv.patch)
 endif()
 
+if(XC_TARGET_SWITCH)
+    xc_apply_patch(${CMAKE_SOURCE_DIR}/deps/libdatachannel/deps/usrsctp
+                   ${CMAKE_SOURCE_DIR}/switch/patches/usrsctp-sockaddr-conn.patch)
+    set(have_sconn_len 1 CACHE INTERNAL "" FORCE)
+endif()
+
 add_subdirectory(deps/libdatachannel ${CMAKE_BINARY_DIR}/libdatachannel EXCLUDE_FROM_ALL)
+
+if(XC_TARGET_SWITCH)
+    target_compile_definitions(datachannel PRIVATE HAVE_SCONN_LEN)
+    target_compile_definitions(datachannel-static PRIVATE HAVE_SCONN_LEN)
+endif()

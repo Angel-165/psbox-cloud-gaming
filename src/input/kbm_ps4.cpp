@@ -161,10 +161,15 @@ KbmInput kbmPoll() {
         g_loggedKeyboard = true;
         XC_LOGI("keyboard in use");
     }
+    static int keyLogged = 0;
+    for (const auto& e : out.keys) {
+        if (keyLogged < 10) XC_LOGI("keyboard: key 0x%02x %s (%d)", e.vk, e.pressed ? "down" : "up", ++keyLogged);
+    }
 
     // Mouse reading
     MouseState ms[32];
-    bool mouseMoved = false;
+    uint8_t buttons = g_buttons;
+    bool anyMouse = false;
     for (int i = 0; i < kSlots; ++i) {
         if (g_mice[i] < 0) continue;
         int n = sceMouseRead(g_mice[i], ms, 32);
@@ -175,22 +180,31 @@ KbmInput kbmPoll() {
         }
         for (int j = 0; j < std::min(n, 32); ++j) {
             if (!ms[j].connected) continue;
-            out.mouse = true;
+            anyMouse = true;
             out.dx += ms[j].x;
             out.dy += ms[j].y;
             out.wheel += ms[j].wheel;
-            g_buttons = static_cast<uint8_t>(ms[j].buttons & 0x1F);
-            mouseMoved = true;
+            buttons = static_cast<uint8_t>(ms[j].buttons & 0x1F);
         }
     }
 
-    if (out.mouse && !g_loggedMouse) {
-        g_loggedMouse = true;
-        XC_LOGI("mouse in use");
+    if (anyMouse) {
+        out.mouse = true;
+        if (!g_loggedMouse) {
+            g_loggedMouse = true;
+            XC_LOGI("mouse in use");
+        }
     }
 
-    out.buttons = g_buttons;
-    out.moved = mouseMoved || (out.dx != 0) || (out.dy != 0) || (out.wheel != 0);
+    out.buttons = buttons;
+    out.moved = out.dx || out.dy || out.wheel || buttons != g_buttons;
+    static int wheelLogged = 0;
+    if (out.wheel && wheelLogged < 5) XC_LOGI("mouse: wheel %d (%d)", out.wheel, ++wheelLogged);
+    static int movesLogged = 0;
+    if (out.moved && movesLogged < 10) {
+        XC_LOGI("mouse: %d,%d wheel %d buttons 0x%02x (%d)", out.dx, out.dy, out.wheel, buttons, ++movesLogged);
+    }
+    g_buttons = buttons;
 
     return out;
 }

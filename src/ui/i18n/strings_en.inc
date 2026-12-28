@@ -794,4 +794,20 @@ constexpr Column kEnglish = {
     "Sign in to GeForce NOW first to link stores.", // GfnStoreSignInRequired
     "Cancelling...", // GfnStoreCancelling
     "Catalog", // GfnStoreToggleCatalog
+    "Game Pass • Own Games • Remote Play", // OnboardingXboxSubtitle
+    "Own games from Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net & Gaijin", // OnboardingGfnSubtitle
+    "DNS lookup failed for Microsoft servers. Check your internet connection and DNS settings, then try again.", // DnsLookupFailedGeneric
+    "Video Renderer", // SwitchRenderer
+    "Framebuffer + NEON (Emulator)", // SwitchRendererFramebuffer
+    "deko3d (Hardware)", // SwitchRendererDeko3d
+    "Selects Switch graphics backend: Framebuffer + NEON (safe for emulators like Eden) or deko3d GPU (zero-copy NVTEGRA & sharpening on Switch hardware). Restart required.", // SettingDescSwitchRenderer
+    "Controller mouse", // MenuVirtualMouse
+    "Use the controller as a mouse for PC launcher dialogs (Steam, Epic, etc.). Stick: move, A/RT: click, B/LT: right-click, X: Enter, Y: Esc.", // SettingDescVirtualMouse
+    "Controller mouse ON — Stick: move · A/RT: click · B/LT: right-click · X: Enter · Y: Esc", // VirtualMouseOnToast
+    "Controller mouse OFF", // VirtualMouseOffToast
+    "Play minigames or decorate your room while you wait", // WaitInLoftSubtitle
+    "Nintendo Switch: USB mouse & keyboard may not work reliably. Use Controller Mouse in the in-game menu (+ and -).", // SwitchGfnKbmDisclaimer
+    "GeForce NOW dropped your spot in the queue (server busy or timed out). Please try joining the queue again.", // GfnQueueAbandoned
+    "Auto-login only", // GfnStoreLinkOnly
+    "GeForce NOW does not auto-sync this store. Mark games you own with '+ My games' on each game's page.", // GfnStoreSyncUnsupported
 };

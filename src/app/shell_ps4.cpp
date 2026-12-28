@@ -140,6 +140,7 @@ Caps caps() {
     c.openUrl = false;
     c.selfUpdate = true;
     c.window = false;
+    c.trophies = true;
     return c;
 }
 void setFullscreen(bool) {}
@@ -151,6 +152,8 @@ std::string takeTextInput() { return {}; }
 void setMouseHandler(std::function<void(const MouseEvent&)>) {}
 void setTouchHandler(std::function<void(const TouchEvent&)>) {}
 void setTextInputArea(int, int, int, int) {}
+bool cursorMetrics(float&, float&) { return false; }
+void setCursorImage(const uint32_t*, int, int, int, const uint32_t*, int, int) {}
 void setCursorVisible(bool) {}
 
 bool isInstalledCopy(const std::string& dir) {

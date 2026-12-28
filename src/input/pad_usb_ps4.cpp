@@ -583,7 +583,9 @@ int endpointMaxPacket(const uint8_t* config, size_t len, uint8_t address) {
 // The X-ray of a device (usb_xray.h): its identity, names and descriptors (each HID interface's
 // report descriptor read); `report` gets the first game controller's, for the caller.
 void xrayDescribe(libusb_device_handle* h, const std::string& where, const struct libusb_device_descriptor& dd,
-                  const uint8_t* config, size_t configLen, const std::string& why, std::vector<uint8_t>* report = nullptr) {
+                  const uint8_t* config, size_t configLen, const std::string& why, std::vector<uint8_t>* report = nullptr,
+                  bool* hasKbm = nullptr) {
+    if (hasKbm) *hasKbm = false;
     UsbXrayDevice x;
     x.where = where;
     x.vid = dd.idVendor, x.pid = dd.idProduct, x.release = dd.bcdDevice;
@@ -604,7 +606,8 @@ void xrayDescribe(libusb_device_handle* h, const std::string& where, const struc
             }
             return r;
         },
-        report);
+        report,
+        hasKbm);
 }
 
 // One pad on a USB device: a wired pad is its device's only one; an Xbox 360 wireless receiver has
@@ -1135,9 +1138,11 @@ std::unique_ptr<Device> probeUnknown(libusb_device* dev, const struct libusb_dev
         return nullptr;
     }
     std::vector<uint8_t> report;
-    xrayDescribe(h, where, desc, config, configLen, "not known", &report);
-    if (!usbXrayWorthCapturing(config, configLen, report.empty() ? nullptr : report.data(), report.size())) {
-        XC_LOGI("usb x-ray: %s: not a game controller, its reports are not recorded", where.c_str());
+    bool hasKbm = false;
+    xrayDescribe(h, where, desc, config, configLen, "not known", &report, &hasKbm);
+    if (hasKbm || !usbXrayWorthCapturing(config, configLen, report.empty() ? nullptr : report.data(), report.size())) {
+        XC_LOGI("usb x-ray: %s: %s, its reports are not recorded", where.c_str(),
+                hasKbm ? "composite keyboard/mouse HID device" : "not a game controller");
         p_sceUsbdClose(h);
         return nullptr;
     }
@@ -1322,20 +1327,51 @@ void scan() {
             continue;
         }
 
-        // For GenericHid, verify HID report descriptor BEFORE detaching kernel driver so keyboards/mice
-        // are never severed from Orbis libSceKeyboard / libSceMouse.
+        // For GenericHid, verify HID report descriptors across ALL HID interfaces BEFORE detaching
+        // kernel driver so composite/NKRO non-boot keyboards and mice are never severed from Orbis
+        // libSceKeyboard / libSceMouse.
         if (det.protocol == UsbPadProtocol::GenericHid) {
-            bool verifiedGamepad = false;
+            bool targetIsGamepad = false;
+            bool hasKeyboardOrMouse = false;
             if (p_sceUsbdControlTransfer) {
-                uint8_t reportDesc[512] = {};
-                int r = p_sceUsbdControlTransfer(h, 0x81, 0x06, 0x2200, det.interfaceNum, reportDesc, sizeof(reportDesc), 300);
-                if (r > 0 && isGamepadReportDescriptor(reportDesc, static_cast<size_t>(r)) &&
-                    !isKeyboardOrMouseReportDescriptor(reportDesc, static_cast<size_t>(r))) {
-                    verifiedGamepad = true;
+                uint8_t reportDesc[1024] = {};
+                struct libusb_config_descriptor* cfg = nullptr;
+                if (getActiveConfigDescriptor(dev, &cfg) == 0 && cfg) {
+                    std::set<uint8_t> checkedIfaces;
+                    for (int i = 0; i < cfg->bNumInterfaces; ++i) {
+                        const struct libusb_interface* intf = &cfg->interface[i];
+                        for (int a = 0; a < intf->num_altsetting; ++a) {
+                            const struct libusb_interface_descriptor* alt = &intf->altsetting[a];
+                            if (alt->bInterfaceClass != 0x03) continue;
+                            const uint8_t ifaceNum = alt->bInterfaceNumber;
+                            if (!checkedIfaces.insert(ifaceNum).second) continue;
+                            const int r = p_sceUsbdControlTransfer(
+                                h, 0x81, 0x06, 0x2200, ifaceNum, reportDesc, sizeof(reportDesc), 300);
+                            if (r <= 0) continue;
+                            const size_t got = static_cast<size_t>(r);
+                            const bool isKbm = isKeyboardOrMouseReportDescriptor(reportDesc, got);
+                            if (isKbm) hasKeyboardOrMouse = true;
+                            if (ifaceNum == det.interfaceNum && isGamepadReportDescriptor(reportDesc, got) && !isKbm) {
+                                targetIsGamepad = true;
+                            }
+                        }
+                    }
+                    freeConfigDescriptor(cfg);
+                } else {
+                    const int r = p_sceUsbdControlTransfer(
+                        h, 0x81, 0x06, 0x2200, det.interfaceNum, reportDesc, sizeof(reportDesc), 300);
+                    if (r > 0) {
+                        const size_t got = static_cast<size_t>(r);
+                        const bool isKbm = isKeyboardOrMouseReportDescriptor(reportDesc, got);
+                        hasKeyboardOrMouse = isKbm;
+                        targetIsGamepad = isGamepadReportDescriptor(reportDesc, got) && !isKbm;
+                    }
                 }
             }
+            const bool verifiedGamepad = targetIsGamepad && !hasKeyboardOrMouse;
             if (!verifiedGamepad) {
-                XC_LOGI("usb pad: rejecting unverified / non-gamepad HID device (%04x:%04x, if %u)",
+                XC_LOGI("usb pad: rejecting %s HID device (%04x:%04x, if %u)",
+                        hasKeyboardOrMouse ? "composite keyboard/mouse" : "unverified / non-gamepad",
                         desc.idVendor, desc.idProduct, det.interfaceNum);
                 p_sceUsbdClose(h);
                 g_slots.release(slot);

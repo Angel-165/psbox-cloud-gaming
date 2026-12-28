@@ -794,4 +794,20 @@ constexpr Column kKorean = {
     "매장을 연결하려면 먼저 GeForce NOW에 로그인하세요.", // GfnStoreSignInRequired
     "취소 중...", // GfnStoreCancelling
     "카탈로그", // GfnStoreToggleCatalog
+    "Game Pass • 보유 게임 • Remote Play", // OnboardingXboxSubtitle
+    "Steam, Epic Games, Ubisoft, Xbox, EA, GOG, Battle.net, Gaijin 보유 게임", // OnboardingGfnSubtitle
+    "Microsoft 서버에 대한 DNS 조회에 실패했습니다. 인터넷 연결과 DNS 설정을 확인한 후 다시 시도하세요.", // DnsLookupFailedGeneric
+    "비디오 렌더러", // SwitchRenderer
+    "Framebuffer + NEON (에뮬레이터)", // SwitchRendererFramebuffer
+    "deko3d (하드웨어)", // SwitchRendererDeko3d
+    "Switch 그래픽 백엔드를 선택합니다: Framebuffer + NEON(Eden 등 에뮬레이터 호환) 또는 deko3d GPU(Switch 실기에서 NVTEGRA 제로 카피 및 선명도). 재시작이 필요합니다.", // SettingDescSwitchRenderer
+    "컨트롤러 마우스", // MenuVirtualMouse
+    "PC 런처 창(Steam, Epic 등)에서 컨트롤러를 마우스로 사용합니다. 스틱: 이동, A/RT: 클릭, B/LT: 우클릭, X: Enter, Y: Esc.", // SettingDescVirtualMouse
+    "컨트롤러 마우스 켜짐 — 스틱: 이동 · A/RT: 클릭 · B/LT: 우클릭 · X: Enter · Y: Esc", // VirtualMouseOnToast
+    "컨트롤러 마우스 꺼짐", // VirtualMouseOffToast
+    "기다리는 동안 미니게임을 하거나 방을 꾸며보세요", // WaitInLoftSubtitle
+    "Nintendo Switch: USB 마우스와 키보드가 제대로 작동하지 않을 수 있습니다. 인게임 메뉴(+ 및 -)에서 컨트롤러 마우스를 사용하세요.", // SwitchGfnKbmDisclaimer
+    "GeForce NOW가 대기열 순번을 종료했습니다(서버 혼잡 또는 시간 초과). 대기열에 다시 참가해 주세요.", // GfnQueueAbandoned
+    "자동 로그인만 지원", // GfnStoreLinkOnly
+    "GeForce NOW는 이 스토어를 자동 동기화하지 않습니다. 각 게임 페이지에서 '+ 내 게임'으로 직접 추가하세요.", // GfnStoreSyncUnsupported
 };

@@ -161,8 +161,11 @@ UsbPadInterface usbPadXrayInterface(const uint8_t* config, size_t configLen) {
 void usbPadXrayReadHidReports(
     const std::string& where, const uint8_t* config, size_t configLen,
     const std::function<int(uint8_t iface, uint8_t* buf, uint16_t want)>& readReportDesc,
-    std::vector<uint8_t>* outGamepadReport) {
+    std::vector<uint8_t>* outGamepadReport,
+    bool* outHasKeyboardOrMouse) {
+    if (outHasKeyboardOrMouse) *outHasKeyboardOrMouse = false;
     if (!readReportDesc) return;
+    bool sawKbm = false;
     uint8_t iface = 0, sub = 0xff;
     bool hid = false;
     for (size_t off = 0; off + 2 <= configLen; off += config[off]) {
@@ -182,7 +185,11 @@ void usbPadXrayReadHidReports(
         if (r <= 0) continue;
         const size_t got = std::min<size_t>(static_cast<size_t>(r), want);
         usbXrayReportDescriptor(where, iface, desc, got);
-        if (outGamepadReport && outGamepadReport->empty() && isGamepadReportDescriptor(desc, got)) {
+        if (isKeyboardOrMouseReportDescriptor(desc, got)) {
+            sawKbm = true;
+            if (outHasKeyboardOrMouse) *outHasKeyboardOrMouse = true;
+            if (outGamepadReport) outGamepadReport->clear();
+        } else if (!sawKbm && outGamepadReport && outGamepadReport->empty() && isGamepadReportDescriptor(desc, got)) {
             outGamepadReport->assign(desc, desc + got);
         }
     }
