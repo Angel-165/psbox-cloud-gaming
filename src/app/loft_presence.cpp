@@ -195,7 +195,9 @@ std::string refreshSessionToken(const std::string& expectedXuid, const std::stri
 }
 
 json::Value sendEdit(json::Value edit) {
-    auto [xuid, providerAuth] = activeLoftLogin();
+    auto login = activeLoftLogin();
+    std::string xuid = std::move(login.accountId);
+    std::string providerAuth = std::move(login.authorization);
     if (xuid.empty() || providerAuth.empty()) return {};
 
     // UI callbacks can already hold AppUi::mutex_. Use the presence snapshot
@@ -539,7 +541,9 @@ bool loftRtcAccountReady() {
 }
 
 json::Value requestLoftRtc(const json::Value& payload) {
-    const auto [xuid, providerAuth] = activeLoftLogin();
+    auto login = activeLoftLogin();
+    std::string xuid = std::move(login.accountId);
+    std::string providerAuth = std::move(login.authorization);
     const auto action = payload["action"].asString();
     const bool needsXbox = action == "friends" || action == "join_friend" ||
                            (action == "visit_preference" && payload["allow"].asBool());
@@ -617,7 +621,9 @@ void pollLoftPresence() {
         std::lock_guard<std::mutex> lock(g_argMutex);
         if (!g_autoplay.title.empty() && std::getenv("PSBOX_LOFT_AUTOTEST_ONLINE") == nullptr) return;
     }
-    auto [activeXuid, providerAuth] = activeLoftLogin();
+    auto login = activeLoftLogin();
+    std::string activeXuid = std::move(login.accountId);
+    std::string providerAuth = std::move(login.authorization);
     const bool gfn = activeXuid.rfind("gfn-", 0) == 0;
     if (activeXuid.empty() || providerAuth.empty()) {
         if (pending.joinable()) discardPending = true;
